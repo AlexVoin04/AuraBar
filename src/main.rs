@@ -1,0 +1,254 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+use aurabar::app::AppCoordinator;
+use aurabar::config::{default_config_path, AuraConfig};
+use aurabar::render::RenderContext;
+use aurabar::taskbar::layout::compute_monitor_layout;
+use aurabar::taskbar::stage1_desired_widths;
+use aurabar::win32::dpi::init_dpi_awareness;
+use aurabar::win32::failsafe::{
+    install_console_ctrl_handler, install_panic_hook, restore_native_taskbar_force,
+    NativeTaskbarGuard,
+};
+use aurabar::win32::monitor::enumerate_monitors;
+use aurabar::win32::single_instance::SingleInstanceGuard;
+
+struct CliArgs {
+    help: bool,
+    restore: bool,
+    check_env: bool,
+    no_hide_native: bool,
+    config_path: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let mut parsed = CliArgs {
+        help: false,
+        restore: false,
+        check_env: false,
+        no_hide_native: false,
+        config_path: None,
+    };
+
+    let mut iter = std::env::args_os().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.to_string_lossy().as_ref() {
+            "--help" | "-h" => parsed.help = true,
+            "--restore" => parsed.restore = true,
+            "--check-env" => parsed.check_env = true,
+            "--no-hide-native" => parsed.no_hide_native = true,
+            "--config" => {
+                let Some(path) = iter.next() else {
+                    return Err("Missing file path after --config".to_string());
+                };
+                parsed.config_path = Some(PathBuf::from(path));
+            }
+            other => return Err(format!("Unknown argument: {other}")),
+        }
+    }
+
+    Ok(parsed)
+}
+
+fn print_usage() {
+    println!(
+        "\
+AuraBar {} — Native Windows 11 floating taskbar replacement
+
+USAGE:
+  aurabar.exe [OPTIONS]
+
+OPTIONS:
+  --check-env       Run read-only environment check (DPI, monitors, config, Direct2D/DirectWrite)
+  --restore         Force-restore the native Windows taskbar (Shell_TrayWnd / Secondary) and exit
+  --no-hide-native  Run AuraBar without hiding the native Windows taskbar (dev mode)
+  --config <PATH>   Use a custom config.toml path instead of %APPDATA%\\AuraBar\\config.toml
+  -h, --help        Show this help message
+
+EMERGENCY HOTKEY:
+  Ctrl + Alt + Shift + Backspace  Restore native Windows taskbar and exit immediately",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init_sta() -> Result<Self, windows::core::Error> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else {
+            Err(windows::core::Error::from_hresult(hr))
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    init_dpi_awareness();
+    let _com = ComGuard::init_sta()?;
+
+    let cfg_path = match custom_config {
+        Some(p) => p,
+        None => default_config_path()?,
+    };
+    let config = AuraConfig::load_or_create(&cfg_path)?;
+
+    let _render_ctx = RenderContext::new()?;
+    let monitors = enumerate_monitors();
+
+    println!("AuraBar Stage 1 environment check: OK");
+    println!("  DPI awareness : Per-Monitor DPI v2 requested");
+    println!("  Config path   : {}", cfg_path.display());
+    println!(
+        "  Backdrop      : {:?} (preset {:?}, left_segment={})",
+        config.appearance.backdrop, config.taskbar.size_preset, config.taskbar.enable_left_segment
+    );
+    println!("  Direct2D      : ID2D1Factory OK");
+    println!("  DirectWrite   : IDWriteFactory OK");
+    println!("  Monitors      : {}", monitors.len());
+
+    for (idx, mon) in monitors.iter().enumerate() {
+        let (lw, cw, rw) = stage1_desired_widths(mon.is_primary);
+        let layout = compute_monitor_layout(mon, &config.taskbar, lw, cw, rw);
+        println!(
+            "    [{}] {} {} ({}x{} @ ({},{}) | {}x{} DPI {:.0}% | {} Hz)",
+            idx,
+            mon.device_name,
+            if mon.is_primary { "[PRIMARY]" } else { "[SECONDARY]" },
+            mon.bounds.width(),
+            mon.bounds.height(),
+            mon.bounds.left,
+            mon.bounds.top,
+            mon.dpi_x,
+            mon.dpi_y,
+            mon.scale * 100.0,
+            mon.refresh_hz
+        );
+        if let Some(left) = layout.left {
+            println!(
+                "        left   : ({}, {}) -> ({}, {}) [{}x{}]",
+                left.left,
+                left.top,
+                left.right,
+                left.bottom,
+                left.width(),
+                left.height()
+            );
+        }
+        println!(
+            "        center : ({}, {}) -> ({}, {}) [{}x{}]",
+            layout.center.left,
+            layout.center.top,
+            layout.center.right,
+            layout.center.bottom,
+            layout.center.width(),
+            layout.center.height()
+        );
+        println!(
+            "        right  : ({}, {}) -> ({}, {}) [{}x{}]",
+            layout.right.left,
+            layout.right.top,
+            layout.right.right,
+            layout.right.bottom,
+            layout.right.width(),
+            layout.right.height()
+        );
+    }
+
+    Ok(())
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("aurabar=info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args = parse_args().map_err(|msg| format!("{msg}\nRun with --help for usage."))?;
+    if args.help {
+        print_usage();
+        return Ok(());
+    }
+
+    init_tracing();
+
+    if args.restore {
+        restore_native_taskbar_force();
+        info!("Force-restored native Windows taskbars");
+        return Ok(());
+    }
+
+    if args.check_env {
+        return run_check_env(args.config_path);
+    }
+
+    // Step 1: DPI awareness before creating any window.
+    init_dpi_awareness();
+
+    // Step 2: Failsafe panic hook and console Ctrl+C / shutdown handler.
+    install_panic_hook();
+    install_console_ctrl_handler()?;
+
+    // Step 3: Single-instance guard.
+    let _single_instance = SingleInstanceGuard::acquire()?;
+
+    // Step 4: Initialize STA COM for Shell / Direct2D / future WIC & UIA.
+    let _com = ComGuard::init_sta()?;
+
+    // Step 5: Load or initialize %APPDATA%\AuraBar\config.toml.
+    let config_path = match args.config_path {
+        Some(p) => p,
+        None => default_config_path()?,
+    };
+    let config = AuraConfig::load_or_create(&config_path)?;
+    info!(path = %config_path.display(), "Loaded AuraBar configuration");
+
+    // Step 6: Safely hide native Windows taskbars with RAII restoration guarantee.
+    let hide_native = config.general.hide_native_taskbar && !args.no_hide_native;
+    let _taskbar_guard = NativeTaskbarGuard::acquire(hide_native, config.general.release_work_area);
+
+    // Step 7: Create floating segment windows, coordinator HWND, config watcher, and run loop.
+    let coordinator = AppCoordinator::new(config_path, config)?;
+    info!("AuraBar Stage 1 running (press Ctrl+Alt+Shift+Backspace for emergency exit)");
+    coordinator.run_message_loop();
+
+    // Explicit drop order: coordinator -> taskbar_guard -> com -> single_instance.
+    drop(coordinator);
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            error!(error = %err, "AuraBar exited with error");
+            eprintln!("AuraBar error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
