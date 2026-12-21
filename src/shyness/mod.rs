@@ -11,6 +11,25 @@ pub mod trigger;
 use tracing::debug;
 
 use crate::config::ShynessConfig;
+use crate::win32::monitor::RectPx;
+
+/// Extra vertical pixels above the taskbar top edge included in the keep-alive band.
+pub const KEEP_ALIVE_TOP_MARGIN_PX: i32 = 4;
+
+/// Returns `true` when `(cursor_x, cursor_y)` falls inside the full-width bottom keep-alive
+/// band for a monitor whose floating segments start at `bar_top_px`.
+pub fn is_point_in_keep_alive_band(
+    monitor_bounds: RectPx,
+    bar_top_px: i32,
+    cursor_x: i32,
+    cursor_y: i32,
+) -> bool {
+    let band_top = (bar_top_px - KEEP_ALIVE_TOP_MARGIN_PX).max(monitor_bounds.top);
+    cursor_x >= monitor_bounds.left
+        && cursor_x < monitor_bounds.right
+        && cursor_y >= band_top
+        && cursor_y <= monitor_bounds.bottom
+}
 
 /// High-level visibility state for a monitor's floating taskbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -122,6 +141,17 @@ impl ShynessStateMachine {
 
     pub fn is_trigger_active(&self) -> bool {
         self.trigger_active
+    }
+
+    pub fn is_pointer_inside(&self) -> bool {
+        self.pointer_inside_segment
+    }
+
+    /// Returns `true` only while the bottom keep-alive cursor polling timer should run.
+    pub fn should_poll_keep_alive(&self) -> bool {
+        self.config.enabled
+            && self.occluded
+            && matches!(self.state, ShynessState::Visible | ShynessState::Showing)
     }
 
     fn can_hide(&self) -> bool {
@@ -270,6 +300,9 @@ impl ShynessStateMachine {
                 }
             }
             ShynessEvent::EdgeTriggerEnter => {
+                if !self.trigger_active {
+                    return actions;
+                }
                 self.pointer_on_trigger = true;
                 if !self.config.enabled {
                     return actions;
@@ -732,5 +765,120 @@ mod tests {
         assert!(done_acts.contains(&ShynessAction::ArmHideDelayTimer { delay_ms: 350 }));
         assert_eq!(fsm.state(), ShynessState::Visible);
         assert!(!fsm.is_trigger_active());
+    }
+
+    #[test]
+    fn keep_alive_band_geometry_and_boundaries() {
+        let primary = RectPx::new(0, 0, 1920, 1080);
+        let bar_top = 1026;
+
+        // Full width including horizontal gaps and bottom margin (y = monitor.bottom - 1 and bottom).
+        assert!(is_point_in_keep_alive_band(primary, bar_top, 0, 1079));
+        assert!(is_point_in_keep_alive_band(primary, bar_top, 400, 1079));
+        assert!(is_point_in_keep_alive_band(primary, bar_top, 1919, 1080));
+        assert!(is_point_in_keep_alive_band(
+            primary,
+            bar_top,
+            960,
+            bar_top - KEEP_ALIVE_TOP_MARGIN_PX
+        ));
+
+        // Outside vertical/horizontal boundaries.
+        assert!(!is_point_in_keep_alive_band(
+            primary,
+            bar_top,
+            960,
+            bar_top - KEEP_ALIVE_TOP_MARGIN_PX - 1
+        ));
+        assert!(!is_point_in_keep_alive_band(primary, bar_top, -1, 1079));
+        assert!(!is_point_in_keep_alive_band(primary, bar_top, 1920, 1079));
+
+        // Negative-origin multi-monitor setup.
+        let left_mon = RectPx::new(-1920, 0, 0, 1080);
+        assert!(is_point_in_keep_alive_band(left_mon, 1026, -1920, 1079));
+        assert!(is_point_in_keep_alive_band(left_mon, 1026, -1, 1079));
+        assert!(!is_point_in_keep_alive_band(left_mon, 1026, 0, 1079));
+    }
+
+    #[test]
+    fn cursor_at_bottom_edge_stays_visible_without_oscillation() {
+        let monitor = RectPx::new(0, 0, 1920, 1080);
+        let bar_top = 1026;
+        let mut fsm = ShynessStateMachine::new(test_cfg());
+        assert!(!fsm.should_poll_keep_alive());
+
+        // Hide under occlusion.
+        fsm.handle_event(ShynessEvent::OcclusionChanged(true));
+        assert!(fsm.should_poll_keep_alive());
+        fsm.handle_event(ShynessEvent::TimerTick);
+        assert_eq!(fsm.state(), ShynessState::Hiding);
+        assert!(!fsm.should_poll_keep_alive());
+        assert!(!fsm.is_trigger_active());
+        fsm.handle_event(ShynessEvent::AnimationStep { dt_ms: 200.0 });
+        assert_eq!(fsm.state(), ShynessState::Hidden);
+        assert!(fsm.is_trigger_active());
+        assert!(!fsm.should_poll_keep_alive());
+
+        // Hover at bottom edge (x=400 is outside segments, y=1079 is monitor.bottom - 1).
+        let enter_acts = fsm.handle_event(ShynessEvent::EdgeTriggerEnter);
+        assert_eq!(
+            enter_acts,
+            vec![ShynessAction::ArmShowDelayTimer { delay_ms: 120 }]
+        );
+        assert_eq!(fsm.state(), ShynessState::Peeking);
+        assert!(fsm.is_trigger_active());
+
+        let show_acts = fsm.handle_event(ShynessEvent::TimerTick);
+        assert!(show_acts.contains(&ShynessAction::SetTriggerWindowActive(false)));
+        assert_eq!(fsm.state(), ShynessState::Showing);
+        assert!(!fsm.is_trigger_active());
+        assert!(fsm.should_poll_keep_alive());
+
+        // Keep-alive poll sees cursor in bottom margin -> marks pointer inside.
+        assert!(is_point_in_keep_alive_band(monitor, bar_top, 400, 1079));
+        fsm.handle_event(ShynessEvent::SegmentPointerEnter);
+
+        let done_acts = fsm.handle_event(ShynessEvent::AnimationStep { dt_ms: 200.0 });
+        assert_eq!(fsm.state(), ShynessState::Visible);
+        assert!(!fsm.is_trigger_active());
+        assert!(fsm.should_poll_keep_alive());
+        assert!(
+            !done_acts
+                .iter()
+                .any(|a| matches!(a, ShynessAction::ArmHideDelayTimer { .. })),
+            "bar must NOT arm hide timer while cursor stays at y = monitor.bottom - 1"
+        );
+
+        // Repeated keep-alive polls moving across empty horizontal gaps at y=1079 stay Visible.
+        for x in [10, 400, 960, 1400, 1919] {
+            assert!(is_point_in_keep_alive_band(monitor, bar_top, x, 1079));
+            let acts = fsm.handle_event(ShynessEvent::SegmentPointerEnter);
+            assert!(acts.is_empty());
+            assert_eq!(fsm.state(), ShynessState::Visible);
+            assert!(!fsm.is_trigger_active());
+            assert!(fsm.should_poll_keep_alive());
+        }
+
+        // Moving cursor above the band triggers hide cleanly.
+        assert!(!is_point_in_keep_alive_band(monitor, bar_top, 960, 900));
+        let leave_acts = fsm.handle_event(ShynessEvent::SegmentPointerLeave);
+        assert_eq!(
+            leave_acts,
+            vec![ShynessAction::ArmHideDelayTimer { delay_ms: 350 }]
+        );
+        fsm.handle_event(ShynessEvent::TimerTick);
+        assert_eq!(fsm.state(), ShynessState::Hiding);
+        assert!(!fsm.should_poll_keep_alive());
+        assert!(!fsm.is_trigger_active());
+        fsm.handle_event(ShynessEvent::AnimationStep { dt_ms: 200.0 });
+        assert_eq!(fsm.state(), ShynessState::Hidden);
+        assert!(fsm.is_trigger_active());
+        assert!(!fsm.should_poll_keep_alive());
+
+        // Losing occlusion stops polling even when Visible.
+        fsm.handle_event(ShynessEvent::OcclusionChanged(false));
+        fsm.handle_event(ShynessEvent::AnimationStep { dt_ms: 200.0 });
+        assert_eq!(fsm.state(), ShynessState::Visible);
+        assert!(!fsm.should_poll_keep_alive());
     }
 }

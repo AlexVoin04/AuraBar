@@ -38,6 +38,7 @@ const IGNORED_TASKBAR_CLASSES: &[&str] = &[
     "AuraBarSegmentWindow",
     "AuraBarCoordinatorWindow",
     "AuraBarEdgeTriggerWindow",
+    "AuraBarPopupMenuWindow",
     "Windows.UI.Core.CoreWindow",
     "Shell_InputSwitchTopLevelWindow",
     "MultitaskingViewFrame",

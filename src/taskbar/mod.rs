@@ -1,7 +1,11 @@
 pub mod items;
+pub mod jumplist;
 pub mod layout;
+pub mod popup_menu;
 pub mod segment;
 pub mod window_tracker;
+
+pub use popup_menu::{show_fluent_popup_menu, PendingPopupMenu, PopupMenuCommand};
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -9,15 +13,10 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use tracing::{debug, info, warn};
-use windows::core::{Result, PCWSTR};
+use windows::core::Result;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_S, VK_TAB};
-use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, KillTimer, PostMessageW,
-    SetForegroundWindow, SetTimer, TrackPopupMenuEx, HMENU, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_CLOSE, WM_NULL,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, KillTimer, PostMessageW, SetTimer, WM_CLOSE};
 
 use crate::config::AuraConfig;
 use crate::render::icons::IconCache;
@@ -26,16 +25,21 @@ use crate::settings_ui::is_settings_available;
 use crate::shyness::occlusion::{evaluate_monitors_occlusion, MonitorOcclusionTarget};
 use crate::shyness::trigger::{EdgeTriggerWindow, TriggerUiEvent};
 use crate::shyness::{
-    animation_frame_interval_ms, ShynessAction, ShynessEvent, ShynessState, ShynessStateMachine,
+    animation_frame_interval_ms, is_point_in_keep_alive_band, ShynessAction, ShynessEvent,
+    ShynessState, ShynessStateMachine,
 };
 use crate::start_menu::handle_start_button_click;
 use crate::taskbar::items::{build_center_items, CenterItemKind, CenterItemLayout};
+use crate::taskbar::jumplist::{
+    launch_jump_list_target, load_app_jump_list, resolve_app_display_name,
+};
 use crate::taskbar::layout::{compute_monitor_layout, MonitorLayout, SegmentKind};
+use crate::taskbar::popup_menu::{MenuGlyph, MenuRow, MenuRowIcon};
 use crate::taskbar::segment::{SegmentUiEvent, SegmentWindow};
 use crate::taskbar::window_tracker::TrackedWindow;
 use crate::tray::{placeholder_label as tray_placeholder_label, RIGHT_SEGMENT_DEFAULT_WIDTH_DIP};
+use crate::win32::dpi::dip_to_px;
 use crate::win32::monitor::{enumerate_monitors, MonitorInfo, RectPx};
-use crate::win32::to_wide_null;
 use crate::win32::window_util::{
     launch_command, normalize_launch_id, send_win_combo, toggle_or_activate_window,
 };
@@ -50,6 +54,8 @@ pub const TIMER_OCCLUSION_DEBOUNCE: usize = 900;
 
 const TIMER_DELAY_BASE: usize = 1000;
 const TIMER_ANIM_BASE: usize = 2000;
+const TIMER_KEEP_ALIVE_BASE: usize = 3000;
+const KEEP_ALIVE_POLL_MS: u32 = 90;
 
 pub fn stage1_desired_widths(is_primary: bool) -> (f32, f32, f32) {
     let center = if is_primary {
@@ -58,108 +64,6 @@ pub fn stage1_desired_widths(is_primary: bool) -> (f32, f32, f32) {
         STAGE1_SECONDARY_CENTER_WIDTH_DIP
     };
     (STAGE1_LEFT_WIDTH_DIP, center, STAGE1_RIGHT_WIDTH_DIP)
-}
-
-#[derive(Debug, Clone)]
-pub enum PopupMenuCommand {
-    ActivateWindow(isize),
-    LaunchApp(String),
-    TogglePin(String),
-    CloseWindows(Vec<isize>),
-    ExitAuraBar,
-}
-
-#[derive(Debug, Clone)]
-enum PopupMenuEntry {
-    Item {
-        label: String,
-        command: PopupMenuCommand,
-        checked: bool,
-        enabled: bool,
-    },
-    Separator,
-}
-
-#[derive(Debug, Clone)]
-pub struct PendingPopupMenu {
-    pub hmonitor_raw: isize,
-    pub screen_x: i32,
-    pub screen_y: i32,
-    entries: Vec<PopupMenuEntry>,
-}
-
-struct OwnedMenu(HMENU);
-
-impl Drop for OwnedMenu {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = DestroyMenu(self.0);
-            }
-        }
-    }
-}
-
-/// Displays a native Win32 popup menu. Must be called OUTSIDE any `RefCell` borrow because
-/// `TrackPopupMenuEx` runs a nested modal message loop.
-pub fn show_native_popup_menu(
-    owner_hwnd: HWND,
-    menu: &PendingPopupMenu,
-) -> Option<PopupMenuCommand> {
-    let hmenu = unsafe { CreatePopupMenu().ok()? };
-    let owned = OwnedMenu(hmenu);
-
-    let mut commands: Vec<PopupMenuCommand> = Vec::new();
-    for entry in &menu.entries {
-        match entry {
-            PopupMenuEntry::Separator => {
-                unsafe {
-                    let _ = AppendMenuW(owned.0, MF_SEPARATOR, 0, PCWSTR::null());
-                }
-            }
-            PopupMenuEntry::Item {
-                label,
-                command,
-                checked,
-                enabled,
-            } => {
-                commands.push(command.clone());
-                let cmd_id = commands.len();
-                let mut flags = MF_STRING;
-                if *checked {
-                    flags |= MF_CHECKED;
-                }
-                if !*enabled {
-                    flags |= MF_GRAYED;
-                }
-                let wide = to_wide_null(label);
-                unsafe {
-                    let _ = AppendMenuW(owned.0, flags, cmd_id, PCWSTR(wide.as_ptr()));
-                }
-            }
-        }
-    }
-
-    let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN;
-    let selected = unsafe {
-        let _ = SetForegroundWindow(owner_hwnd);
-        let res = TrackPopupMenuEx(
-            owned.0,
-            flags.0,
-            menu.screen_x,
-            menu.screen_y,
-            owner_hwnd,
-            None,
-        );
-        let _ = PostMessageW(Some(owner_hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        res.0
-    };
-
-    if selected > 0 {
-        commands.get((selected - 1) as usize).cloned()
-    } else {
-        None
-    }
 }
 
 fn segment_bit(kind: SegmentKind) -> u8 {
@@ -181,16 +85,6 @@ fn close_windows_async(hwnds: &[isize]) {
     }
 }
 
-fn truncate_menu_label(text: &str, max_chars: usize) -> String {
-    let mut iter = text.chars();
-    let collected: String = iter.by_ref().take(max_chars).collect();
-    if iter.next().is_some() {
-        format!("{collected}…")
-    } else {
-        collected
-    }
-}
-
 pub struct MonitorTaskbar {
     monitor: MonitorInfo,
     base_layout: MonitorLayout,
@@ -205,6 +99,8 @@ pub struct MonitorTaskbar {
     center_items: Vec<CenterItemLayout>,
     delay_timer_id: usize,
     anim_timer_id: usize,
+    keep_alive_timer_id: usize,
+    keep_alive_timer_active: bool,
 }
 
 impl MonitorTaskbar {
@@ -289,6 +185,8 @@ impl MonitorTaskbar {
             center_items: Vec::new(),
             delay_timer_id: TIMER_DELAY_BASE + idx,
             anim_timer_id: TIMER_ANIM_BASE + idx,
+            keep_alive_timer_id: TIMER_KEEP_ALIVE_BASE + idx,
+            keep_alive_timer_active: false,
         })
     }
 
@@ -306,9 +204,71 @@ impl MonitorTaskbar {
             unsafe {
                 let _ = KillTimer(Some(coordinator_hwnd), self.delay_timer_id);
                 let _ = KillTimer(Some(coordinator_hwnd), self.anim_timer_id);
+                let _ = KillTimer(Some(coordinator_hwnd), self.keep_alive_timer_id);
             }
         }
         self.anim_last_tick = None;
+        self.keep_alive_timer_active = false;
+    }
+
+    fn poll_keep_alive(&mut self, coordinator_hwnd: HWND) {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt).is_err() } {
+            return;
+        }
+        let in_band = is_point_in_keep_alive_band(
+            self.monitor.bounds,
+            self.base_layout.center.top,
+            pt.x,
+            pt.y,
+        );
+        if in_band != self.shyness.is_pointer_inside() {
+            let ev = if in_band {
+                ShynessEvent::SegmentPointerEnter
+            } else {
+                ShynessEvent::SegmentPointerLeave
+            };
+            let acts = self.shyness.handle_event(ev);
+            self.execute_shyness_actions(coordinator_hwnd, acts);
+        }
+    }
+
+    fn sync_keep_alive_timer(&mut self, coordinator_hwnd: HWND) {
+        let should_poll = self.shyness.should_poll_keep_alive();
+        if should_poll && !self.keep_alive_timer_active {
+            // Mark active before polling immediately so nested calls never recurse.
+            self.keep_alive_timer_active = true;
+            if !coordinator_hwnd.is_invalid() {
+                unsafe {
+                    let _ = SetTimer(
+                        Some(coordinator_hwnd),
+                        self.keep_alive_timer_id,
+                        KEEP_ALIVE_POLL_MS,
+                        None,
+                    );
+                }
+            }
+            self.poll_keep_alive(coordinator_hwnd);
+        } else if !should_poll && self.keep_alive_timer_active {
+            self.keep_alive_timer_active = false;
+            if !coordinator_hwnd.is_invalid() {
+                unsafe {
+                    let _ = KillTimer(Some(coordinator_hwnd), self.keep_alive_timer_id);
+                }
+            }
+            if !self.shyness.is_occluded() {
+                let on_segment = self.hovered_segments_mask != 0;
+                if on_segment != self.shyness.is_pointer_inside() {
+                    let ev = if on_segment {
+                        ShynessEvent::SegmentPointerEnter
+                    } else {
+                        ShynessEvent::SegmentPointerLeave
+                    };
+                    let acts = self.shyness.handle_event(ev);
+                    self.execute_shyness_actions(coordinator_hwnd, acts);
+                }
+            }
+        }
     }
 
     fn execute_shyness_actions(&mut self, coordinator_hwnd: HWND, actions: Vec<ShynessAction>) {
@@ -388,6 +348,7 @@ impl MonitorTaskbar {
                 }
             }
         }
+        self.sync_keep_alive_timer(coordinator_hwnd);
     }
 
     fn apply_config(
@@ -520,11 +481,19 @@ impl MonitorTaskbar {
             new_mask |= segment_bit(SegmentKind::Right);
         }
 
-        let was_inside = self.hovered_segments_mask != 0;
-        let is_inside = new_mask != 0;
+        let is_inside = if self.shyness.is_occluded() {
+            is_point_in_keep_alive_band(
+                self.monitor.bounds,
+                self.base_layout.center.top,
+                pt.x,
+                pt.y,
+            )
+        } else {
+            new_mask != 0
+        };
         self.hovered_segments_mask = new_mask;
 
-        if was_inside != is_inside {
+        if is_inside != self.shyness.is_pointer_inside() {
             let ev = if is_inside {
                 ShynessEvent::SegmentPointerEnter
             } else {
@@ -690,6 +659,10 @@ impl TaskbarManager {
             .iter_mut()
             .find(|m| m.monitor.hmonitor_raw == event.hmonitor_raw)
         {
+            // Ignore stale trigger events whenever the trigger window is hidden.
+            if !matches!(tb.shyness.state(), ShynessState::Hidden | ShynessState::Peeking) {
+                return;
+            }
             let shy_ev = if event.entered {
                 ShynessEvent::EdgeTriggerEnter
             } else {
@@ -724,6 +697,14 @@ impl TaskbarManager {
                 tb.execute_shyness_actions(coord, acts);
                 return true;
             }
+            if timer_id == tb.keep_alive_timer_id {
+                if tb.shyness.should_poll_keep_alive() {
+                    tb.poll_keep_alive(coord);
+                } else {
+                    tb.sync_keep_alive_timer(coord);
+                }
+                return true;
+            }
         }
         false
     }
@@ -752,7 +733,7 @@ impl TaskbarManager {
     }
 
     /// Processes a single UI event from a segment HWND. Returns a `PendingPopupMenu` when a
-    /// click should display a modal Win32 menu outside any `RefCell` borrow.
+    /// click should display the dark Fluent menu outside any `RefCell` borrow.
     pub fn handle_segment_event(&mut self, event: SegmentUiEvent) -> Option<PendingPopupMenu> {
         let coord = self.coordinator_hwnd;
         match event {
@@ -764,7 +745,14 @@ impl TaskbarManager {
                 {
                     let was_empty = tb.hovered_segments_mask == 0;
                     tb.hovered_segments_mask |= segment_bit(kind);
-                    if was_empty {
+                    if tb.shyness.is_occluded() {
+                        if tb.shyness.state() == ShynessState::Hiding {
+                            let acts = tb.shyness.handle_event(ShynessEvent::SegmentPointerEnter);
+                            tb.execute_shyness_actions(coord, acts);
+                        } else {
+                            tb.poll_keep_alive(coord);
+                        }
+                    } else if was_empty {
                         let acts = tb.shyness.handle_event(ShynessEvent::SegmentPointerEnter);
                         tb.execute_shyness_actions(coord, acts);
                     }
@@ -778,7 +766,11 @@ impl TaskbarManager {
                     .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
                 {
                     tb.hovered_segments_mask &= !segment_bit(kind);
-                    if tb.hovered_segments_mask == 0 {
+                    if tb.shyness.is_occluded() {
+                        // Keep-alive band is the source of truth while occluded so crossing gaps
+                        // or resting at y = monitor.bottom - 1 never triggers premature hiding.
+                        tb.poll_keep_alive(coord);
+                    } else if tb.hovered_segments_mask == 0 {
                         let acts = tb.shyness.handle_event(ShynessEvent::SegmentPointerLeave);
                         tb.execute_shyness_actions(coord, acts);
                     }
@@ -788,8 +780,8 @@ impl TaskbarManager {
             SegmentUiEvent::LeftClick {
                 hmonitor_raw,
                 item_index,
-                screen_x,
-                screen_y,
+                screen_x: _,
+                screen_y: _,
             } => {
                 let tb = self
                     .monitors
@@ -825,21 +817,59 @@ impl TaskbarManager {
                         toggle_or_activate_window(HWND(*hwnd_raw as *mut _), true);
                         None
                     }
-                    CenterItemKind::AppGroup { windows, .. } => {
-                        let entries = windows
+                    CenterItemKind::AppGroup {
+                        exe_path,
+                        launch_command: cmd,
+                        windows,
+                        ..
+                    } => {
+                        let rep_hwnd = windows
                             .iter()
-                            .map(|w| PopupMenuEntry::Item {
-                                label: truncate_menu_label(&w.title, 64),
-                                command: PopupMenuCommand::ActivateWindow(w.hwnd_raw),
-                                checked: w.is_active,
-                                enabled: true,
-                            })
-                            .collect();
+                            .find(|w| w.is_active)
+                            .or_else(|| windows.first())
+                            .map(|w| w.hwnd_raw);
+                        let header_name = resolve_app_display_name(
+                            rep_hwnd,
+                            cmd.as_deref(),
+                            exe_path.as_deref(),
+                        );
+                        let [l, _, r, _] = item.rect_dip;
+                        let anchor_center_x =
+                            tb.center.rect().left + dip_to_px((l + r) * 0.5, tb.monitor.scale);
+                        let anchor_top_y = tb.center.rect().top;
+
+                        let mut rows = Vec::with_capacity(windows.len() + 1);
+                        rows.push(MenuRow::Header(header_name));
+                        {
+                            let mut cache = self.icon_cache.borrow_mut();
+                            for w in windows {
+                                let icon = cache
+                                    .resolve_window_icon(
+                                        &self.render_ctx.wic_factory,
+                                        HWND(w.hwnd_raw as *mut _),
+                                        exe_path.as_deref(),
+                                    )
+                                    .map(|ci| MenuRowIcon::Bitmap(ci.image))
+                                    .unwrap_or(MenuRowIcon::Glyph(MenuGlyph::AppFallback));
+                                rows.push(MenuRow::Item {
+                                    label: w.title.clone(),
+                                    icon,
+                                    command: PopupMenuCommand::ActivateWindow(w.hwnd_raw),
+                                    checked: w.is_active,
+                                    enabled: true,
+                                });
+                            }
+                        }
+
                         Some(PendingPopupMenu {
                             hmonitor_raw,
-                            screen_x,
-                            screen_y,
-                            entries,
+                            monitor_bounds: tb.monitor.bounds,
+                            dpi: tb.monitor.dpi_x,
+                            anchor_center_x,
+                            anchor_top_y,
+                            appearance: self.config.appearance.clone(),
+                            render_ctx: Rc::clone(&self.render_ctx),
+                            rows,
                         })
                     }
                 }
@@ -894,27 +924,73 @@ impl TaskbarManager {
                     screen_y,
                     "Handling RightClick"
                 );
+                let tb = self
+                    .monitors
+                    .iter()
+                    .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)?;
                 let item = if kind == SegmentKind::Center {
-                    let tb = self
-                        .monitors
-                        .iter()
-                        .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)?;
                     item_index.and_then(|idx| tb.center_items.get(idx))
                 } else {
                     None
                 };
 
-                let mut entries = Vec::new();
+                let seg_rect = match kind {
+                    SegmentKind::Left => tb
+                        .left
+                        .as_ref()
+                        .map(|w| w.rect())
+                        .unwrap_or(tb.base_layout.center),
+                    SegmentKind::Center => tb.center.rect(),
+                    SegmentKind::Right => tb.right.rect(),
+                };
+
+                let (anchor_center_x, anchor_top_y) = match item {
+                    Some(it)
+                        if matches!(
+                            it.kind,
+                            CenterItemKind::PinnedApp { .. }
+                                | CenterItemKind::Window { .. }
+                                | CenterItemKind::AppGroup { .. }
+                        ) =>
+                    {
+                        let [l, _, r, _] = it.rect_dip;
+                        (
+                            tb.center.rect().left + dip_to_px((l + r) * 0.5, tb.monitor.scale),
+                            tb.center.rect().top,
+                        )
+                    }
+                    _ => (screen_x, seg_rect.top),
+                };
+
+                let mut rows = Vec::new();
                 match item.map(|i| &i.kind) {
                     Some(CenterItemKind::PinnedApp { exe_path, .. }) => {
-                        entries.push(PopupMenuEntry::Item {
-                            label: "Запустить".to_string(),
+                        let display_name =
+                            resolve_app_display_name(None, Some(exe_path), Some(exe_path));
+                        let jl = load_app_jump_list(
+                            &self.render_ctx.wic_factory,
+                            None,
+                            Some(exe_path),
+                            Some(exe_path),
+                            self.config.taskbar.jump_list_max_items,
+                        );
+                        push_jump_list_rows(&mut rows, jl);
+                        let app_icon = self
+                            .icon_cache
+                            .borrow_mut()
+                            .resolve_exe_icon(&self.render_ctx.wic_factory, exe_path)
+                            .map(|ci| MenuRowIcon::Bitmap(ci.image))
+                            .unwrap_or(MenuRowIcon::Glyph(MenuGlyph::AppFallback));
+                        rows.push(MenuRow::Item {
+                            label: display_name,
+                            icon: app_icon,
                             command: PopupMenuCommand::LaunchApp(exe_path.clone()),
                             checked: false,
                             enabled: true,
                         });
-                        entries.push(PopupMenuEntry::Item {
+                        rows.push(MenuRow::Item {
                             label: "Открепить от панели задач".to_string(),
+                            icon: MenuRowIcon::Glyph(MenuGlyph::Unpin),
                             command: PopupMenuCommand::TogglePin(exe_path.clone()),
                             checked: false,
                             enabled: true,
@@ -927,27 +1003,57 @@ impl TaskbarManager {
                         is_pinned,
                         ..
                     }) => {
+                        let display_name = resolve_app_display_name(
+                            Some(*hwnd_raw),
+                            cmd.as_deref(),
+                            exe_path.as_deref(),
+                        );
+                        let jl = load_app_jump_list(
+                            &self.render_ctx.wic_factory,
+                            Some(*hwnd_raw),
+                            exe_path.as_deref(),
+                            cmd.as_deref(),
+                            self.config.taskbar.jump_list_max_items,
+                        );
+                        push_jump_list_rows(&mut rows, jl);
+                        let app_icon = self
+                            .icon_cache
+                            .borrow_mut()
+                            .resolve_window_icon(
+                                &self.render_ctx.wic_factory,
+                                HWND(*hwnd_raw as *mut _),
+                                exe_path.as_deref(),
+                            )
+                            .map(|ci| MenuRowIcon::Bitmap(ci.image))
+                            .unwrap_or(MenuRowIcon::Glyph(MenuGlyph::AppFallback));
                         if let Some(target) = cmd.as_deref().or(exe_path.as_deref()) {
-                            entries.push(PopupMenuEntry::Item {
+                            rows.push(MenuRow::Item {
+                                label: display_name,
+                                icon: app_icon,
+                                command: PopupMenuCommand::LaunchApp(target.to_string()),
+                                checked: false,
+                                enabled: true,
+                            });
+                            rows.push(MenuRow::Item {
                                 label: if *is_pinned {
                                     "Открепить от панели задач"
                                 } else {
                                     "Закрепить на панели задач"
                                 }
                                 .to_string(),
+                                icon: MenuRowIcon::Glyph(if *is_pinned {
+                                    MenuGlyph::Unpin
+                                } else {
+                                    MenuGlyph::Pin
+                                }),
                                 command: PopupMenuCommand::TogglePin(target.to_string()),
                                 checked: false,
                                 enabled: true,
                             });
-                            entries.push(PopupMenuEntry::Item {
-                                label: "Новое окно".to_string(),
-                                command: PopupMenuCommand::LaunchApp(target.to_string()),
-                                checked: false,
-                                enabled: true,
-                            });
                         }
-                        entries.push(PopupMenuEntry::Item {
+                        rows.push(MenuRow::Item {
                             label: "Закрыть окно".to_string(),
+                            icon: MenuRowIcon::Glyph(MenuGlyph::Close),
                             command: PopupMenuCommand::CloseWindows(vec![*hwnd_raw]),
                             checked: false,
                             enabled: true,
@@ -960,27 +1066,67 @@ impl TaskbarManager {
                         is_pinned,
                         ..
                     }) => {
+                        let rep_hwnd = windows
+                            .iter()
+                            .find(|w| w.is_active)
+                            .or_else(|| windows.first())
+                            .map(|w| w.hwnd_raw);
+                        let display_name = resolve_app_display_name(
+                            rep_hwnd,
+                            cmd.as_deref(),
+                            exe_path.as_deref(),
+                        );
+                        let jl = load_app_jump_list(
+                            &self.render_ctx.wic_factory,
+                            rep_hwnd,
+                            exe_path.as_deref(),
+                            cmd.as_deref(),
+                            self.config.taskbar.jump_list_max_items,
+                        );
+                        push_jump_list_rows(&mut rows, jl);
+                        let app_icon = {
+                            let mut cache = self.icon_cache.borrow_mut();
+                            match rep_hwnd {
+                                Some(raw) => cache.resolve_window_icon(
+                                    &self.render_ctx.wic_factory,
+                                    HWND(raw as *mut _),
+                                    exe_path.as_deref(),
+                                ),
+                                None => exe_path
+                                    .as_deref()
+                                    .and_then(|p| cache.resolve_exe_icon(&self.render_ctx.wic_factory, p)),
+                            }
+                            .map(|ci| MenuRowIcon::Bitmap(ci.image))
+                            .unwrap_or(MenuRowIcon::Glyph(MenuGlyph::AppFallback))
+                        };
                         if let Some(target) = cmd.as_deref().or(exe_path.as_deref()) {
-                            entries.push(PopupMenuEntry::Item {
+                            rows.push(MenuRow::Item {
+                                label: display_name,
+                                icon: app_icon,
+                                command: PopupMenuCommand::LaunchApp(target.to_string()),
+                                checked: false,
+                                enabled: true,
+                            });
+                            rows.push(MenuRow::Item {
                                 label: if *is_pinned {
                                     "Открепить от панели задач"
                                 } else {
                                     "Закрепить на панели задач"
                                 }
                                 .to_string(),
+                                icon: MenuRowIcon::Glyph(if *is_pinned {
+                                    MenuGlyph::Unpin
+                                } else {
+                                    MenuGlyph::Pin
+                                }),
                                 command: PopupMenuCommand::TogglePin(target.to_string()),
                                 checked: false,
                                 enabled: true,
                             });
-                            entries.push(PopupMenuEntry::Item {
-                                label: "Новое окно".to_string(),
-                                command: PopupMenuCommand::LaunchApp(target.to_string()),
-                                checked: false,
-                                enabled: true,
-                            });
                         }
-                        entries.push(PopupMenuEntry::Item {
-                            label: "Закрыть все окна".to_string(),
+                        rows.push(MenuRow::Item {
+                            label: format!("Закрыть все окна ({})", windows.len()),
+                            icon: MenuRowIcon::Glyph(MenuGlyph::Close),
                             command: PopupMenuCommand::CloseWindows(
                                 windows.iter().map(|w| w.hwnd_raw).collect(),
                             ),
@@ -989,28 +1135,40 @@ impl TaskbarManager {
                         });
                     }
                     Some(CenterItemKind::System(_)) | None => {
-                        entries.push(PopupMenuEntry::Item {
-                            label: "Настройки AuraBar (Этап 4)".to_string(),
-                            command: PopupMenuCommand::ExitAuraBar,
+                        rows.push(MenuRow::Item {
+                            label: "Диспетчер задач".to_string(),
+                            icon: MenuRowIcon::Glyph(MenuGlyph::TaskManager),
+                            command: PopupMenuCommand::LaunchTaskManager,
+                            checked: false,
+                            enabled: true,
+                        });
+                        rows.push(MenuRow::Item {
+                            label: "Настройки AuraBar".to_string(),
+                            icon: MenuRowIcon::Glyph(MenuGlyph::Settings),
+                            command: PopupMenuCommand::OpenSettings,
                             checked: false,
                             enabled: is_settings_available(),
+                        });
+                        rows.push(MenuRow::Separator);
+                        rows.push(MenuRow::Item {
+                            label: "Выход из AuraBar".to_string(),
+                            icon: MenuRowIcon::Glyph(MenuGlyph::Exit),
+                            command: PopupMenuCommand::ExitAuraBar,
+                            checked: false,
+                            enabled: true,
                         });
                     }
                 }
 
-                entries.push(PopupMenuEntry::Separator);
-                entries.push(PopupMenuEntry::Item {
-                    label: "Выход из AuraBar".to_string(),
-                    command: PopupMenuCommand::ExitAuraBar,
-                    checked: false,
-                    enabled: true,
-                });
-
                 Some(PendingPopupMenu {
                     hmonitor_raw,
-                    screen_x,
-                    screen_y,
-                    entries,
+                    monitor_bounds: tb.monitor.bounds,
+                    dpi: tb.monitor.dpi_x,
+                    anchor_center_x,
+                    anchor_top_y,
+                    appearance: self.config.appearance.clone(),
+                    render_ctx: Rc::clone(&self.render_ctx),
+                    rows,
                 })
             }
         }
@@ -1033,12 +1191,24 @@ impl TaskbarManager {
                 launch_command(&target);
                 false
             }
+            PopupMenuCommand::LaunchJumpListItem(target) => {
+                launch_jump_list_target(&target);
+                false
+            }
+            PopupMenuCommand::LaunchTaskManager => {
+                launch_command("taskmgr.exe");
+                false
+            }
             PopupMenuCommand::TogglePin(target) => {
                 self.toggle_pin_app(config_path, &target, windows);
                 false
             }
             PopupMenuCommand::CloseWindows(hwnds) => {
                 close_windows_async(&hwnds);
+                false
+            }
+            PopupMenuCommand::OpenSettings => {
+                debug!("AuraBar Settings placeholder clicked (Stage 4)");
                 false
             }
             PopupMenuCommand::ExitAuraBar => true,
@@ -1080,5 +1250,32 @@ impl TaskbarManager {
 impl Drop for TaskbarManager {
     fn drop(&mut self) {
         self.kill_all_timers();
+    }
+}
+
+fn push_jump_list_rows(rows: &mut Vec<MenuRow>, jl: jumplist::AppJumpList) {
+    let mut added = false;
+    for cat in jl.categories {
+        if cat.items.is_empty() {
+            continue;
+        }
+        added = true;
+        rows.push(MenuRow::Header(cat.title));
+        for entry in cat.items {
+            let icon = entry
+                .icon
+                .map(MenuRowIcon::Bitmap)
+                .unwrap_or(MenuRowIcon::Glyph(MenuGlyph::AppFallback));
+            rows.push(MenuRow::Item {
+                label: entry.title,
+                icon,
+                command: PopupMenuCommand::LaunchJumpListItem(entry.launch),
+                checked: false,
+                enabled: true,
+            });
+        }
+    }
+    if added {
+        rows.push(MenuRow::Separator);
     }
 }

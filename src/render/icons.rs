@@ -269,7 +269,7 @@ fn extract_exe_icon(exe_path: &str) -> Option<OwnedIcon> {
 }
 
 /// Converts any `HICON` to a premultiplied 32bpp BGRA pixel buffer using WIC.
-fn hicon_to_bgra_premultiplied(wic: &IWICImagingFactory, hicon: HICON) -> Option<IconImage> {
+pub(crate) fn hicon_to_bgra_premultiplied(wic: &IWICImagingFactory, hicon: HICON) -> Option<IconImage> {
     if hicon.is_invalid() {
         return None;
     }

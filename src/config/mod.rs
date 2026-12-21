@@ -42,6 +42,7 @@ impl AuraConfig {
         self.taskbar.bottom_margin_dip = self.taskbar.bottom_margin_dip.clamp(0.0, 64.0);
         self.taskbar.edge_margin_dip = self.taskbar.edge_margin_dip.clamp(0.0, 64.0);
         self.taskbar.segment_gap_dip = self.taskbar.segment_gap_dip.clamp(0.0, 64.0);
+        self.taskbar.jump_list_max_items = self.taskbar.jump_list_max_items.clamp(0, 30);
 
         self.appearance.tint_opacity = self.appearance.tint_opacity.clamp(0.0, 1.0);
         self.appearance.corner_radius_dip = self.appearance.corner_radius_dip.clamp(0.0, 24.0);
@@ -230,6 +231,7 @@ pub struct TaskbarConfig {
     pub secondary_monitor_filter: MonitorWindowFilter,
     pub pinned_apps: Vec<String>,
     pub custom_start_icon: Option<String>,
+    pub jump_list_max_items: usize,
 }
 
 impl Default for TaskbarConfig {
@@ -247,6 +249,7 @@ impl Default for TaskbarConfig {
             secondary_monitor_filter: MonitorWindowFilter::ThisMonitor,
             pinned_apps: Vec::new(),
             custom_start_icon: None,
+            jump_list_max_items: 13,
         }
     }
 }
@@ -449,6 +452,7 @@ mod tests {
         let mut cfg = AuraConfig::default();
         cfg.taskbar.bottom_margin_dip = -5.0;
         cfg.taskbar.edge_margin_dip = 999.0;
+        cfg.taskbar.jump_list_max_items = 99;
         cfg.appearance.tint_opacity = 2.5;
         cfg.appearance.corner_radius_dip = -1.0;
         cfg.shyness.animation_ms = 5;
@@ -458,11 +462,13 @@ mod tests {
 
         assert_eq!(cfg.taskbar.bottom_margin_dip, 0.0);
         assert_eq!(cfg.taskbar.edge_margin_dip, 64.0);
+        assert_eq!(cfg.taskbar.jump_list_max_items, 30);
         assert_eq!(cfg.appearance.tint_opacity, 1.0);
         assert_eq!(cfg.appearance.corner_radius_dip, 0.0);
         assert_eq!(cfg.shyness.animation_ms, 50);
         assert_eq!(cfg.shyness.trigger_height_px, 1);
         assert_eq!(cfg.start_menu.max_pinned_items, 20);
+        assert_eq!(TaskbarConfig::default().jump_list_max_items, 13);
     }
 
     #[test]

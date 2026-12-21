@@ -41,6 +41,7 @@ const IGNORED_OCCLUSION_CLASSES: &[&str] = &[
     "AuraBarSegmentWindow",
     "AuraBarCoordinatorWindow",
     "AuraBarEdgeTriggerWindow",
+    "AuraBarPopupMenuWindow",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

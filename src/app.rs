@@ -23,7 +23,7 @@ use crate::shyness::trigger::drain_trigger_events;
 use crate::taskbar::segment::drain_segment_events;
 use crate::taskbar::window_tracker::WindowTracker;
 use crate::taskbar::{
-    show_native_popup_menu, PendingPopupMenu, TaskbarManager, TIMER_OCCLUSION_DEBOUNCE,
+    show_fluent_popup_menu, PendingPopupMenu, TaskbarManager, TIMER_OCCLUSION_DEBOUNCE,
 };
 use crate::win32::failsafe::{
     clear_coordinator_hwnd, register_emergency_hotkey, rehide_native_taskbar_if_active,
@@ -78,6 +78,7 @@ struct CoordinatorState {
     taskbar_manager: TaskbarManager,
     window_tracker: WindowTracker,
     occlusion_debounce_armed: bool,
+    popup_menu_open: bool,
 }
 
 /// Hidden top-level coordinator window (NOT `HWND_MESSAGE` so it receives system broadcasts:
@@ -125,6 +126,7 @@ impl AppCoordinator {
             taskbar_manager,
             window_tracker,
             occlusion_debounce_armed: false,
+            popup_menu_open: false,
         }));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
@@ -365,20 +367,26 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         match cell.try_borrow_mut() {
                             Ok(mut state) => {
                                 let menu = state.taskbar_manager.handle_segment_event(ev);
-                                if let Some(ref m) = menu {
+                                if state.popup_menu_open {
+                                    None
+                                } else if let Some(m) = menu {
+                                    state.popup_menu_open = true;
                                     state.taskbar_manager.set_monitor_lock(m.hmonitor_raw, true);
+                                    Some(m)
+                                } else {
+                                    None
                                 }
-                                menu
                             }
                             Err(_) => None,
                         }
                     };
 
                     if let Some(menu) = pending_menu {
-                        // RefCell borrow is strictly dropped across TrackPopupMenuEx's nested loop.
-                        let chosen = show_native_popup_menu(hwnd, &menu);
+                        // RefCell borrow is strictly dropped across the popup menu's modal loop.
+                        let chosen = show_fluent_popup_menu(&menu);
                         let mut should_exit = false;
                         if let Ok(mut state) = cell.try_borrow_mut() {
+                            state.popup_menu_open = false;
                             state
                                 .taskbar_manager
                                 .set_monitor_lock(menu.hmonitor_raw, false);

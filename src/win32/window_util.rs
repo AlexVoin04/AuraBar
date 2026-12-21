@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Storage::EnhancedStorage::{
     PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
+    PKEY_AppUserModel_RelaunchDisplayNameResource,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PropVariantClear, PropVariantToString, PROPVARIANT,
@@ -20,11 +21,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Variant::{VT_EMPTY, VT_NULL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, SetActiveWindow, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY, VK_LWIN,
+    SendInput, SetActiveWindow, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{SHLoadIndirectString, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow,
@@ -106,6 +107,7 @@ impl Drop for ThreadAttachGuard {
 pub struct WindowAppProperties {
     pub relaunch_command: Option<String>,
     pub app_user_model_id: Option<String>,
+    pub relaunch_display_name_resource: Option<String>,
 }
 
 fn root_owner_or_self(hwnd: HWND) -> HWND {
@@ -275,7 +277,43 @@ pub fn toggle_or_activate_window(target: HWND, allow_minimize: bool) {
     );
 }
 
-fn read_store_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
+/// Brings `target` to the foreground reliably even when invoked from a `WS_EX_NOACTIVATE`
+/// taskbar segment window, attaching briefly to the foreground thread if needed.
+pub fn force_foreground_window(target: HWND) {
+    if target.is_invalid() {
+        return;
+    }
+
+    unsafe {
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        let _ = SetActiveWindow(target);
+        let _ = SetFocus(Some(target));
+    }
+
+    if unsafe { GetForegroundWindow() } == target {
+        return;
+    }
+
+    let fg = unsafe { GetForegroundWindow() };
+    let cur_tid = unsafe { GetCurrentThreadId() };
+    let fg_tid = if !fg.is_invalid() {
+        unsafe { GetWindowThreadProcessId(fg, None) }
+    } else {
+        0
+    };
+    let target_tid = unsafe { GetWindowThreadProcessId(target, None) };
+    let _attach = ThreadAttachGuard::attach(cur_tid, fg_tid, target_tid);
+    unsafe {
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        let _ = SetActiveWindow(target);
+        let _ = SetFocus(Some(target));
+    }
+}
+
+/// Reads a string property value from an `IPropertyStore`, returning `None` if missing or empty.
+pub fn read_property_store_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
     let raw = unsafe { store.GetValue(key).ok()? };
     let owned = OwnedPropVariant(raw);
     let vt = unsafe { owned.0.Anonymous.Anonymous.vt };
@@ -295,8 +333,28 @@ fn read_store_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String
     }
 }
 
-/// Reads `PKEY_AppUserModel_RelaunchCommand` and `PKEY_AppUserModel_ID` from a window's
-/// `IPropertyStore` via `SHGetPropertyStoreForWindow`.
+/// Resolves Windows indirect resource strings (`@dll,-id`) via `SHLoadIndirectString`.
+/// Non-resource strings and resolution failures fall back to the trimmed original string.
+pub fn resolve_indirect_string(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('@') {
+        return trimmed.to_string();
+    }
+    let wide = to_wide_null(trimmed);
+    let mut out = [0u16; 512];
+    let ok = unsafe { SHLoadIndirectString(PCWSTR(wide.as_ptr()), &mut out, None).is_ok() };
+    if ok {
+        let decoded = wide_slice_to_string(&out);
+        let resolved = decoded.trim();
+        if !resolved.is_empty() {
+            return resolved.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Reads `PKEY_AppUserModel_RelaunchCommand`, `PKEY_AppUserModel_ID`, and
+/// `PKEY_AppUserModel_RelaunchDisplayNameResource` from a window's `IPropertyStore`.
 pub fn read_window_app_properties(hwnd: HWND) -> WindowAppProperties {
     if hwnd.is_invalid() {
         return WindowAppProperties::default();
@@ -304,11 +362,14 @@ pub fn read_window_app_properties(hwnd: HWND) -> WindowAppProperties {
     let Ok(store) = (unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) }) else {
         return WindowAppProperties::default();
     };
-    let relaunch_command = read_store_string(&store, &PKEY_AppUserModel_RelaunchCommand);
-    let app_user_model_id = read_store_string(&store, &PKEY_AppUserModel_ID);
+    let relaunch_command = read_property_store_string(&store, &PKEY_AppUserModel_RelaunchCommand);
+    let app_user_model_id = read_property_store_string(&store, &PKEY_AppUserModel_ID);
+    let relaunch_display_name_resource =
+        read_property_store_string(&store, &PKEY_AppUserModel_RelaunchDisplayNameResource);
     WindowAppProperties {
         relaunch_command,
         app_user_model_id,
+        relaunch_display_name_resource,
     }
 }
 
@@ -673,6 +734,7 @@ mod tests {
         let props1 = WindowAppProperties {
             relaunch_command: Some("\"C:\\Program Files\\Git\\git-bash.exe\" --cd-to-home".into()),
             app_user_model_id: Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into()),
+            ..Default::default()
         };
         assert_eq!(
             resolve_launch_command(&props1, mintty, git_bash_exists).as_deref(),
@@ -683,6 +745,7 @@ mod tests {
         let props2 = WindowAppProperties {
             relaunch_command: None,
             app_user_model_id: Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into()),
+            ..Default::default()
         };
         assert_eq!(
             resolve_launch_command(&props2, Some("C:\\Windows\\System32\\ApplicationFrameHost.exe"), |_| false)
@@ -694,6 +757,7 @@ mod tests {
         let props3 = WindowAppProperties {
             relaunch_command: None,
             app_user_model_id: Some("GitForWindows.Bash".into()),
+            ..Default::default()
         };
         assert_eq!(
             resolve_launch_command(&props3, mintty, git_bash_exists).as_deref(),
