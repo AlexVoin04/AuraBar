@@ -118,7 +118,7 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
     let _render_ctx = RenderContext::new()?;
     let monitors = enumerate_monitors();
 
-    println!("AuraBar Stage 1 environment check: OK");
+    println!("AuraBar Stage 2 environment check: OK");
     println!("  DPI awareness : Per-Monitor DPI v2 requested");
     println!("  Config path   : {}", cfg_path.display());
     println!(
@@ -127,6 +127,7 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
     );
     println!("  Direct2D      : ID2D1Factory OK");
     println!("  DirectWrite   : IDWriteFactory OK");
+    println!("  WIC           : IWICImagingFactory OK");
     println!("  Monitors      : {}", monitors.len());
 
     for (idx, mon) in monitors.iter().enumerate() {
@@ -234,7 +235,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Step 7: Create floating segment windows, coordinator HWND, config watcher, and run loop.
     let coordinator = AppCoordinator::new(config_path, config)?;
-    info!("AuraBar Stage 1 running (press Ctrl+Alt+Shift+Backspace for emergency exit)");
+    info!("AuraBar Stage 2 running (press Ctrl+Alt+Shift+Backspace for emergency exit)");
     coordinator.run_message_loop();
 
     // Explicit drop order: coordinator -> taskbar_guard -> com -> single_instance.

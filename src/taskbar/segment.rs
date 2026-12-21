@@ -1,37 +1,103 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::mem::size_of;
 use std::rc::Rc;
 use std::sync::Once;
 
-use tracing::warn;
+use tracing::{debug, warn};
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, HBRUSH, InvalidateRect, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, HBRUSH, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, IsWindow,
-    LoadCursorW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-    WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_CAPTURECHANGED,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{AppearanceConfig, SizePreset};
+use crate::render::icons::IconCache;
 use crate::render::surface::SegmentSurface;
 use crate::render::RenderContext;
+use crate::taskbar::items::{hit_test_center_item, CenterItemLayout};
 use crate::taskbar::layout::SegmentKind;
+use crate::win32::dpi::{dpi_to_scale, px_to_dip};
 use crate::win32::dwm::apply_segment_backdrop;
 use crate::win32::monitor::RectPx;
+use crate::win32::{WM_APP_DPI_CHANGED, WM_APP_SEGMENT_EVENT};
 
 const SEGMENT_CLASS_NAME: PCWSTR = w!("AuraBarSegmentWindow");
 
 static REGISTER_SEGMENT_CLASS: Once = Once::new();
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentUiEvent {
+    PointerEnter {
+        hmonitor_raw: isize,
+        kind: SegmentKind,
+    },
+    PointerLeave {
+        hmonitor_raw: isize,
+        kind: SegmentKind,
+    },
+    LeftClick {
+        hmonitor_raw: isize,
+        item_index: usize,
+        screen_x: i32,
+        screen_y: i32,
+    },
+    MiddleClick {
+        hmonitor_raw: isize,
+        item_index: usize,
+    },
+    RightClick {
+        hmonitor_raw: isize,
+        kind: SegmentKind,
+        item_index: Option<usize>,
+        screen_x: i32,
+        screen_y: i32,
+    },
+}
+
+thread_local! {
+    static SEGMENT_EVENT_QUEUE: RefCell<VecDeque<SegmentUiEvent>> = const { RefCell::new(VecDeque::new()) };
+}
+
+pub fn drain_segment_events() -> Vec<SegmentUiEvent> {
+    SEGMENT_EVENT_QUEUE.with(|q| q.borrow_mut().drain(..).collect())
+}
+
+fn push_segment_event(coordinator_hwnd: HWND, event: SegmentUiEvent) {
+    SEGMENT_EVENT_QUEUE.with(|q| {
+        q.borrow_mut().push_back(event);
+    });
+    if !coordinator_hwnd.is_invalid() {
+        unsafe {
+            let _ = PostMessageW(
+                Some(coordinator_hwnd),
+                WM_APP_SEGMENT_EVENT,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
 fn ensure_segment_class_registered() {
     REGISTER_SEGMENT_CLASS.call_once(|| unsafe {
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(segment_wnd_proc),
             hInstance: hinstance.into(),
@@ -50,29 +116,42 @@ fn ensure_segment_class_registered() {
 
 struct SegmentState {
     kind: SegmentKind,
+    hmonitor_raw: isize,
+    coordinator_hwnd: HWND,
     dpi: u32,
     label: String,
     appearance: AppearanceConfig,
     preset: SizePreset,
     render_ctx: Rc<RenderContext>,
+    icon_cache: Rc<RefCell<IconCache>>,
     surface: SegmentSurface,
+    items: Vec<CenterItemLayout>,
+    separator_x_dip: Option<f32>,
+    hovered_idx: Option<usize>,
+    pressed_idx: Option<usize>,
+    mouse_tracking: bool,
 }
 
 /// Independent floating Win32 HWND representing one AuraBar segment pill.
 pub struct SegmentWindow {
     hwnd: HWND,
     rect: RectPx,
+    visible: bool,
 }
 
 impl SegmentWindow {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         kind: SegmentKind,
+        hmonitor_raw: isize,
+        coordinator_hwnd: HWND,
         rect: RectPx,
         dpi: u32,
         label: String,
         appearance: AppearanceConfig,
         preset: SizePreset,
         render_ctx: Rc<RenderContext>,
+        icon_cache: Rc<RefCell<IconCache>>,
     ) -> Result<Self> {
         ensure_segment_class_registered();
 
@@ -103,15 +182,23 @@ impl SegmentWindow {
             rect.height().max(1) as u32,
             dpi,
         );
-        let state = Box::new(SegmentState {
+        let state = Box::new(RefCell::new(SegmentState {
             kind,
+            hmonitor_raw,
+            coordinator_hwnd,
             dpi: dpi.max(96),
             label,
             appearance: appearance.clone(),
             preset,
             render_ctx,
+            icon_cache,
             surface,
-        });
+            items: Vec::new(),
+            separator_x_dip: None,
+            hovered_idx: None,
+            pressed_idx: None,
+            mouse_tracking: false,
+        }));
         let raw_state = Box::into_raw(state);
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state as isize);
@@ -119,50 +206,208 @@ impl SegmentWindow {
 
         apply_segment_backdrop(hwnd, &appearance);
 
-        let window = Self { hwnd, rect };
+        let window = Self {
+            hwnd,
+            rect,
+            visible: true,
+        };
         window.invalidate();
         window.show();
         Ok(window)
     }
 
-    pub fn set_rect(&mut self, rect: RectPx, dpi: u32) {
-        self.rect = rect;
+    /// Updates segment geometry with a vertical slide offset and visibility flag while
+    /// avoiding redundant `SetWindowPos` and `ID2D1HwndRenderTarget::Resize` calls.
+    pub fn set_rect_with_offset(
+        &mut self,
+        base_rect: RectPx,
+        y_offset_px: i32,
+        dpi: u32,
+        visible: bool,
+    ) {
+        let target_rect = RectPx::new(
+            base_rect.left,
+            base_rect.top + y_offset_px,
+            base_rect.right,
+            base_rect.bottom + y_offset_px,
+        );
+        let eff_dpi = dpi.max(96);
+        let size_changed =
+            target_rect.width() != self.rect.width() || target_rect.height() != self.rect.height();
+        let rect_changed = target_rect != self.rect;
+        let vis_changed = self.visible != visible;
+
+        let mut dpi_changed = false;
+        unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    dpi_changed = state.dpi != eff_dpi;
+                    if size_changed || dpi_changed {
+                        state.dpi = eff_dpi;
+                        state.surface.resize(
+                            target_rect.width().max(1) as u32,
+                            target_rect.height().max(1) as u32,
+                            eff_dpi,
+                        );
+                    }
+                }
+            }
+        }
+
+        if rect_changed || (vis_changed && visible) {
+            unsafe {
+                let flags = if visible {
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE
+                } else {
+                    SWP_NOACTIVATE
+                };
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    target_rect.left,
+                    target_rect.top,
+                    target_rect.width().max(1),
+                    target_rect.height().max(1),
+                    flags,
+                );
+            }
+            self.rect = target_rect;
+        }
+
+        if vis_changed {
+            self.visible = visible;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+
+        if size_changed || dpi_changed || (vis_changed && visible) {
+            self.invalidate();
+        }
+    }
+
+    /// Fast move-only update used during Intelli-Hide slide animations.
+    pub fn set_slide_position(&mut self, base_rect: RectPx, y_offset_px: i32, visible: bool) {
+        let target_rect = RectPx::new(
+            base_rect.left,
+            base_rect.top + y_offset_px,
+            base_rect.right,
+            base_rect.bottom + y_offset_px,
+        );
+        let vis_changed = self.visible != visible;
+        let moved = target_rect.left != self.rect.left || target_rect.top != self.rect.top;
+
+        if moved || (vis_changed && visible) {
+            unsafe {
+                let flags = if visible {
+                    SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE
+                } else {
+                    SWP_NOSIZE | SWP_NOACTIVATE
+                };
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    target_rect.left,
+                    target_rect.top,
+                    0,
+                    0,
+                    flags,
+                );
+            }
+            self.rect = target_rect;
+        }
+
+        if vis_changed {
+            self.visible = visible;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+            if visible {
+                self.invalidate();
+            }
+        }
+    }
+
+    /// Guarantees the segment is unhidden, placed at `base_rect` shifted by `y_offset_px`,
+    /// lifted to `HWND_TOPMOST`, and repainted (used on `Hidden -> Showing` and `progress == 0`).
+    pub fn ensure_visible_topmost(&mut self, base_rect: RectPx, y_offset_px: i32) {
+        let target_rect = RectPx::new(
+            base_rect.left,
+            base_rect.top + y_offset_px,
+            base_rect.right,
+            base_rect.bottom + y_offset_px,
+        );
+        self.rect = target_rect;
+        self.visible = true;
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
-                rect.left,
-                rect.top,
-                rect.width().max(1),
-                rect.height().max(1),
-                SWP_NOACTIVATE,
+                target_rect.left,
+                target_rect.top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
             );
-            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut SegmentState;
-            if let Some(state) = ptr.as_mut() {
-                state.dpi = dpi.max(96);
-                state.surface.resize(
-                    rect.width().max(1) as u32,
-                    rect.height().max(1) as u32,
-                    state.dpi,
-                );
-            }
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
         self.invalidate();
+    }
+
+    pub fn set_center_model(
+        &mut self,
+        items: Vec<CenterItemLayout>,
+        separator_x_dip: Option<f32>,
+    ) {
+        let changed = unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    let diff = state.items != items || state.separator_x_dip != separator_x_dip;
+                    state.items = items;
+                    state.separator_x_dip = separator_x_dip;
+                    if let Some(h) = state.hovered_idx {
+                        if h >= state.items.len() {
+                            state.hovered_idx = None;
+                        }
+                    }
+                    if let Some(p) = state.pressed_idx {
+                        if p >= state.items.len() {
+                            state.pressed_idx = None;
+                        }
+                    }
+                    diff
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.invalidate();
+        }
     }
 
     pub fn update_style(&mut self, appearance: &AppearanceConfig, preset: SizePreset) {
         apply_segment_backdrop(self.hwnd, appearance);
         unsafe {
-            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut SegmentState;
-            if let Some(state) = ptr.as_mut() {
-                state.appearance = appearance.clone();
-                state.preset = preset;
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.appearance = appearance.clone();
+                    state.preset = preset;
+                }
             }
         }
         self.invalidate();
     }
 
     pub fn assert_topmost(&self) {
+        if !self.visible {
+            return;
+        }
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -191,13 +436,22 @@ impl SegmentWindow {
     pub fn rect(&self) -> RectPx {
         self.rect
     }
+
+    pub fn contains_screen_point(&self, x: i32, y: i32) -> bool {
+        self.visible
+            && x >= self.rect.left
+            && x < self.rect.right
+            && y >= self.rect.top
+            && y < self.rect.bottom
+    }
 }
 
 impl Drop for SegmentWindow {
     fn drop(&mut self) {
         unsafe {
             if IsWindow(Some(self.hwnd)).as_bool() {
-                let raw = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0) as *mut SegmentState;
+                let raw = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0)
+                    as *mut RefCell<SegmentState>;
                 let _ = DestroyWindow(self.hwnd);
                 if !raw.is_null() {
                     drop(Box::from_raw(raw));
@@ -205,6 +459,20 @@ impl Drop for SegmentWindow {
             }
         }
     }
+}
+
+fn client_coords_from_lparam(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}
+
+fn to_screen_point(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
+    let mut pt = POINT { x, y };
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut pt);
+    }
+    (pt.x, pt.y)
 }
 
 unsafe extern "system" fn segment_wnd_proc(
@@ -219,34 +487,339 @@ unsafe extern "system" fn segment_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _hdc = BeginPaint(hwnd, &mut ps);
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SegmentState;
-            if let Some(state) = ptr.as_mut() {
-                state.surface.paint_stage1_placeholder(
-                    &state.render_ctx,
-                    state.kind,
-                    &state.appearance,
-                    state.preset,
-                    &state.label,
-                );
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    if state.kind == SegmentKind::Center {
+                        let SegmentState {
+                            render_ctx,
+                            appearance,
+                            preset,
+                            items,
+                            separator_x_dip,
+                            hovered_idx,
+                            pressed_idx,
+                            icon_cache,
+                            surface,
+                            ..
+                        } = &mut *state;
+                        if let Ok(mut cache) = icon_cache.try_borrow_mut() {
+                            surface.paint_center_segment(
+                                render_ctx,
+                                appearance,
+                                *preset,
+                                items,
+                                *separator_x_dip,
+                                *hovered_idx,
+                                *pressed_idx,
+                                &mut cache,
+                            );
+                        }
+                    } else {
+                        let SegmentState {
+                            render_ctx,
+                            kind,
+                            appearance,
+                            preset,
+                            label,
+                            surface,
+                            ..
+                        } = &mut *state;
+                        surface.paint_stage1_placeholder(
+                            render_ctx,
+                            *kind,
+                            appearance,
+                            *preset,
+                            label,
+                        );
+                    }
+                }
             }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
-        WM_DPICHANGED => {
-            let new_dpi = (wparam.0 & 0xFFFF) as u32;
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SegmentState;
-            if let Some(state) = ptr.as_mut() {
-                let mut client = RECT::default();
-                if GetClientRect(hwnd, &mut client).is_ok() {
-                    state.dpi = new_dpi.max(96);
-                    state.surface.resize(
-                        (client.right - client.left).max(1) as u32,
-                        (client.bottom - client.top).max(1) as u32,
-                        state.dpi,
-                    );
+        WM_MOUSEMOVE => {
+            let (cx, cy) = client_coords_from_lparam(lparam);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            let (emit_enter, needs_repaint) = match ptr.as_ref() {
+                Some(cell) => match cell.try_borrow_mut() {
+                    Ok(mut st) => {
+                        let mut enter = None;
+                        if !st.mouse_tracking {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            if TrackMouseEvent(&mut tme).is_ok() {
+                                st.mouse_tracking = true;
+                                enter = Some((st.coordinator_hwnd, st.hmonitor_raw, st.kind));
+                            }
+                        }
+                        let mut repaint = false;
+                        if st.kind == SegmentKind::Center {
+                            let scale = dpi_to_scale(st.dpi);
+                            let hit = hit_test_center_item(
+                                &st.items,
+                                px_to_dip(cx, scale),
+                                px_to_dip(cy, scale),
+                            );
+                            if hit != st.hovered_idx {
+                                st.hovered_idx = hit;
+                                repaint = true;
+                            }
+                        }
+                        (enter, repaint)
+                    }
+                    Err(_) => (None, false),
+                },
+                None => (None, false),
+            };
+            if needs_repaint {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            if let Some((coord, hmon, kind)) = emit_enter {
+                push_segment_event(
+                    coord,
+                    SegmentUiEvent::PointerEnter {
+                        hmonitor_raw: hmon,
+                        kind,
+                    },
+                );
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            let (emit_leave, needs_repaint) = match ptr.as_ref() {
+                Some(cell) => match cell.try_borrow_mut() {
+                    Ok(mut st) => {
+                        st.mouse_tracking = false;
+                        let repaint = st.hovered_idx.take().is_some() || st.pressed_idx.take().is_some();
+                        (Some((st.coordinator_hwnd, st.hmonitor_raw, st.kind)), repaint)
+                    }
+                    Err(_) => (None, false),
+                },
+                None => (None, false),
+            };
+            if needs_repaint {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            if let Some((coord, hmon, kind)) = emit_leave {
+                push_segment_event(
+                    coord,
+                    SegmentUiEvent::PointerLeave {
+                        hmonitor_raw: hmon,
+                        kind,
+                    },
+                );
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (cx, cy) = client_coords_from_lparam(lparam);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            let mut captured = false;
+            let mut repaint = false;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    if st.kind == SegmentKind::Center {
+                        let scale = dpi_to_scale(st.dpi);
+                        let hit = hit_test_center_item(
+                            &st.items,
+                            px_to_dip(cx, scale),
+                            px_to_dip(cy, scale),
+                        );
+                        debug!(
+                            hmonitor = st.hmonitor_raw,
+                            cx,
+                            cy,
+                            dpi = st.dpi,
+                            ?hit,
+                            "Segment WM_LBUTTONDOWN"
+                        );
+                        repaint = hit != st.pressed_idx;
+                        st.pressed_idx = hit;
+                        captured = hit.is_some();
+                    }
                 }
             }
+            if captured {
+                let _ = SetCapture(hwnd);
+            }
+            if repaint {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (cx, cy) = client_coords_from_lparam(lparam);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            // Extract pressed item and hit-test BEFORE ReleaseCapture() so synchronous
+            // WM_CAPTURECHANGED cannot clear pressed_idx or conflict with RefCell borrowing.
+            let (click_event, repaint) = match ptr.as_ref() {
+                Some(cell) => match cell.try_borrow_mut() {
+                    Ok(mut st) => {
+                        let prev_pressed = st.pressed_idx.take();
+                        let repaint = prev_pressed.is_some();
+                        let click = if st.kind == SegmentKind::Center {
+                            let scale = dpi_to_scale(st.dpi);
+                            let hit = hit_test_center_item(
+                                &st.items,
+                                px_to_dip(cx, scale),
+                                px_to_dip(cy, scale),
+                            );
+                            debug!(
+                                hmonitor = st.hmonitor_raw,
+                                cx,
+                                cy,
+                                dpi = st.dpi,
+                                ?prev_pressed,
+                                ?hit,
+                                "Segment WM_LBUTTONUP"
+                            );
+                            if let (Some(p), Some(h)) = (prev_pressed, hit) {
+                                if p == h {
+                                    let (sx, sy) = to_screen_point(hwnd, cx, cy);
+                                    Some((
+                                        st.coordinator_hwnd,
+                                        SegmentUiEvent::LeftClick {
+                                            hmonitor_raw: st.hmonitor_raw,
+                                            item_index: h,
+                                            screen_x: sx,
+                                            screen_y: sy,
+                                        },
+                                    ))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        (click, repaint)
+                    }
+                    Err(_) => {
+                        warn!("Segment WM_LBUTTONUP failed to borrow SegmentState");
+                        (None, false)
+                    }
+                },
+                None => (None, false),
+            };
+            if GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
+            if repaint {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            if let Some((coord, ev)) = click_event {
+                push_segment_event(coord, ev);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            let repaint = ptr
+                .as_ref()
+                .and_then(|c| c.try_borrow_mut().ok())
+                .map(|mut st| st.pressed_idx.take().is_some())
+                .unwrap_or(false);
+            if repaint {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            let (cx, cy) = client_coords_from_lparam(lparam);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            let click = ptr.as_ref().and_then(|cell| {
+                let st = cell.try_borrow().ok()?;
+                if st.kind != SegmentKind::Center {
+                    return None;
+                }
+                let scale = dpi_to_scale(st.dpi);
+                let hit = hit_test_center_item(
+                    &st.items,
+                    px_to_dip(cx, scale),
+                    px_to_dip(cy, scale),
+                )?;
+                Some((
+                    st.coordinator_hwnd,
+                    SegmentUiEvent::MiddleClick {
+                        hmonitor_raw: st.hmonitor_raw,
+                        item_index: hit,
+                    },
+                ))
+            });
+            if let Some((coord, ev)) = click {
+                push_segment_event(coord, ev);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let (cx, cy) = client_coords_from_lparam(lparam);
+            let (sx, sy) = to_screen_point(hwnd, cx, cy);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            let click = ptr.as_ref().and_then(|cell| {
+                let st = cell.try_borrow().ok()?;
+                let item_index = if st.kind == SegmentKind::Center {
+                    let scale = dpi_to_scale(st.dpi);
+                    hit_test_center_item(
+                        &st.items,
+                        px_to_dip(cx, scale),
+                        px_to_dip(cy, scale),
+                    )
+                } else {
+                    None
+                };
+                Some((
+                    st.coordinator_hwnd,
+                    SegmentUiEvent::RightClick {
+                        hmonitor_raw: st.hmonitor_raw,
+                        kind: st.kind,
+                        item_index,
+                        screen_x: sx,
+                        screen_y: sy,
+                    },
+                ))
+            });
+            if let Some((coord, ev)) = click {
+                push_segment_event(coord, ev);
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            let notify_coord = ptr.as_ref().and_then(|cell| {
+                let mut st = cell.try_borrow_mut().ok()?;
+                let clamped = new_dpi.max(96);
+                let changed = st.dpi != clamped;
+                st.dpi = clamped;
+                let mut client = RECT::default();
+                if GetClientRect(hwnd, &mut client).is_ok() {
+                    let dpi = st.dpi;
+                    st.surface.resize(
+                        (client.right - client.left).max(1) as u32,
+                        (client.bottom - client.top).max(1) as u32,
+                        dpi,
+                    );
+                }
+                if changed {
+                    Some(st.coordinator_hwnd)
+                } else {
+                    None
+                }
+            });
             let _ = InvalidateRect(Some(hwnd), None, false);
+            if let Some(coord) = notify_coord {
+                if !coord.is_invalid() {
+                    let _ = PostMessageW(Some(coord), WM_APP_DPI_CHANGED, WPARAM(0), LPARAM(0));
+                }
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

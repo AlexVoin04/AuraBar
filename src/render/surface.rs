@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use tracing::warn;
 use windows::core::Result;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
@@ -5,22 +7,34 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1HwndRenderTarget, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    ID2D1Bitmap, ID2D1HwndRenderTarget, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_ELLIPSE, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
 };
-use windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL;
+use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, DWRITE_MEASURING_MODE_NATURAL};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use crate::config::{AppearanceConfig, BackdropMode, ColorRgba, SizePreset};
+use crate::render::icons::{CachedIcon, IconCache, IconKey};
 use crate::render::RenderContext;
+use crate::taskbar::items::{CenterItemKind, CenterItemLayout, SystemButtonKind};
 use crate::taskbar::layout::SegmentKind;
 use crate::win32::dpi::dpi_to_scale;
 
 /// Hardware-accelerated Direct2D surface bound to a single taskbar segment HWND.
+///
+/// Stores per-target `ID2D1Bitmap` uploads lazily so multiple monitors work cleanly and
+/// everything is rebuilt automatically after `D2DERR_RECREATE_TARGET`.
 pub struct SegmentSurface {
     hwnd: HWND,
     target: Option<ID2D1HwndRenderTarget>,
+    bitmap_cache: HashMap<IconKey, (u64, ID2D1Bitmap)>,
+    cached_font_size: f32,
+    label_fmt_normal: Option<IDWriteTextFormat>,
+    label_fmt_active: Option<IDWriteTextFormat>,
+    badge_fmt: Option<IDWriteTextFormat>,
     width_px: u32,
     height_px: u32,
     dpi: f32,
@@ -31,13 +45,18 @@ impl SegmentSurface {
         Self {
             hwnd,
             target: None,
+            bitmap_cache: HashMap::new(),
+            cached_font_size: 0.0,
+            label_fmt_normal: None,
+            label_fmt_active: None,
+            badge_fmt: None,
             width_px: width_px.max(1),
             height_px: height_px.max(1),
             dpi: dpi.max(96) as f32,
         }
     }
 
-    fn ensure_target(&mut self, ctx: &RenderContext) -> Result<&ID2D1HwndRenderTarget> {
+    fn ensure_target(&mut self, ctx: &RenderContext) -> Result<ID2D1HwndRenderTarget> {
         if self.target.is_none() {
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -62,9 +81,31 @@ impl SegmentSurface {
                 ctx.d2d_factory
                     .CreateHwndRenderTarget(&rt_props, &hwnd_props)?
             };
+            self.bitmap_cache.clear();
             self.target = Some(rt);
         }
-        Ok(self.target.as_ref().expect("target initialized"))
+        Ok(self.target.as_ref().expect("target initialized").clone())
+    }
+
+    fn ensure_text_formats(&mut self, ctx: &RenderContext, font_size_dip: f32) {
+        if (self.cached_font_size - font_size_dip).abs() < 0.01
+            && self.label_fmt_normal.is_some()
+            && self.label_fmt_active.is_some()
+            && self.badge_fmt.is_some()
+        {
+            return;
+        }
+        self.cached_font_size = font_size_dip;
+        self.label_fmt_normal = ctx.create_label_text_format(font_size_dip, false).ok();
+        self.label_fmt_active = ctx.create_label_text_format(font_size_dip, true).ok();
+        self.badge_fmt = ctx
+            .create_badge_text_format((font_size_dip - 3.0).max(8.5))
+            .ok();
+    }
+
+    fn drop_target(&mut self) {
+        self.target = None;
+        self.bitmap_cache.clear();
     }
 
     pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: u32) {
@@ -82,82 +123,188 @@ impl SegmentSurface {
             };
             if let Err(err) = unsafe { rt.Resize(&size) } {
                 warn!(error = %err, "D2D render target Resize failed; will recreate");
-                self.target = None;
+                self.drop_target();
             }
         }
     }
 
-    pub fn paint_stage1_placeholder(
+    fn get_or_create_bitmap(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        icon: &CachedIcon,
+    ) -> Option<ID2D1Bitmap> {
+        if let Some((ver, bmp)) = self.bitmap_cache.get(&icon.key) {
+            if *ver == icon.version {
+                return Some(bmp.clone());
+            }
+        }
+
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let pitch = icon.image.width.checked_mul(4)?;
+        let size = D2D_SIZE_U {
+            width: icon.image.width,
+            height: icon.image.height,
+        };
+        let bmp = unsafe {
+            rt.CreateBitmap(
+                size,
+                Some(icon.image.bgra_premultiplied.as_ptr().cast()),
+                pitch,
+                &props,
+            )
+            .ok()?
+        };
+        self.bitmap_cache
+            .insert(icon.key.clone(), (icon.version, bmp.clone()));
+        Some(bmp)
+    }
+
+    /// Renders the Stage 2 interactive center segment: system buttons, pinned apps,
+    /// open/grouped windows, WIC-backed icons, DirectWrite ellipsis labels, badges,
+    /// hover/press highlights, and active indicator pills.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_center_segment(
         &mut self,
         ctx: &RenderContext,
-        kind: SegmentKind,
         appearance: &AppearanceConfig,
         preset: SizePreset,
-        label: &str,
+        items: &[CenterItemLayout],
+        separator_x_dip: Option<f32>,
+        hovered_idx: Option<usize>,
+        pressed_idx: Option<usize>,
+        icon_cache: &mut IconCache,
     ) {
         let rt = match self.ensure_target(ctx) {
-            Ok(rt) => rt.clone(),
+            Ok(rt) => rt,
             Err(err) => {
                 warn!(error = %err, "Failed to create D2D HWND render target");
                 return;
             }
         };
 
+        let metrics = preset.metrics();
+        self.ensure_text_formats(ctx, metrics.font_size_dip);
+
+        // Pre-resolve all icons before BeginDraw so cross-process timeouts never run mid-frame.
+        let mut resolved_icons: Vec<Option<CachedIcon>> = Vec::with_capacity(items.len());
+        let mut active_keys: HashSet<IconKey> = HashSet::new();
+        for item in items {
+            let icon = match &item.kind {
+                CenterItemKind::System(_) => None,
+                CenterItemKind::PinnedApp { exe_path, .. } => {
+                    icon_cache.resolve_exe_icon(&ctx.wic_factory, exe_path)
+                }
+                CenterItemKind::Window { .. } | CenterItemKind::AppGroup { .. } => {
+                    if let Some(hwnd_raw) = item.icon_hwnd_raw {
+                        icon_cache.resolve_window_icon(
+                            &ctx.wic_factory,
+                            HWND(hwnd_raw as *mut _),
+                            item.icon_exe_path.as_deref(),
+                        )
+                    } else if let Some(path) = item.icon_exe_path.as_deref() {
+                        icon_cache.resolve_exe_icon(&ctx.wic_factory, path)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(ref ci) = icon {
+                active_keys.insert(ci.key.clone());
+            }
+            resolved_icons.push(icon);
+        }
+
+        // Release GPU bitmaps for windows/apps no longer displayed on this monitor.
+        self.bitmap_cache.retain(|k, _| active_keys.contains(k));
+
+        let mut bitmaps: Vec<Option<ID2D1Bitmap>> = Vec::with_capacity(resolved_icons.len());
+        for opt_icon in &resolved_icons {
+            let bmp = opt_icon
+                .as_ref()
+                .and_then(|ci| self.get_or_create_bitmap(&rt, ci));
+            bitmaps.push(bmp);
+        }
+
         let clear_color = compute_clear_color(appearance);
         let scale = dpi_to_scale(self.dpi as u32);
         let width_dip = self.width_px as f32 / scale;
         let height_dip = self.height_px as f32 / scale;
-        let metrics = preset.metrics();
+        let dark = appearance.dark_mode;
 
-        let text_color = if appearance.dark_mode {
-            D2D1_COLOR_F {
-                r: 0.94,
-                g: 0.95,
-                b: 0.98,
-                a: 0.95,
-            }
+        let text_primary = if dark {
+            rgba_f(0.95, 0.96, 0.99, 0.96)
         } else {
-            D2D1_COLOR_F {
-                r: 0.10,
-                g: 0.11,
-                b: 0.14,
-                a: 0.95,
-            }
+            rgba_f(0.09, 0.10, 0.14, 0.96)
         };
-
-        let accent = ColorRgba::parse_hex(&appearance.accent_color, Some(0.95))
+        let text_muted = if dark {
+            rgba_f(0.84, 0.86, 0.91, 0.78)
+        } else {
+            rgba_f(0.20, 0.22, 0.28, 0.80)
+        };
+        let accent = ColorRgba::parse_hex(&appearance.accent_color, Some(0.98))
             .unwrap_or(ColorRgba {
                 r: 0x60,
                 g: 0xCD,
                 b: 0xFF,
-                a: 0xF2,
+                a: 0xFA,
             })
             .to_d2d_straight();
-
-        let hairline = if appearance.dark_mode {
-            D2D1_COLOR_F {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 0.10,
-            }
+        let accent_text = if dark {
+            rgba_f(0.06, 0.09, 0.14, 1.0)
         } else {
-            D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.08,
-            }
+            rgba_f(1.0, 1.0, 1.0, 1.0)
+        };
+        let hairline = if dark {
+            rgba_f(1.0, 1.0, 1.0, 0.10)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.09)
+        };
+        let sep_color = if dark {
+            rgba_f(1.0, 1.0, 1.0, 0.16)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.14)
+        };
+        let hover_bg = if dark {
+            rgba_f(1.0, 1.0, 1.0, 0.10)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.07)
+        };
+        let press_bg = if dark {
+            rgba_f(1.0, 1.0, 1.0, 0.16)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.12)
+        };
+        let active_bg = if dark {
+            rgba_f(1.0, 1.0, 1.0, 0.09)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.06)
+        };
+        let inactive_pill = if dark {
+            rgba_f(0.85, 0.87, 0.92, 0.48)
+        } else {
+            rgba_f(0.25, 0.27, 0.34, 0.46)
+        };
+        let fallback_bg = if dark {
+            rgba_f(1.0, 1.0, 1.0, 0.14)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.11)
         };
 
-        let text_format = ctx.create_text_format(metrics.font_size_dip).ok();
-        let label_utf16: Vec<u16> = label.encode_utf16().collect();
+        let icon_dip = metrics.icon_size_dip;
+        let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
 
         unsafe {
             rt.BeginDraw();
             rt.Clear(Some(&clear_color));
 
-            // Subtle inner hairline frame to accent the floating glass pill.
+            // Subtle inner glass frame.
             if let Ok(hairline_brush) = rt.CreateSolidColorBrush(&hairline, None) {
                 let inset = 0.5;
                 let frame = D2D1_ROUNDED_RECT {
@@ -173,51 +320,348 @@ impl SegmentSurface {
                 rt.DrawRoundedRectangle(&frame, &hairline_brush, 1.0, None);
             }
 
-            // Stage 1 visual emblem: 2x2 Start mark + accent bottom pill on Center segment.
-            let text_left_pad = if kind == SegmentKind::Center {
-                if let Ok(accent_brush) = rt.CreateSolidColorBrush(&accent, None) {
-                    let tile = (metrics.icon_size_dip * 0.36).clamp(6.0, 10.0);
-                    let gap = 2.0;
-                    let total = tile * 2.0 + gap;
-                    let start_x = metrics.padding_x_dip + 4.0;
-                    let start_y = (height_dip - total) * 0.5;
+            let brush_text = rt.CreateSolidColorBrush(&text_primary, None).ok();
+            let brush_muted = rt.CreateSolidColorBrush(&text_muted, None).ok();
+            let brush_accent = rt.CreateSolidColorBrush(&accent, None).ok();
+            let brush_accent_text = rt.CreateSolidColorBrush(&accent_text, None).ok();
+            let brush_hover = rt.CreateSolidColorBrush(&hover_bg, None).ok();
+            let brush_press = rt.CreateSolidColorBrush(&press_bg, None).ok();
+            let brush_active_bg = rt.CreateSolidColorBrush(&active_bg, None).ok();
+            let brush_inactive_pill = rt.CreateSolidColorBrush(&inactive_pill, None).ok();
+            let brush_fallback = rt.CreateSolidColorBrush(&fallback_bg, None).ok();
 
-                    for row in 0..2 {
-                        for col in 0..2 {
-                            let x = start_x + col as f32 * (tile + gap);
-                            let y = start_y + row as f32 * (tile + gap);
-                            let cell = D2D1_ROUNDED_RECT {
+            if let (Some(sep_x), Ok(sep_brush)) =
+                (separator_x_dip, rt.CreateSolidColorBrush(&sep_color, None))
+            {
+                let mut p0 = D2D1_ELLIPSE::default().point;
+                p0.X = sep_x;
+                p0.Y = 9.0;
+                let mut p1 = D2D1_ELLIPSE::default().point;
+                p1.X = sep_x;
+                p1.Y = (height_dip - 9.0).max(9.0);
+                rt.DrawLine(p0, p1, &sep_brush, 1.0, None);
+            }
+
+            for (idx, item) in items.iter().enumerate() {
+                let [l, t, r, b] = item.rect_dip;
+                let item_w = (r - l).max(1.0);
+                let item_h = (b - t).max(1.0);
+
+                let is_hovered = hovered_idx == Some(idx);
+                let is_pressed = pressed_idx == Some(idx);
+                let is_active = match &item.kind {
+                    CenterItemKind::Window { is_active, .. }
+                    | CenterItemKind::AppGroup { is_active, .. } => *is_active,
+                    _ => false,
+                };
+                let is_minimized = match &item.kind {
+                    CenterItemKind::Window { is_minimized, .. } => *is_minimized,
+                    CenterItemKind::AppGroup { windows, .. } => {
+                        windows.iter().all(|w| w.is_minimized)
+                    }
+                    _ => false,
+                };
+
+                let bg_brush = if is_pressed {
+                    brush_press.as_ref()
+                } else if is_hovered {
+                    brush_hover.as_ref()
+                } else if is_active {
+                    brush_active_bg.as_ref()
+                } else {
+                    None
+                };
+
+                if let Some(bg) = bg_brush {
+                    let pill = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: l,
+                            top: t,
+                            right: r,
+                            bottom: b,
+                        },
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    rt.FillRoundedRectangle(&pill, bg);
+                }
+
+                let eff_icon = icon_dip.min((item_w - 6.0).max(12.0)).min((item_h - 8.0).max(12.0));
+                let icon_left = if item.show_label {
+                    l + 8.0
+                } else {
+                    l + (item_w - eff_icon) * 0.5
+                };
+                let icon_top = t + (item_h - eff_icon) * 0.5 - if matches!(item.kind, CenterItemKind::Window { .. } | CenterItemKind::AppGroup { .. }) { 1.0 } else { 0.0 };
+                let icon_rect = D2D_RECT_F {
+                    left: icon_left,
+                    top: icon_top,
+                    right: icon_left + eff_icon,
+                    bottom: icon_top + eff_icon,
+                };
+
+                match &item.kind {
+                    CenterItemKind::System(sys_kind) => match sys_kind {
+                        SystemButtonKind::Start => {
+                            if let Some(ab) = brush_accent.as_ref() {
+                                draw_start_glyph(&rt, icon_rect, ab);
+                            }
+                        }
+                        SystemButtonKind::Search => {
+                            if let Some(tb) = brush_text.as_ref() {
+                                draw_search_glyph(&rt, icon_rect, tb);
+                            }
+                        }
+                        SystemButtonKind::TaskView => {
+                            if let (Some(tb), Some(ab)) =
+                                (brush_text.as_ref(), brush_accent.as_ref())
+                            {
+                                draw_task_view_glyph(&rt, icon_rect, tb, ab);
+                            }
+                        }
+                    },
+                    CenterItemKind::PinnedApp { label, .. }
+                    | CenterItemKind::Window { title: label, .. }
+                    | CenterItemKind::AppGroup { label, .. } => {
+                        let opacity = if is_minimized { 0.62 } else { 1.0 };
+                        if let Some(bmp) = bitmaps.get(idx).and_then(|o| o.as_ref()) {
+                            rt.DrawBitmap(
+                                bmp,
+                                Some(&icon_rect),
+                                opacity,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                        } else if let Some(fb) = brush_fallback.as_ref() {
+                            let badge = D2D1_ROUNDED_RECT {
+                                rect: icon_rect,
+                                radiusX: 4.0,
+                                radiusY: 4.0,
+                            };
+                            rt.FillRoundedRectangle(&badge, fb);
+                            if let (Some(fmt), Some(tb)) =
+                                (self.badge_fmt.as_ref(), brush_text.as_ref())
+                            {
+                                let initial: String = label
+                                    .chars()
+                                    .next()
+                                    .unwrap_or('?')
+                                    .to_uppercase()
+                                    .collect();
+                                let utf16: Vec<u16> = initial.encode_utf16().collect();
+                                rt.DrawText(
+                                    &utf16,
+                                    fmt,
+                                    &icon_rect,
+                                    tb,
+                                    text_opts,
+                                    DWRITE_MEASURING_MODE_NATURAL,
+                                );
+                            }
+                        }
+
+                        // Group window count badge in top-right corner of the icon.
+                        if let CenterItemKind::AppGroup { windows, .. } = &item.kind {
+                            if windows.len() >= 2 {
+                                if let (Some(ab), Some(atb), Some(fmt)) = (
+                                    brush_accent.as_ref(),
+                                    brush_accent_text.as_ref(),
+                                    self.badge_fmt.as_ref(),
+                                ) {
+                                    let count_text = if windows.len() > 9 {
+                                        "9+".to_string()
+                                    } else {
+                                        windows.len().to_string()
+                                    };
+                                    let bw = if count_text.len() > 1 { 16.0 } else { 13.0 };
+                                    let bh = 13.0;
+                                    let br = D2D_RECT_F {
+                                        left: (icon_rect.right - bw * 0.55).max(l + 1.0),
+                                        top: (icon_rect.top - bh * 0.35).max(t + 1.0),
+                                        right: (icon_rect.right - bw * 0.55 + bw).min(r - 1.0),
+                                        bottom: (icon_rect.top - bh * 0.35 + bh).min(b - 1.0),
+                                    };
+                                    let rounded = D2D1_ROUNDED_RECT {
+                                        rect: br,
+                                        radiusX: bh * 0.5,
+                                        radiusY: bh * 0.5,
+                                    };
+                                    rt.FillRoundedRectangle(&rounded, ab);
+                                    let utf16: Vec<u16> = count_text.encode_utf16().collect();
+                                    rt.DrawText(
+                                        &utf16,
+                                        fmt,
+                                        &br,
+                                        atb,
+                                        text_opts,
+                                        DWRITE_MEASURING_MODE_NATURAL,
+                                    );
+                                }
+                            }
+                        }
+
+                        // Optional label text with DirectWrite character-level ellipsis trimming.
+                        if item.show_label {
+                            let text_left = icon_rect.right + 7.0;
+                            let text_right = r - 7.0;
+                            if text_right > text_left + 4.0 {
+                                let fmt_opt = if is_active {
+                                    self.label_fmt_active.as_ref()
+                                } else {
+                                    self.label_fmt_normal.as_ref()
+                                };
+                                let tb_opt = if is_active {
+                                    brush_text.as_ref()
+                                } else {
+                                    brush_muted.as_ref()
+                                };
+                                if let (Some(fmt), Some(tb)) = (fmt_opt, tb_opt) {
+                                    let text_rect = D2D_RECT_F {
+                                        left: text_left,
+                                        top: t,
+                                        right: text_right,
+                                        bottom: b - 2.0,
+                                    };
+                                    let utf16: Vec<u16> = label.encode_utf16().collect();
+                                    rt.DrawText(
+                                        &utf16,
+                                        fmt,
+                                        &text_rect,
+                                        tb,
+                                        text_opts,
+                                        DWRITE_MEASURING_MODE_NATURAL,
+                                    );
+                                }
+                            }
+                        }
+
+                        // Bottom activity indicator pill for running windows and groups.
+                        if matches!(
+                            item.kind,
+                            CenterItemKind::Window { .. } | CenterItemKind::AppGroup { .. }
+                        ) {
+                            let is_group = matches!(item.kind, CenterItemKind::AppGroup { .. });
+                            let pill_w = (if is_active {
+                                if item.show_label { 22.0_f32 } else { 16.0_f32 }
+                            } else if is_group {
+                                10.0_f32
+                            } else {
+                                6.0_f32
+                            })
+                            .min((item_w - 6.0).max(4.0));
+                            let pill_h = 3.0;
+                            let pill_x = l + (item_w - pill_w) * 0.5;
+                            let pill_y = b - pill_h - 1.0;
+                            let indicator = D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
-                                    left: x,
-                                    top: y,
-                                    right: x + tile,
-                                    bottom: y + tile,
+                                    left: pill_x,
+                                    top: pill_y,
+                                    right: pill_x + pill_w,
+                                    bottom: pill_y + pill_h,
                                 },
                                 radiusX: 1.5,
                                 radiusY: 1.5,
                             };
-                            rt.FillRoundedRectangle(&cell, &accent_brush);
+                            let pill_brush = if is_active {
+                                brush_accent.as_ref()
+                            } else {
+                                brush_inactive_pill.as_ref()
+                            };
+                            if let Some(pb) = pill_brush {
+                                rt.FillRoundedRectangle(&indicator, pb);
+                            }
                         }
                     }
+                }
+            }
 
-                    // Active-indicator pill at bottom center.
-                    let pill_w = 24.0;
-                    let pill_h = 3.0;
-                    let pill_x = (width_dip - pill_w) * 0.5;
-                    let pill_y = height_dip - pill_h - 3.0;
-                    let pill = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: pill_x,
-                            top: pill_y,
-                            right: pill_x + pill_w,
-                            bottom: pill_y + pill_h,
-                        },
-                        radiusX: 1.5,
-                        radiusY: 1.5,
+            if let Err(err) = rt.EndDraw(None, None) {
+                if err.code() == D2DERR_RECREATE_TARGET {
+                    warn!("D2DERR_RECREATE_TARGET encountered; dropping render target and bitmaps");
+                    self.drop_target();
+                } else {
+                    warn!(error = %err, "D2D EndDraw failed");
+                }
+            }
+        }
+    }
+
+    /// Stage 1 placeholder renderer retained for the Left and Right segments until Stages 3–4.
+    pub fn paint_stage1_placeholder(
+        &mut self,
+        ctx: &RenderContext,
+        kind: SegmentKind,
+        appearance: &AppearanceConfig,
+        preset: SizePreset,
+        label: &str,
+    ) {
+        let rt = match self.ensure_target(ctx) {
+            Ok(rt) => rt,
+            Err(err) => {
+                warn!(error = %err, "Failed to create D2D HWND render target");
+                return;
+            }
+        };
+
+        let clear_color = compute_clear_color(appearance);
+        let scale = dpi_to_scale(self.dpi as u32);
+        let width_dip = self.width_px as f32 / scale;
+        let height_dip = self.height_px as f32 / scale;
+        let metrics = preset.metrics();
+
+        let text_color = if appearance.dark_mode {
+            rgba_f(0.94, 0.95, 0.98, 0.95)
+        } else {
+            rgba_f(0.10, 0.11, 0.14, 0.95)
+        };
+
+        let accent = ColorRgba::parse_hex(&appearance.accent_color, Some(0.95))
+            .unwrap_or(ColorRgba {
+                r: 0x60,
+                g: 0xCD,
+                b: 0xFF,
+                a: 0xF2,
+            })
+            .to_d2d_straight();
+
+        let hairline = if appearance.dark_mode {
+            rgba_f(1.0, 1.0, 1.0, 0.10)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.08)
+        };
+
+        let text_format = ctx.create_text_format(metrics.font_size_dip).ok();
+        let label_utf16: Vec<u16> = label.encode_utf16().collect();
+
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&clear_color));
+
+            if let Ok(hairline_brush) = rt.CreateSolidColorBrush(&hairline, None) {
+                let inset = 0.5;
+                let frame = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: inset,
+                        top: inset,
+                        right: (width_dip - inset).max(inset),
+                        bottom: (height_dip - inset).max(inset),
+                    },
+                    radiusX: appearance.corner_radius_dip,
+                    radiusY: appearance.corner_radius_dip,
+                };
+                rt.DrawRoundedRectangle(&frame, &hairline_brush, 1.0, None);
+            }
+
+            let text_left_pad = if kind == SegmentKind::Center {
+                if let Ok(accent_brush) = rt.CreateSolidColorBrush(&accent, None) {
+                    let glyph = D2D_RECT_F {
+                        left: metrics.padding_x_dip + 4.0,
+                        top: (height_dip - 18.0) * 0.5,
+                        right: metrics.padding_x_dip + 22.0,
+                        bottom: (height_dip + 18.0) * 0.5,
                     };
-                    rt.FillRoundedRectangle(&pill, &accent_brush);
-
-                    start_x + total + 6.0
+                    draw_start_glyph(&rt, glyph, &accent_brush);
+                    glyph.right + 6.0
                 } else {
                     metrics.padding_x_dip
                 }
@@ -225,7 +669,9 @@ impl SegmentSurface {
                 metrics.padding_x_dip
             };
 
-            if let (Some(fmt), Ok(brush)) = (text_format, rt.CreateSolidColorBrush(&text_color, None)) {
+            if let (Some(fmt), Ok(brush)) =
+                (text_format, rt.CreateSolidColorBrush(&text_color, None))
+            {
                 let text_rect = D2D_RECT_F {
                     left: text_left_pad,
                     top: 0.0,
@@ -244,14 +690,112 @@ impl SegmentSurface {
 
             if let Err(err) = rt.EndDraw(None, None) {
                 if err.code() == D2DERR_RECREATE_TARGET {
-                    warn!("D2DERR_RECREATE_TARGET encountered; dropping render target");
-                    self.target = None;
+                    warn!("D2DERR_RECREATE_TARGET encountered; dropping render target and bitmaps");
+                    self.drop_target();
                 } else {
                     warn!(error = %err, "D2D EndDraw failed");
                 }
             }
         }
     }
+}
+
+const fn rgba_f(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}
+
+unsafe fn draw_start_glyph(
+    rt: &ID2D1HwndRenderTarget,
+    rect: D2D_RECT_F,
+    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+) {
+    let size = (rect.right - rect.left).min(rect.bottom - rect.top) * 0.78;
+    let gap = (size * 0.14).max(1.5);
+    let tile = (size - gap) * 0.5;
+    let start_x = rect.left + ((rect.right - rect.left) - size) * 0.5;
+    let start_y = rect.top + ((rect.bottom - rect.top) - size) * 0.5;
+
+    for row in 0..2 {
+        for col in 0..2 {
+            let x = start_x + col as f32 * (tile + gap);
+            let y = start_y + row as f32 * (tile + gap);
+            let cell = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + tile,
+                    bottom: y + tile,
+                },
+                radiusX: 1.5,
+                radiusY: 1.5,
+            };
+            rt.FillRoundedRectangle(&cell, brush);
+        }
+    }
+}
+
+unsafe fn draw_search_glyph(
+    rt: &ID2D1HwndRenderTarget,
+    rect: D2D_RECT_F,
+    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+) {
+    let size = (rect.right - rect.left).min(rect.bottom - rect.top);
+    let r = (size * 0.25).max(3.5);
+    let cx = (rect.left + rect.right) * 0.5 - size * 0.08;
+    let cy = (rect.top + rect.bottom) * 0.5 - size * 0.08;
+
+    let mut ellipse = D2D1_ELLIPSE::default();
+    ellipse.point.X = cx;
+    ellipse.point.Y = cy;
+    ellipse.radiusX = r;
+    ellipse.radiusY = r;
+    rt.DrawEllipse(&ellipse, brush, 1.6, None);
+
+    let diag = 0.707_106_8_f32;
+    let mut p0 = D2D1_ELLIPSE::default().point;
+    p0.X = cx + r * diag;
+    p0.Y = cy + r * diag;
+    let mut p1 = D2D1_ELLIPSE::default().point;
+    p1.X = p0.X + size * 0.20;
+    p1.Y = p0.Y + size * 0.20;
+    rt.DrawLine(p0, p1, brush, 1.7, None);
+}
+
+unsafe fn draw_task_view_glyph(
+    rt: &ID2D1HwndRenderTarget,
+    rect: D2D_RECT_F,
+    fg_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    accent_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+) {
+    let w = (rect.right - rect.left) * 0.78;
+    let h = (rect.bottom - rect.top) * 0.66;
+    let left = rect.left + ((rect.right - rect.left) - w) * 0.5;
+    let top = rect.top + ((rect.bottom - rect.top) - h) * 0.5;
+
+    let back = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left,
+            top,
+            right: left + w * 0.70,
+            bottom: top + h * 0.76,
+        },
+        radiusX: 1.5,
+        radiusY: 1.5,
+    };
+    rt.DrawRoundedRectangle(&back, fg_brush, 1.3, None);
+
+    let front = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: left + w * 0.28,
+            top: top + h * 0.24,
+            right: left + w,
+            bottom: top + h,
+        },
+        radiusX: 1.5,
+        radiusY: 1.5,
+    };
+    rt.FillRoundedRectangle(&front, accent_brush);
+    rt.DrawRoundedRectangle(&front, fg_brush, 1.2, None);
 }
 
 fn compute_clear_color(appearance: &AppearanceConfig) -> D2D1_COLOR_F {
@@ -264,15 +808,11 @@ fn compute_clear_color(appearance: &AppearanceConfig) -> D2D1_COLOR_F {
         });
 
     match appearance.backdrop {
-        BackdropMode::SwcaAcrylic => D2D1_COLOR_F {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.0,
-        },
+        BackdropMode::SwcaAcrylic => rgba_f(0.0, 0.0, 0.0, 0.0),
         BackdropMode::DwmAcrylic | BackdropMode::Mica => {
             // Leave headroom so DWM Acrylic / Mica blur shows cleanly behind the tint.
-            let translucent_a = (appearance.tint_opacity.clamp(0.0, 1.0) * 0.65 * 255.0).round() as u8;
+            let translucent_a =
+                (appearance.tint_opacity.clamp(0.0, 1.0) * 0.65 * 255.0).round() as u8;
             ColorRgba {
                 r: base.r,
                 g: base.g,

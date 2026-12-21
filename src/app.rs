@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Once;
@@ -8,25 +9,35 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, IsWindow, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY,
-    WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPED,
+    GetWindowLongPtrW, IsWindow, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_ENDSESSION, WM_HOTKEY, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
 use crate::config::watcher::ConfigWatcher;
 use crate::config::AuraConfig;
 use crate::render::RenderContext;
-use crate::taskbar::TaskbarManager;
+use crate::shyness::trigger::drain_trigger_events;
+use crate::taskbar::segment::drain_segment_events;
+use crate::taskbar::window_tracker::WindowTracker;
+use crate::taskbar::{
+    show_native_popup_menu, PendingPopupMenu, TaskbarManager, TIMER_OCCLUSION_DEBOUNCE,
+};
 use crate::win32::failsafe::{
     clear_coordinator_hwnd, register_emergency_hotkey, rehide_native_taskbar_if_active,
     restore_native_taskbar_emergency, set_coordinator_hwnd, unregister_emergency_hotkey,
     EMERGENCY_HOTKEY_ID,
 };
-use crate::win32::{WM_APP_CONFIG_RELOADED, WM_APP_EMERGENCY_EXIT};
+use crate::win32::{
+    WM_APP_CONFIG_RELOADED, WM_APP_DPI_CHANGED, WM_APP_EMERGENCY_EXIT, WM_APP_SEGMENT_EVENT,
+    WM_APP_TRIGGER_EVENT, WM_APP_WIN_EVENT,
+};
 
 const COORDINATOR_CLASS_NAME: PCWSTR = w!("AuraBarCoordinatorWindow");
+const OCCLUSION_DEBOUNCE_MS: u32 = 40;
+const POST_MINIMIZE_OCCLUSION_DELAY_MS: u32 = 60;
 
 static REGISTER_COORDINATOR_CLASS: Once = Once::new();
 
@@ -47,10 +58,26 @@ fn ensure_coordinator_class_registered() {
     });
 }
 
+struct HwndGuard(Option<HWND>);
+
+impl Drop for HwndGuard {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.0.take() {
+            unsafe {
+                if IsWindow(Some(hwnd)).as_bool() {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        }
+    }
+}
+
 struct CoordinatorState {
     config_path: PathBuf,
     taskbar_created_msg: u32,
     taskbar_manager: TaskbarManager,
+    window_tracker: WindowTracker,
+    occlusion_debounce_armed: bool,
 }
 
 /// Hidden top-level coordinator window (NOT `HWND_MESSAGE` so it receives system broadcasts:
@@ -63,10 +90,6 @@ pub struct AppCoordinator {
 impl AppCoordinator {
     pub fn new(config_path: PathBuf, config: AuraConfig) -> Result<Self> {
         ensure_coordinator_class_registered();
-
-        let render_ctx = Rc::new(RenderContext::new()?);
-        let taskbar_manager = TaskbarManager::new(render_ctx, config)?;
-        let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 
         let hinstance = unsafe { GetModuleHandleW(None)? };
         // NOTE: Do NOT use HWND_MESSAGE; message-only windows miss top-level broadcasts.
@@ -86,15 +109,28 @@ impl AppCoordinator {
                 None,
             )?
         };
+        let mut hwnd_guard = HwndGuard(Some(hwnd));
 
-        let state = Box::new(CoordinatorState {
+        let render_ctx = Rc::new(RenderContext::new()?);
+        let mut taskbar_manager = TaskbarManager::new(hwnd, render_ctx, config)?;
+        let window_tracker = WindowTracker::new(hwnd);
+        let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+
+        taskbar_manager.sync_windows(window_tracker.windows());
+        taskbar_manager.evaluate_occlusions();
+
+        let state = Box::new(RefCell::new(CoordinatorState {
             config_path: config_path.clone(),
             taskbar_created_msg,
             taskbar_manager,
-        });
+            window_tracker,
+            occlusion_debounce_armed: false,
+        }));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         }
+        // Ownership transferred to the live window and cleaned up in Drop.
+        hwnd_guard.0 = None;
 
         set_coordinator_hwnd(hwnd);
         if let Err(err) = register_emergency_hotkey(hwnd) {
@@ -127,15 +163,39 @@ impl Drop for AppCoordinator {
         clear_coordinator_hwnd();
 
         unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_OCCLUSION_DEBOUNCE);
             if IsWindow(Some(self.hwnd)).as_bool() {
-                let raw = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0) as *mut CoordinatorState;
-                let _ = DestroyWindow(self.hwnd);
+                let raw = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0)
+                    as *mut RefCell<CoordinatorState>;
                 if !raw.is_null() {
                     drop(Box::from_raw(raw));
                 }
+                let _ = DestroyWindow(self.hwnd);
             }
         }
     }
+}
+
+fn rebuild_for_display_or_power(hwnd: HWND, state: &mut CoordinatorState, rehide_native: bool) {
+    if rehide_native {
+        rehide_native_taskbar_if_active();
+    }
+    if state.occlusion_debounce_armed {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION_DEBOUNCE);
+        }
+        state.occlusion_debounce_armed = false;
+    }
+    state.window_tracker.rescan_all();
+    if let Err(err) = state.taskbar_manager.rebuild_for_monitors() {
+        error!(error = %err, "Failed to rebuild segments after display/power/DPI change");
+        return;
+    }
+    state
+        .taskbar_manager
+        .sync_windows(state.window_tracker.windows());
+    state.taskbar_manager.evaluate_occlusions();
+    state.taskbar_manager.handle_display_or_power_reset();
 }
 
 unsafe extern "system" fn coordinator_wnd_proc(
@@ -144,14 +204,16 @@ unsafe extern "system" fn coordinator_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CoordinatorState;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<CoordinatorState>;
 
-    if let Some(state) = ptr.as_mut() {
-        if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-            info!("Explorer restarted (TaskbarCreated) — re-hiding native taskbar");
-            rehide_native_taskbar_if_active();
-            state.taskbar_manager.assert_topmost();
-            return LRESULT(0);
+    if let Some(cell) = ptr.as_ref() {
+        if let Ok(state) = cell.try_borrow() {
+            if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+                info!("Explorer restarted (TaskbarCreated) — re-hiding native taskbar");
+                rehide_native_taskbar_if_active();
+                state.taskbar_manager.assert_topmost();
+                return LRESULT(0);
+            }
         }
     }
 
@@ -183,10 +245,18 @@ unsafe extern "system" fn coordinator_wnd_proc(
         }
         WM_DISPLAYCHANGE => {
             info!("WM_DISPLAYCHANGE received — rebuilding per-monitor segments");
-            rehide_native_taskbar_if_active();
-            if let Some(state) = ptr.as_mut() {
-                if let Err(err) = state.taskbar_manager.rebuild_for_monitors() {
-                    error!(error = %err, "Failed to rebuild segments after display change");
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    rebuild_for_display_or_power(hwnd, &mut state, true);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_DPI_CHANGED => {
+            info!("Monitor DPI change reported — refreshing segments and occlusion");
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    rebuild_for_display_or_power(hwnd, &mut state, false);
                 }
             }
             LRESULT(0)
@@ -195,28 +265,154 @@ unsafe extern "system" fn coordinator_wnd_proc(
             let event = wparam.0 as u32;
             if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
                 info!("System resumed from sleep — refreshing monitors and taskbars");
-                rehide_native_taskbar_if_active();
-                if let Some(state) = ptr.as_mut() {
-                    if let Err(err) = state.taskbar_manager.rebuild_for_monitors() {
-                        error!(error = %err, "Failed to rebuild segments after resume");
+                if let Some(cell) = ptr.as_ref() {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        rebuild_for_display_or_power(hwnd, &mut state, true);
                     }
                 }
             }
             LRESULT(1)
         }
         WM_APP_CONFIG_RELOADED => {
-            if let Some(state) = ptr.as_mut() {
-                match AuraConfig::load_or_create(&state.config_path) {
-                    Ok(new_cfg) => {
-                        info!(path = %state.config_path.display(), "Hot-reloaded AuraBar config");
-                        state.taskbar_manager.apply_config(new_cfg);
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    match AuraConfig::load_or_create(&state.config_path) {
+                        Ok(new_cfg) => {
+                            info!(path = %state.config_path.display(), "Hot-reloaded AuraBar config");
+                            let st = &mut *state;
+                            st.taskbar_manager
+                                .apply_config(new_cfg, st.window_tracker.windows());
+                            st.taskbar_manager.evaluate_occlusions();
+                        }
+                        Err(err) => {
+                            warn!(
+                                path = %state.config_path.display(),
+                                error = %err,
+                                "Ignoring invalid config reload; keeping previous valid settings"
+                            );
+                        }
                     }
-                    Err(err) => {
-                        warn!(
-                            path = %state.config_path.display(),
-                            error = %err,
-                            "Ignoring invalid config reload; keeping previous valid settings"
-                        );
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_WIN_EVENT => {
+            let events = WindowTracker::drain_queued_events();
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    let delta = state.window_tracker.process_events(&events);
+                    for destroyed in delta.destroyed_hwnds {
+                        state.taskbar_manager.invalidate_icon_hwnd(destroyed);
+                    }
+                    if delta.windows_changed {
+                        let st = &mut *state;
+                        st.taskbar_manager
+                            .sync_windows(st.window_tracker.windows());
+                    }
+                    if delta.foreground_changed {
+                        state.taskbar_manager.on_foreground_changed();
+                    }
+                    if delta.needs_occlusion_check {
+                        if delta.location_only {
+                            if !state.occlusion_debounce_armed {
+                                let _ = SetTimer(
+                                    Some(hwnd),
+                                    TIMER_OCCLUSION_DEBOUNCE,
+                                    OCCLUSION_DEBOUNCE_MS,
+                                    None,
+                                );
+                                state.occlusion_debounce_armed = true;
+                            }
+                        } else {
+                            if state.occlusion_debounce_armed {
+                                let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION_DEBOUNCE);
+                                state.occlusion_debounce_armed = false;
+                            }
+                            state.taskbar_manager.evaluate_occlusions();
+                            // Re-check shortly after minimize/restore/foreground because Windows
+                            // may fire the WinEvent before updating IsIconic / frame bounds.
+                            if delta.minimize_changed || delta.foreground_changed {
+                                let _ = SetTimer(
+                                    Some(hwnd),
+                                    TIMER_OCCLUSION_DEBOUNCE,
+                                    POST_MINIMIZE_OCCLUSION_DELAY_MS,
+                                    None,
+                                );
+                                state.occlusion_debounce_armed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRIGGER_EVENT => {
+            let events = drain_trigger_events();
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    for ev in events {
+                        state.taskbar_manager.handle_trigger_event(ev);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_SEGMENT_EVENT => {
+            let events = drain_segment_events();
+            if let Some(cell) = ptr.as_ref() {
+                for ev in events {
+                    let pending_menu: Option<PendingPopupMenu> = {
+                        match cell.try_borrow_mut() {
+                            Ok(mut state) => {
+                                let menu = state.taskbar_manager.handle_segment_event(ev);
+                                if let Some(ref m) = menu {
+                                    state.taskbar_manager.set_monitor_lock(m.hmonitor_raw, true);
+                                }
+                                menu
+                            }
+                            Err(_) => None,
+                        }
+                    };
+
+                    if let Some(menu) = pending_menu {
+                        // RefCell borrow is strictly dropped across TrackPopupMenuEx's nested loop.
+                        let chosen = show_native_popup_menu(hwnd, &menu);
+                        let mut should_exit = false;
+                        if let Ok(mut state) = cell.try_borrow_mut() {
+                            state
+                                .taskbar_manager
+                                .set_monitor_lock(menu.hmonitor_raw, false);
+                            state
+                                .taskbar_manager
+                                .refresh_pointer_presence(menu.hmonitor_raw);
+                            if let Some(cmd) = chosen {
+                                let st = &mut *state;
+                                should_exit = st.taskbar_manager.execute_menu_command(
+                                    cmd,
+                                    &st.config_path,
+                                    st.window_tracker.windows(),
+                                );
+                            }
+                        }
+                        if should_exit {
+                            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                            break;
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let timer_id = wparam.0;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    if timer_id == TIMER_OCCLUSION_DEBOUNCE {
+                        let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION_DEBOUNCE);
+                        state.occlusion_debounce_armed = false;
+                        state.taskbar_manager.evaluate_occlusions();
+                    } else {
+                        let _ = state.taskbar_manager.handle_timer(timer_id);
                     }
                 }
             }
