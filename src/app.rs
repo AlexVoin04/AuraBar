@@ -311,9 +311,6 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         st.taskbar_manager
                             .sync_windows(st.window_tracker.windows());
                     }
-                    if delta.foreground_changed {
-                        state.taskbar_manager.on_foreground_changed();
-                    }
                     if delta.needs_occlusion_check {
                         if delta.location_only {
                             if !state.occlusion_debounce_armed {
@@ -325,12 +322,18 @@ unsafe extern "system" fn coordinator_wnd_proc(
                                 );
                                 state.occlusion_debounce_armed = true;
                             }
+                            if delta.foreground_changed {
+                                state.taskbar_manager.on_foreground_changed();
+                            }
                         } else {
                             if state.occlusion_debounce_armed {
                                 let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION_DEBOUNCE);
                                 state.occlusion_debounce_armed = false;
                             }
                             state.taskbar_manager.evaluate_occlusions();
+                            if delta.foreground_changed {
+                                state.taskbar_manager.on_foreground_changed();
+                            }
                             // Re-check shortly after minimize/restore/foreground because Windows
                             // may fire the WinEvent before updating IsIconic / frame bounds.
                             if delta.minimize_changed || delta.foreground_changed {
@@ -343,6 +346,8 @@ unsafe extern "system" fn coordinator_wnd_proc(
                                 state.occlusion_debounce_armed = true;
                             }
                         }
+                    } else if delta.foreground_changed {
+                        state.taskbar_manager.on_foreground_changed();
                     }
                 }
             }

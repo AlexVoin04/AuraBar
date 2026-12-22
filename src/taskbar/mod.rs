@@ -22,7 +22,9 @@ use crate::config::AuraConfig;
 use crate::render::icons::IconCache;
 use crate::render::RenderContext;
 use crate::settings_ui::is_settings_available;
-use crate::shyness::occlusion::{evaluate_monitors_occlusion, MonitorOcclusionTarget};
+use crate::shyness::occlusion::{
+    evaluate_monitors_occlusion, MonitorOcclusionTarget, TaskViewWindowInfo,
+};
 use crate::shyness::trigger::{EdgeTriggerWindow, TriggerUiEvent};
 use crate::shyness::{
     animation_frame_interval_ms, is_point_in_keep_alive_band, ShynessAction, ShynessEvent,
@@ -511,6 +513,7 @@ pub struct TaskbarManager {
     render_ctx: Rc<RenderContext>,
     icon_cache: Rc<RefCell<IconCache>>,
     monitors: Vec<MonitorTaskbar>,
+    active_task_view: Option<TaskViewWindowInfo>,
     config: AuraConfig,
 }
 
@@ -525,6 +528,7 @@ impl TaskbarManager {
             render_ctx,
             icon_cache: Rc::new(RefCell::new(IconCache::new())),
             monitors: Vec::new(),
+            active_task_view: None,
             config,
         };
         mgr.rebuild_for_monitors()?;
@@ -598,12 +602,36 @@ impl TaskbarManager {
             .map(|tb| MonitorOcclusionTarget {
                 hmonitor_raw: tb.monitor.hmonitor_raw,
                 bounds: tb.monitor.bounds,
+                work_area: tb.monitor.work_area,
                 taskbar_zone: tb.base_layout.taskbar_zone,
             })
             .collect();
 
-        let results = evaluate_monitors_occlusion(&targets);
-        for (tb, occluder) in self.monitors.iter_mut().zip(results) {
+        let eval = evaluate_monitors_occlusion(&targets);
+        match (&self.active_task_view, &eval.task_view) {
+            (prev, Some(tv)) if prev.as_ref().map(|p| p.hwnd_raw) != Some(tv.hwnd_raw) => {
+                debug!(
+                    hwnd = format_args!("0x{:X}", tv.hwnd_raw),
+                    class = %tv.class_name,
+                    title = %tv.title,
+                    rect = ?tv.rect,
+                    "Task View opened — keeping taskbar visible"
+                );
+            }
+            (Some(prev), None) => {
+                debug!(
+                    hwnd = format_args!("0x{:X}", prev.hwnd_raw),
+                    class = %prev.class_name,
+                    title = %prev.title,
+                    rect = ?prev.rect,
+                    "Task View closed — resuming normal window occlusion"
+                );
+            }
+            _ => {}
+        }
+        self.active_task_view = eval.task_view;
+
+        for (tb, occluder) in self.monitors.iter_mut().zip(eval.per_monitor) {
             let occluded = occluder.is_some();
             if tb.shyness.is_occluded() != occluded {
                 match occluder {
@@ -626,6 +654,9 @@ impl TaskbarManager {
                 .shyness
                 .handle_event(ShynessEvent::OcclusionChanged(occluded));
             tb.execute_shyness_actions(self.coordinator_hwnd, acts);
+            if self.active_task_view.is_some() && tb.shyness.state() == ShynessState::Visible {
+                tb.assert_topmost();
+            }
         }
     }
 

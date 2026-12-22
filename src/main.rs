@@ -19,6 +19,7 @@ use aurabar::win32::failsafe::{
 };
 use aurabar::win32::monitor::enumerate_monitors;
 use aurabar::win32::single_instance::SingleInstanceGuard;
+use aurabar::win32::{is_uiaccess_enabled, uiaccess_status_text};
 
 struct CliArgs {
     help: bool,
@@ -117,9 +118,11 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
 
     let _render_ctx = RenderContext::new()?;
     let monitors = enumerate_monitors();
+    let uiaccess = is_uiaccess_enabled();
 
     println!("AuraBar Stage 2 environment check: OK");
     println!("  DPI awareness : Per-Monitor DPI v2 requested");
+    println!("  UIAccess: {}", uiaccess_status_text(uiaccess));
     println!("  Config path   : {}", cfg_path.display());
     println!(
         "  Backdrop      : {:?} (preset {:?}, left_segment={})",
@@ -228,6 +231,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let config = AuraConfig::load_or_create(&config_path)?;
     info!(path = %config_path.display(), "Loaded AuraBar configuration");
+    info!("UIAccess: {}", uiaccess_status_text(is_uiaccess_enabled()));
 
     // Step 6: Safely hide native Windows taskbars with RAII restoration guarantee.
     let hide_native = config.general.hide_native_taskbar && !args.no_hide_native;

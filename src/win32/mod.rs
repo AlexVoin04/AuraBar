@@ -5,7 +5,57 @@ pub mod monitor;
 pub mod single_instance;
 pub mod window_util;
 
+use std::ffi::c_void;
+use std::mem::size_of;
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Security::{GetTokenInformation, TokenUIAccess, TOKEN_QUERY};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+
+struct OwnedToken(HANDLE);
+
+impl Drop for OwnedToken {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Returns `true` when the current process token has `TokenUIAccess` enabled
+/// (required by Windows 11 for `ZBID_UIACCESS` topmost placement above Task View).
+pub fn is_uiaccess_enabled() -> bool {
+    let mut token = HANDLE::default();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return false;
+    }
+    let owned = OwnedToken(token);
+
+    let mut ui_access = 0u32;
+    let mut return_len = 0u32;
+    let res = unsafe {
+        GetTokenInformation(
+            owned.0,
+            TokenUIAccess,
+            Some((&mut ui_access as *mut u32).cast::<c_void>()),
+            size_of::<u32>() as u32,
+            &mut return_len,
+        )
+    };
+    res.is_ok() && ui_access != 0
+}
+
+/// Formats the diagnostic status string for `is_uiaccess_enabled()`.
+pub fn uiaccess_status_text(enabled: bool) -> &'static str {
+    if enabled {
+        "enabled (ZBID_UIACCESS)"
+    } else {
+        "disabled (ZBID_DESKTOP — Task View overlay requires Program Files signed uiaccess build)"
+    }
+}
 
 /// Posted by `ConfigWatcher` when `config.toml` changes on disk.
 pub const WM_APP_CONFIG_RELOADED: u32 = WM_APP + 1;
@@ -34,4 +84,20 @@ pub fn to_wide_null(s: &str) -> Vec<u16> {
 pub fn wide_slice_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uiaccess_status_formatting_and_probe() {
+        assert_eq!(uiaccess_status_text(true), "enabled (ZBID_UIACCESS)");
+        assert_eq!(
+            uiaccess_status_text(false),
+            "disabled (ZBID_DESKTOP — Task View overlay requires Program Files signed uiaccess build)"
+        );
+        // Smoke check that querying the current process token never panics.
+        let _ = is_uiaccess_enabled();
+    }
 }

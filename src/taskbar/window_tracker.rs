@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
+use crate::shyness::occlusion::is_task_view_window;
 use crate::win32::window_util::{
     display_name_from_path, is_window_cloaked, normalize_launch_id, process_image_path,
     read_window_app_properties, resolve_launch_command_fs, window_class_name, window_process_id,
@@ -42,6 +43,7 @@ const IGNORED_TASKBAR_CLASSES: &[&str] = &[
     "Windows.UI.Core.CoreWindow",
     "Shell_InputSwitchTopLevelWindow",
     "MultitaskingViewFrame",
+    "XamlExplorerHostIslandWindow",
     "TaskListThumbnailWnd",
     "ForegroundStaging",
     "ApplicationManager_DesktopShellWindow",
@@ -294,6 +296,9 @@ fn inspect_taskbar_window(
 
     let class_name = window_class_name(hwnd);
     if IGNORED_TASKBAR_CLASSES.contains(&class_name.as_str()) {
+        return None;
+    }
+    if is_task_view_window(hwnd) {
         return None;
     }
 
