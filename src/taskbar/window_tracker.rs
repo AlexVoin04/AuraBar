@@ -21,7 +21,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
-use crate::shyness::occlusion::{is_shell_overlay_host_exe, is_task_view_window};
+use crate::shyness::occlusion::{
+    is_classic_start_class, is_shell_overlay_host_exe, is_task_view_window,
+    probe_foreground_shell_overlay, ShellOverlayWindowInfo,
+};
 use crate::win32::window_util::{
     display_name_from_path, is_window_cloaked, normalize_launch_id, process_image_path,
     read_window_app_properties, resolve_launch_command_fs, window_class_name, window_process_id,
@@ -36,6 +39,8 @@ const IGNORED_TASKBAR_CLASSES: &[&str] = &[
     "WorkerW",
     "Shell_TrayWnd",
     "Shell_SecondaryTrayWnd",
+    "DV2ControlHost",
+    "ImmersiveLauncher",
     "AuraBarSegmentWindow",
     "AuraBarCoordinatorWindow",
     "AuraBarEdgeTriggerWindow",
@@ -79,8 +84,10 @@ pub struct TrackerDelta {
     pub needs_occlusion_check: bool,
     pub location_only: bool,
     pub foreground_changed: bool,
+    pub foreground_overlay: Option<ShellOverlayWindowInfo>,
     pub minimize_changed: bool,
     pub cloak_changed: bool,
+    pub show_or_hide_changed: bool,
 }
 
 thread_local! {
@@ -296,7 +303,8 @@ fn inspect_taskbar_window(
     }
 
     let class_name = window_class_name(hwnd);
-    if IGNORED_TASKBAR_CLASSES.contains(&class_name.as_str()) {
+    if IGNORED_TASKBAR_CLASSES.contains(&class_name.as_str()) || is_classic_start_class(&class_name)
+    {
         return None;
     }
     if is_task_view_window(hwnd) {
@@ -562,6 +570,17 @@ impl WindowTracker {
                     all_location_only = false;
                     delta.needs_occlusion_check = true;
                     delta.foreground_changed = true;
+                    if let Some(overlay_info) = probe_foreground_shell_overlay(None) {
+                        debug!(
+                            overlay = ?overlay_info.overlay,
+                            hwnd = format_args!("0x{:X}", overlay_info.hwnd_raw),
+                            process = %overlay_info.process_name,
+                            class = %overlay_info.class_name,
+                            rect = ?overlay_info.rect,
+                            "EVENT_SYSTEM_FOREGROUND matched shell overlay directly"
+                        );
+                        delta.foreground_overlay = Some(overlay_info);
+                    }
                     let fg = resolve_effective_foreground_hwnd();
                     if self.update_active_flags(fg) {
                         delta.windows_changed = true;
@@ -587,6 +606,9 @@ impl WindowTracker {
                 EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED => {
                     all_location_only = false;
                     delta.needs_occlusion_check = true;
+                    if ev.event == EVENT_OBJECT_HIDE {
+                        delta.show_or_hide_changed = true;
+                    }
                     if ev.event == EVENT_OBJECT_CLOAKED {
                         delta.cloak_changed = true;
                     }
@@ -602,6 +624,9 @@ impl WindowTracker {
                 | EVENT_SYSTEM_MINIMIZEEND => {
                     all_location_only = false;
                     delta.needs_occlusion_check = true;
+                    if ev.event == EVENT_OBJECT_SHOW {
+                        delta.show_or_hide_changed = true;
+                    }
                     if ev.event == EVENT_OBJECT_UNCLOAKED {
                         delta.cloak_changed = true;
                     }

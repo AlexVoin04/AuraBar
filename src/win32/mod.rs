@@ -1,3 +1,4 @@
+pub mod app_visibility;
 pub mod dpi;
 pub mod dwm;
 pub mod failsafe;
@@ -74,6 +75,9 @@ pub const WM_APP_TRIGGER_EVENT: u32 = WM_APP + 5;
 
 /// Posted by `SegmentWindow` when `WM_DPICHANGED` reports a DPI change on a monitor.
 pub const WM_APP_DPI_CHANGED: u32 = WM_APP + 6;
+
+/// Posted by `IAppVisibilityEvents::LauncherVisibilityChange` when Windows Start menu visibility changes.
+pub const WM_APP_LAUNCHER_VISIBILITY: u32 = WM_APP + 7;
 
 /// Encodes a Rust `&str` as a null-terminated UTF-16 buffer for Win32 `*W` APIs.
 pub fn to_wide_null(s: &str) -> Vec<u16> {

@@ -15,16 +15,20 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_S, VK_TAB};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, KillTimer, PostMessageW, SetTimer, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, KillTimer, PostMessageW, SetTimer, WM_CLOSE,
+};
 
 use crate::config::AuraConfig;
 use crate::render::icons::IconCache;
 use crate::render::RenderContext;
 use crate::settings_ui::is_settings_available;
 use crate::shyness::occlusion::{
-    evaluate_monitors_occlusion, ActiveShellOverlay, MonitorOcclusionTarget,
-    ShellOverlayWindowInfo,
+    evaluate_monitors_occlusion_with_hints, find_shell_overlay_window,
+    reposition_shell_overlay_window, ActiveShellOverlay, MonitorOcclusionTarget,
+    OcclusionEvaluation, ShellOverlayKind, ShellOverlayWindowInfo,
 };
 use crate::shyness::trigger::{EdgeTriggerWindow, TriggerUiEvent};
 use crate::shyness::{
@@ -59,11 +63,35 @@ pub const TIMER_OCCLUSION_DEBOUNCE: usize = 900;
 /// One-shot non-blocking timer ID for deferred opening when switching between shell overlays.
 pub const TIMER_SYSTEM_OVERLAY_SWITCH: usize = 901;
 
+/// One-shot timer ID verifying overlay monitor placement after launch or `SetWindowPos`.
+pub const TIMER_OVERLAY_REPOSITION_VERIFY: usize = 902;
+
 /// Grace window accounting for Windows 11 light-dismiss triggered before `WM_LBUTTONUP`.
 pub const OVERLAY_LIGHT_DISMISS_GRACE_MS: u64 = 250;
 
 /// Delay before sending the target overlay hotkey after dismissing the previous overlay.
 pub const OVERLAY_SWITCH_DELAY_MS: u32 = 90;
+
+/// TTL for remembering the monitor where a Start or Search taskbar button was clicked.
+pub const PENDING_OVERLAY_TARGET_TTL_MS: u64 = 1000;
+
+/// Short verification delay catching XAML first-frame repositioning after overlay launch/move.
+pub const OVERLAY_REPOSITION_VERIFY_DELAY_MS: u32 = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingOverlayTarget {
+    pub kind: ShellOverlayKind,
+    pub target_hmonitor_raw: isize,
+    pub created_at: Instant,
+    pub seen_open: bool,
+    pub repositioned_once: bool,
+}
+
+impl PendingOverlayTarget {
+    pub fn is_active_for(&self, kind: ShellOverlayKind, now: Instant, ttl: Duration) -> bool {
+        self.kind == kind && now.saturating_duration_since(self.created_at) <= ttl
+    }
+}
 
 const TIMER_DELAY_BASE: usize = 1000;
 const TIMER_ANIM_BASE: usize = 2000;
@@ -200,6 +228,8 @@ pub struct MonitorTaskbar {
     right: SegmentWindow,
     trigger: EdgeTriggerWindow,
     shyness: ShynessStateMachine,
+    popup_locked: bool,
+    overlay_locked: bool,
     hovered_segments_mask: u8,
     slide_progress_permille: u16,
     anim_last_tick: Option<Instant>,
@@ -286,6 +316,8 @@ impl MonitorTaskbar {
             right,
             trigger,
             shyness: ShynessStateMachine::new(config.shyness.clone()),
+            popup_locked: false,
+            overlay_locked: false,
             hovered_segments_mask: 0,
             slide_progress_permille: 0,
             anim_last_tick: None,
@@ -568,6 +600,24 @@ impl MonitorTaskbar {
         self.trigger.assert_topmost_if_active();
     }
 
+    fn sync_shyness_lock(&mut self, coordinator_hwnd: HWND) {
+        let combined = self.popup_locked || self.overlay_locked;
+        let acts = self
+            .shyness
+            .handle_event(ShynessEvent::LockChanged(combined));
+        self.execute_shyness_actions(coordinator_hwnd, acts);
+    }
+
+    fn set_popup_lock(&mut self, coordinator_hwnd: HWND, locked: bool) {
+        self.popup_locked = locked;
+        self.sync_shyness_lock(coordinator_hwnd);
+    }
+
+    fn set_overlay_lock(&mut self, coordinator_hwnd: HWND, locked: bool) {
+        self.overlay_locked = locked;
+        self.sync_shyness_lock(coordinator_hwnd);
+    }
+
     fn refresh_pointer_presence(&mut self, coordinator_hwnd: HWND) {
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt).is_err() } {
@@ -622,7 +672,9 @@ pub struct TaskbarManager {
     active_overlay_info: Option<ShellOverlayWindowInfo>,
     last_closed_overlay: Option<(ActiveShellOverlay, Instant)>,
     overlay_on_press: Option<(SystemButtonKind, ActiveShellOverlay)>,
-    pending_overlay_switch: Option<SystemButtonKind>,
+    pending_overlay_switch: Option<(SystemButtonKind, isize)>,
+    pending_overlay_target: Option<PendingOverlayTarget>,
+    launcher_visible: Option<bool>,
     config: AuraConfig,
 }
 
@@ -642,6 +694,8 @@ impl TaskbarManager {
             last_closed_overlay: None,
             overlay_on_press: None,
             pending_overlay_switch: None,
+            pending_overlay_target: None,
+            launcher_visible: None,
             config,
         };
         mgr.rebuild_for_monitors()?;
@@ -656,6 +710,190 @@ impl TaskbarManager {
         }
     }
 
+    fn arm_overlay_verify_timer(&self) {
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.coordinator_hwnd),
+                    TIMER_OVERLAY_REPOSITION_VERIFY,
+                    OVERLAY_REPOSITION_VERIFY_DELAY_MS,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn kill_overlay_verify_timer(&self) {
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERLAY_REPOSITION_VERIFY);
+            }
+        }
+    }
+
+    fn clear_pending_overlay_target(&mut self) {
+        self.pending_overlay_target = None;
+        self.kill_overlay_verify_timer();
+    }
+
+    fn begin_pending_overlay_open(&mut self, target: SystemButtonKind, target_hmonitor_raw: isize) {
+        let kind = match target {
+            SystemButtonKind::Start => Some(ShellOverlayKind::Start),
+            SystemButtonKind::Search => Some(ShellOverlayKind::Search),
+            SystemButtonKind::TaskView => None,
+        };
+        if let Some(kind) = kind {
+            let fg_hwnd = unsafe { GetForegroundWindow() };
+            let fg_hmon = if !fg_hwnd.is_invalid() {
+                unsafe { MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST).0 as isize }
+            } else {
+                0
+            };
+            debug!(
+                ?kind,
+                target_hmonitor = target_hmonitor_raw,
+                fg_hmonitor = fg_hmon,
+                ttl_ms = PENDING_OVERLAY_TARGET_TTL_MS,
+                "Recorded pending_overlay_target for system button click"
+            );
+            self.pending_overlay_target = Some(PendingOverlayTarget {
+                kind,
+                target_hmonitor_raw,
+                created_at: Instant::now(),
+                seen_open: false,
+                repositioned_once: false,
+            });
+            self.arm_overlay_verify_timer();
+        } else {
+            self.clear_pending_overlay_target();
+        }
+        self.trigger_system_button_hotkey(target);
+    }
+
+    fn fallback_start_hmonitor_raw(&self) -> isize {
+        let ttl = Duration::from_millis(PENDING_OVERLAY_TARGET_TTL_MS);
+        let now = Instant::now();
+        if let Some(pending) = self.pending_overlay_target {
+            if pending.is_active_for(ShellOverlayKind::Start, now, ttl) {
+                return pending.target_hmonitor_raw;
+            }
+        }
+        0
+    }
+
+    fn apply_pending_overlay_reposition(
+        &mut self,
+        eval: &mut OcclusionEvaluation,
+        targets: &[MonitorOcclusionTarget],
+    ) {
+        let Some(mut pending) = self.pending_overlay_target else {
+            return;
+        };
+        let ttl = Duration::from_millis(PENDING_OVERLAY_TARGET_TTL_MS);
+        if !pending.is_active_for(pending.kind, Instant::now(), ttl) {
+            debug!(
+                kind = ?pending.kind,
+                target_hmonitor = pending.target_hmonitor_raw,
+                "pending_overlay_target expired"
+            );
+            self.clear_pending_overlay_target();
+            return;
+        }
+        if eval.active_overlay == ActiveShellOverlay::TaskView {
+            return;
+        }
+
+        let overlay_hwnd_raw = eval
+            .overlay_info
+            .as_ref()
+            .filter(|i| i.overlay.kind() == Some(pending.kind))
+            .map(|i| i.hwnd_raw)
+            .or_else(|| {
+                find_shell_overlay_window(pending.kind, self.launcher_visible)
+                    .map(|i| i.hwnd_raw)
+            });
+
+        if let Some(hwnd_raw) = overlay_hwnd_raw.filter(|&h| h != 0) {
+            pending.seen_open = true;
+            if let Some(dst_tb) = self
+                .monitors
+                .iter()
+                .find(|m| m.monitor.hmonitor_raw == pending.target_hmonitor_raw)
+            {
+                let dst_bounds = dst_tb.monitor.bounds;
+                let dst_bar_top = dst_tb.base_layout.center.top;
+                let hwnd = HWND(hwnd_raw as *mut _);
+                let cur_hmon =
+                    unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize };
+                if cur_hmon != pending.target_hmonitor_raw {
+                    if let Some(new_rect) = reposition_shell_overlay_window(
+                        hwnd,
+                        pending.target_hmonitor_raw,
+                        dst_bounds,
+                        dst_bar_top,
+                    ) {
+                        pending.repositioned_once = true;
+                        self.arm_overlay_verify_timer();
+                        *eval = evaluate_monitors_occlusion_with_hints(
+                            targets,
+                            self.launcher_visible,
+                            pending.target_hmonitor_raw,
+                        );
+                        if eval.active_overlay.kind() == Some(pending.kind)
+                            && eval.active_overlay.hmonitor_raw()
+                                != Some(pending.target_hmonitor_raw)
+                        {
+                            debug!(
+                                kind = ?pending.kind,
+                                expected_hmon = pending.target_hmonitor_raw,
+                                actual_overlay = ?eval.active_overlay,
+                                moved_rect = ?new_rect,
+                                "Overlay monitor differs immediately after SetWindowPos; verify timer armed"
+                            );
+                        }
+                    }
+                }
+            }
+            self.pending_overlay_target = Some(pending);
+        } else if pending.seen_open && !eval.active_overlay.is_active() {
+            self.clear_pending_overlay_target();
+        }
+    }
+
+    pub fn set_initial_launcher_visible(&mut self, visible: Option<bool>) {
+        self.launcher_visible = visible;
+    }
+
+    pub fn is_launcher_marked_visible(&self) -> bool {
+        self.launcher_visible == Some(true)
+    }
+
+    pub fn sync_launcher_visibility_from_query(&mut self, visible: Option<bool>) {
+        if let Some(v) = visible {
+            if self.launcher_visible != Some(v) {
+                debug!(
+                    from = ?self.launcher_visible,
+                    to = v,
+                    "Synchronized launcher_visible via IAppVisibility::IsLauncherVisible"
+                );
+                self.launcher_visible = Some(v);
+            }
+        }
+    }
+
+    pub fn handle_launcher_visibility_change(&mut self, visible: bool) {
+        debug!(
+            visible,
+            prev = ?self.launcher_visible,
+            "Handling WM_APP_LAUNCHER_VISIBILITY"
+        );
+        self.launcher_visible = Some(visible);
+        if visible {
+            self.arm_overlay_verify_timer();
+        }
+        self.evaluate_occlusions();
+    }
+
     fn cancel_pending_overlay_switch(&mut self) {
         self.pending_overlay_switch = None;
         if !self.coordinator_hwnd.is_invalid() {
@@ -665,9 +903,9 @@ impl TaskbarManager {
         }
     }
 
-    fn schedule_overlay_switch(&mut self, target: SystemButtonKind) {
+    fn schedule_overlay_switch(&mut self, target: SystemButtonKind, target_hmonitor_raw: isize) {
         self.cancel_pending_overlay_switch();
-        self.pending_overlay_switch = Some(target);
+        self.pending_overlay_switch = Some((target, target_hmonitor_raw));
         if !self.coordinator_hwnd.is_invalid() {
             unsafe {
                 let _ = SetTimer(
@@ -680,6 +918,7 @@ impl TaskbarManager {
         }
         debug!(
             ?target,
+            target_hmonitor = target_hmonitor_raw,
             delay_ms = OVERLAY_SWITCH_DELAY_MS,
             "Scheduled deferred system overlay switch"
         );
@@ -698,6 +937,7 @@ impl TaskbarManager {
 
     pub fn kill_all_timers(&mut self) {
         self.cancel_pending_overlay_switch();
+        self.clear_pending_overlay_target();
         for tb in &mut self.monitors {
             tb.kill_timers(self.coordinator_hwnd);
         }
@@ -706,6 +946,7 @@ impl TaskbarManager {
     pub fn rebuild_for_monitors(&mut self) -> Result<()> {
         self.kill_all_timers();
         self.overlay_on_press = None;
+        self.clear_pending_overlay_target();
         self.monitors.clear();
 
         let detected = enumerate_monitors();
@@ -771,7 +1012,13 @@ impl TaskbarManager {
             })
             .collect();
 
-        let eval = evaluate_monitors_occlusion(&targets);
+        let mut eval = evaluate_monitors_occlusion_with_hints(
+            &targets,
+            self.launcher_visible,
+            self.fallback_start_hmonitor_raw(),
+        );
+        self.apply_pending_overlay_reposition(&mut eval, &targets);
+
         if self.active_overlay != eval.active_overlay {
             let prev_overlay = self.active_overlay;
             if prev_overlay.is_active() && !eval.active_overlay.is_active() {
@@ -804,7 +1051,9 @@ impl TaskbarManager {
             self.active_overlay_info = eval.overlay_info;
         }
 
+        let coord = self.coordinator_hwnd;
         for (tb, occluder) in self.monitors.iter_mut().zip(eval.per_monitor) {
+            let overlay_applies = self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw);
             let occluded = occluder.is_some();
             if tb.shyness.is_occluded() != occluded {
                 match occluder {
@@ -823,14 +1072,21 @@ impl TaskbarManager {
                     ),
                 }
             }
-            let acts = tb
-                .shyness
-                .handle_event(ShynessEvent::OcclusionChanged(occluded));
-            tb.execute_shyness_actions(self.coordinator_hwnd, acts);
-            if self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw)
-                && matches!(tb.shyness.state(), ShynessState::Visible | ShynessState::Showing)
-            {
-                tb.assert_topmost();
+            if overlay_applies {
+                tb.set_overlay_lock(coord, true);
+                let acts = tb
+                    .shyness
+                    .handle_event(ShynessEvent::OcclusionChanged(occluded));
+                tb.execute_shyness_actions(coord, acts);
+                if matches!(tb.shyness.state(), ShynessState::Visible | ShynessState::Showing) {
+                    tb.assert_topmost();
+                }
+            } else {
+                let acts = tb
+                    .shyness
+                    .handle_event(ShynessEvent::OcclusionChanged(occluded));
+                tb.execute_shyness_actions(coord, acts);
+                tb.set_overlay_lock(coord, false);
             }
         }
     }
@@ -890,9 +1146,34 @@ impl TaskbarManager {
                     let _ = KillTimer(Some(coord), TIMER_SYSTEM_OVERLAY_SWITCH);
                 }
             }
-            if let Some(target) = self.pending_overlay_switch.take() {
-                debug!(?target, "Executing deferred system overlay switch hotkey");
-                self.trigger_system_button_hotkey(target);
+            if let Some((target, target_hmonitor_raw)) = self.pending_overlay_switch.take() {
+                debug!(
+                    ?target,
+                    target_hmonitor = target_hmonitor_raw,
+                    "Executing deferred system overlay switch hotkey"
+                );
+                self.begin_pending_overlay_open(target, target_hmonitor_raw);
+            }
+            return true;
+        }
+        if timer_id == TIMER_OVERLAY_REPOSITION_VERIFY {
+            self.kill_overlay_verify_timer();
+            self.evaluate_occlusions();
+            if let Some(pending) = self.pending_overlay_target {
+                let confirmed = self.active_overlay.kind() == Some(pending.kind)
+                    && self.active_overlay.hmonitor_raw() == Some(pending.target_hmonitor_raw);
+                let expired =
+                    !pending.is_active_for(pending.kind, Instant::now(), Duration::from_millis(PENDING_OVERLAY_TARGET_TTL_MS));
+                if confirmed || expired {
+                    debug!(
+                        kind = ?pending.kind,
+                        target_hmonitor = pending.target_hmonitor_raw,
+                        confirmed,
+                        expired,
+                        "Cleared pending_overlay_target after verify timer"
+                    );
+                    self.pending_overlay_target = None;
+                }
             }
             return true;
         }
@@ -937,8 +1218,7 @@ impl TaskbarManager {
             .iter_mut()
             .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
         {
-            let acts = tb.shyness.handle_event(ShynessEvent::LockChanged(locked));
-            tb.execute_shyness_actions(coord, acts);
+            tb.set_popup_lock(coord, locked);
         }
     }
 
@@ -1071,28 +1351,38 @@ impl TaskbarManager {
                     );
                     self.last_closed_overlay = None;
                     match action {
-                        SystemButtonAction::NoOp => {}
-                        SystemButtonAction::Dismiss(DismissMethod::Escape) => send_escape_key(),
-                        SystemButtonAction::Dismiss(DismissMethod::WinKey) => send_win_key(),
+                        SystemButtonAction::NoOp => {
+                            self.clear_pending_overlay_target();
+                        }
+                        SystemButtonAction::Dismiss(DismissMethod::Escape) => {
+                            self.clear_pending_overlay_target();
+                            send_escape_key();
+                        }
+                        SystemButtonAction::Dismiss(DismissMethod::WinKey) => {
+                            self.clear_pending_overlay_target();
+                            send_win_key();
+                        }
                         SystemButtonAction::OpenImmediate(target) => {
-                            self.trigger_system_button_hotkey(target);
+                            self.begin_pending_overlay_open(target, hmonitor_raw);
                         }
                         SystemButtonAction::Switch {
                             dismiss_current,
                             open_target,
                         } => {
+                            self.clear_pending_overlay_target();
                             if let Some(method) = dismiss_current {
                                 match method {
                                     DismissMethod::Escape => send_escape_key(),
                                     DismissMethod::WinKey => send_win_key(),
                                 }
                             }
-                            self.schedule_overlay_switch(open_target);
+                            self.schedule_overlay_switch(open_target, hmonitor_raw);
                         }
                     }
                     return None;
                 }
 
+                self.clear_pending_overlay_target();
                 self.overlay_on_press = None;
                 let tb = self
                     .monitors
@@ -1177,6 +1467,7 @@ impl TaskbarManager {
                 item_index,
             } => {
                 self.cancel_pending_overlay_switch();
+                self.clear_pending_overlay_target();
                 self.overlay_on_press = None;
                 let tb = self
                     .monitors
@@ -1217,6 +1508,7 @@ impl TaskbarManager {
                 screen_y,
             } => {
                 self.cancel_pending_overlay_switch();
+                self.clear_pending_overlay_target();
                 self.overlay_on_press = None;
                 debug!(
                     hmonitor = hmonitor_raw,
@@ -1484,6 +1776,7 @@ impl TaskbarManager {
         windows: &[TrackedWindow],
     ) -> bool {
         self.cancel_pending_overlay_switch();
+        self.clear_pending_overlay_target();
         self.overlay_on_press = None;
         debug!(?command, "Executing popup menu command");
         match command {
@@ -1754,5 +2047,31 @@ mod tests {
                 SystemButtonAction::OpenImmediate(target)
             );
         }
+    }
+
+    #[test]
+    fn pending_overlay_target_ttl_and_kind_matching() {
+        let created = Instant::now();
+        let ttl = Duration::from_millis(PENDING_OVERLAY_TARGET_TTL_MS);
+        let pending = PendingOverlayTarget {
+            kind: ShellOverlayKind::Start,
+            target_hmonitor_raw: 2,
+            created_at: created,
+            seen_open: false,
+            repositioned_once: false,
+        };
+
+        assert!(pending.is_active_for(ShellOverlayKind::Start, created, ttl));
+        assert!(pending.is_active_for(
+            ShellOverlayKind::Start,
+            created + Duration::from_millis(PENDING_OVERLAY_TARGET_TTL_MS),
+            ttl
+        ));
+        assert!(!pending.is_active_for(ShellOverlayKind::Search, created, ttl));
+        assert!(!pending.is_active_for(
+            ShellOverlayKind::Start,
+            created + Duration::from_millis(PENDING_OVERLAY_TARGET_TTL_MS + 1),
+            ttl
+        ));
     }
 }

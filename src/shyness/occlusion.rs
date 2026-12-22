@@ -1,18 +1,19 @@
 use std::mem::size_of;
 use std::path::Path;
 
-use tracing::debug;
-use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM};
+use tracing::{debug, warn};
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetAncestor, GetDesktopWindow, GetForegroundWindow,
-    GetLayeredWindowAttributes, GetShellWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible,
-    IsZoomed, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
-    WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, FindWindowExW, GetAncestor, GetDesktopWindow,
+    GetForegroundWindow, GetLayeredWindowAttributes, GetShellWindow, GetWindowLongPtrW,
+    GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, GA_ROOTOWNER, GWL_EXSTYLE,
+    GWL_STYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT,
 };
 
@@ -27,6 +28,9 @@ const EDGE_TOL_PX: i32 = 4;
 /// Minimum width and height in pixels for a foreground `StartMenuExperienceHost` /
 /// `SearchHost` / `SearchApp` window to be treated as an open Start or Search overlay.
 pub const SHELL_OVERLAY_MIN_SIZE_PX: i32 = 100;
+
+/// Vertical breathing gap (px) placed between a relocated shell overlay and the top of AuraBar.
+pub const OVERLAY_ABOVE_BAR_GAP_PX: i32 = 8;
 
 const IGNORED_OCCLUSION_CLASSES: &[&str] = &[
     "Progman",
@@ -43,6 +47,7 @@ const IGNORED_OCCLUSION_CLASSES: &[&str] = &[
     "EdgeUiInputTopWndClass",
     "EdgeUiInputWndClass",
     "Shell_Dim",
+    "DV2ControlHost",
     "ImmersiveLauncher",
     "SearchHost",
     "Shell_InputSwitchTopLevelWindow",
@@ -75,6 +80,12 @@ pub struct OccludingWindowInfo {
     pub is_zoomed: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellOverlayKind {
+    Start,
+    Search,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveShellOverlay {
     #[default]
@@ -87,6 +98,14 @@ pub enum ActiveShellOverlay {
 impl ActiveShellOverlay {
     pub fn is_active(self) -> bool {
         !matches!(self, Self::None)
+    }
+
+    pub fn kind(self) -> Option<ShellOverlayKind> {
+        match self {
+            Self::Start { .. } => Some(ShellOverlayKind::Start),
+            Self::Search { .. } => Some(ShellOverlayKind::Search),
+            Self::None | Self::TaskView => None,
+        }
     }
 
     pub fn hmonitor_raw(self) -> Option<isize> {
@@ -175,6 +194,59 @@ pub fn is_search_overlay_exe(exe_path: Option<&str>) -> bool {
 /// `SearchHost.exe`, `SearchApp.exe`) that should be excluded from normal occlusion and taskbar lists.
 pub fn is_shell_overlay_host_exe(exe_path: Option<&str>) -> bool {
     is_start_overlay_exe(exe_path) || is_search_overlay_exe(exe_path)
+}
+
+/// Returns `true` for classic or third-party Start menu top-level window classes.
+pub fn is_classic_start_class(class_name: &str) -> bool {
+    matches!(class_name, "DV2ControlHost" | "ImmersiveLauncher")
+}
+
+/// Classifies a window as `Start` or `Search` using its process executable path or class name.
+pub fn classify_overlay_kind_by_exe_or_class(
+    exe_path: Option<&str>,
+    class_name: &str,
+) -> Option<ShellOverlayKind> {
+    if is_start_overlay_exe(exe_path) || is_classic_start_class(class_name) {
+        Some(ShellOverlayKind::Start)
+    } else if is_search_overlay_exe(exe_path) {
+        Some(ShellOverlayKind::Search)
+    } else {
+        None
+    }
+}
+
+/// Pure function computing target coordinates when relocating a Start or Search overlay window
+/// from `src_monitor_bounds` onto `dst_monitor_bounds` above AuraBar's top edge (`dst_bar_top_px`).
+///
+/// Preserves overlay width/height (clamped to `dst_monitor_bounds`), centers horizontally on
+/// `dst_monitor_bounds`, and handles negative monitor coordinates and mixed resolutions.
+pub fn reposition_overlay_rect(
+    overlay_rect: RectPx,
+    src_monitor_bounds: RectPx,
+    dst_monitor_bounds: RectPx,
+    dst_bar_top_px: i32,
+) -> RectPx {
+    let dst_w = dst_monitor_bounds.width().max(1);
+    let dst_h = dst_monitor_bounds.height().max(1);
+    let orig_w = overlay_rect.width().max(1);
+    let orig_h = overlay_rect.height().max(1);
+    let eff_w = orig_w.min(dst_w);
+    let eff_h = orig_h.min(dst_h);
+
+    let new_left = (dst_monitor_bounds.left + (dst_w - eff_w) / 2)
+        .clamp(dst_monitor_bounds.left, dst_monitor_bounds.right - eff_w);
+
+    let desired_bottom =
+        if dst_bar_top_px > dst_monitor_bounds.top && dst_bar_top_px <= dst_monitor_bounds.bottom {
+            dst_bar_top_px - OVERLAY_ABOVE_BAR_GAP_PX
+        } else {
+            let src_bottom_gap = (src_monitor_bounds.bottom - overlay_rect.bottom).clamp(0, dst_h);
+            dst_monitor_bounds.bottom - src_bottom_gap
+        };
+    let new_top =
+        (desired_bottom - eff_h).clamp(dst_monitor_bounds.top, dst_monitor_bounds.bottom - eff_h);
+
+    RectPx::new(new_left, new_top, new_left + eff_w, new_top + eff_h)
 }
 
 /// Pure classifier determining whether a visible, uncloaked window represents an active
@@ -291,6 +363,17 @@ pub fn resolve_monitors_occlusion(
     targets: &[MonitorOcclusionTarget],
     windows: &[WindowSnapshot],
 ) -> OcclusionEvaluation {
+    resolve_monitors_occlusion_with_launcher(targets, windows, false, 0)
+}
+
+/// Pure evaluator extending `resolve_monitors_occlusion` with the official `IAppVisibility`
+/// launcher state (`launcher_visible`) and an optional fallback monitor (`0` = all monitors).
+pub fn resolve_monitors_occlusion_with_launcher(
+    targets: &[MonitorOcclusionTarget],
+    windows: &[WindowSnapshot],
+    launcher_visible: bool,
+    fallback_start_hmonitor_raw: isize,
+) -> OcclusionEvaluation {
     if targets.is_empty() {
         return OcclusionEvaluation {
             active_overlay: ActiveShellOverlay::None,
@@ -348,9 +431,11 @@ pub fn resolve_monitors_occlusion(
     }
 
     // Pass 2: Start / Search (scoped to the monitor hosting the active overlay window).
-    let start_is_fg = windows
-        .iter()
-        .any(|w| w.is_foreground && is_start_overlay_exe(w.exe_path.as_deref()));
+    let start_is_fg = windows.iter().any(|w| {
+        w.is_foreground
+            && (is_start_overlay_exe(w.exe_path.as_deref())
+                || is_classic_start_class(&w.class_name))
+    });
     let search_is_fg = windows
         .iter()
         .any(|w| w.is_foreground && is_search_overlay_exe(w.exe_path.as_deref()));
@@ -358,11 +443,23 @@ pub fn resolve_monitors_occlusion(
     let mut overlay_info: Option<ShellOverlayWindowInfo> = None;
     for win in windows {
         let exe = win.exe_path.as_deref();
-        let is_fg_proc = (is_start_overlay_exe(exe) && start_is_fg)
-            || (is_search_overlay_exe(exe) && search_is_fg);
-        if let Some(overlay) =
+        let is_start = is_start_overlay_exe(exe) || is_classic_start_class(&win.class_name);
+        let is_search = is_search_overlay_exe(exe);
+        let is_fg_proc = (is_start && start_is_fg) || (is_search && search_is_fg);
+        let overlay = if is_start && is_fg_proc {
+            if win.rect.width() > SHELL_OVERLAY_MIN_SIZE_PX
+                && win.rect.height() > SHELL_OVERLAY_MIN_SIZE_PX
+            {
+                Some(ActiveShellOverlay::Start {
+                    hmonitor_raw: win.monitor_raw,
+                })
+            } else {
+                None
+            }
+        } else {
             classify_start_or_search_candidate(exe, win.rect, win.monitor_raw, is_fg_proc)
-        {
+        };
+        if let Some(overlay) = overlay {
             overlay_info = Some(ShellOverlayWindowInfo {
                 overlay,
                 hwnd_raw: win.hwnd_raw,
@@ -375,22 +472,51 @@ pub fn resolve_monitors_occlusion(
         }
     }
 
-    let active_overlay = overlay_info
+    // Pass 2b: When IAppVisibility reports the Start launcher open before foreground/layout settles,
+    // refine from any sized Start window in the snapshot or fall back to `fallback_start_hmonitor_raw`.
+    let mut active_overlay = overlay_info
         .as_ref()
         .map_or(ActiveShellOverlay::None, |info| info.overlay);
+    if !active_overlay.is_active() && launcher_visible {
+        for win in windows {
+            let exe = win.exe_path.as_deref();
+            if (is_start_overlay_exe(exe) || is_classic_start_class(&win.class_name))
+                && win.rect.width() > SHELL_OVERLAY_MIN_SIZE_PX
+                && win.rect.height() > SHELL_OVERLAY_MIN_SIZE_PX
+            {
+                let overlay = ActiveShellOverlay::Start {
+                    hmonitor_raw: win.monitor_raw,
+                };
+                overlay_info = Some(ShellOverlayWindowInfo {
+                    overlay,
+                    hwnd_raw: win.hwnd_raw,
+                    process_name: exe_file_name(exe).unwrap_or("").to_string(),
+                    class_name: win.class_name.clone(),
+                    title: win.title.clone(),
+                    rect: win.rect,
+                });
+                active_overlay = overlay;
+                break;
+            }
+        }
+        if !active_overlay.is_active() {
+            active_overlay = ActiveShellOverlay::Start {
+                hmonitor_raw: fallback_start_hmonitor_raw,
+            };
+        }
+    }
 
     // Pass 3: Regular per-monitor occlusion (excluding shell overlay hosts and held monitors).
     let mut per_monitor: Vec<Option<OccludingWindowInfo>> = vec![None; targets.len()];
     for win in windows {
-        if per_monitor
-            .iter()
-            .enumerate()
-            .all(|(idx, occ)| occ.is_some() || active_overlay.applies_to_monitor(targets[idx].hmonitor_raw))
-        {
+        if per_monitor.iter().enumerate().all(|(idx, occ)| {
+            occ.is_some() || active_overlay.applies_to_monitor(targets[idx].hmonitor_raw)
+        }) {
             break;
         }
         if win.is_tool_or_noactivate
             || IGNORED_OCCLUSION_CLASSES.contains(&win.class_name.as_str())
+            || is_classic_start_class(&win.class_name)
             || is_shell_overlay_host_exe(win.exe_path.as_deref())
         {
             continue;
@@ -447,6 +573,303 @@ unsafe fn monitor_bounds_and_work(hmon: HMONITOR) -> Option<(RectPx, RectPx)> {
         return None;
     }
     Some((RectPx::from(info.rcMonitor), RectPx::from(info.rcWork)))
+}
+
+fn overlay_window_bounds(hwnd: HWND) -> Option<RectPx> {
+    if let Some(r) = extended_frame_bounds(hwnd) {
+        if r.width() > 0 && r.height() > 0 {
+            return Some(r);
+        }
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() } {
+        let r = RectPx::from(rect);
+        if r.width() > 0 && r.height() > 0 {
+            return Some(r);
+        }
+    }
+    None
+}
+
+fn window_rect_for_reposition(hwnd: HWND) -> Option<RectPx> {
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() } {
+        let r = RectPx::from(rect);
+        if r.width() > 0 && r.height() > 0 {
+            return Some(r);
+        }
+    }
+    extended_frame_bounds(hwnd).filter(|r| r.width() > 0 && r.height() > 0)
+}
+
+fn is_large_overlay_rect(rect: RectPx) -> bool {
+    rect.width() > SHELL_OVERLAY_MIN_SIZE_PX && rect.height() > SHELL_OVERLAY_MIN_SIZE_PX
+}
+
+fn inspect_shell_overlay_hwnd(
+    hwnd: HWND,
+    expected_kind: Option<ShellOverlayKind>,
+    launcher_visible: Option<bool>,
+    allow_small_or_cloaked_if_fg: bool,
+) -> Option<ShellOverlayWindowInfo> {
+    if hwnd.is_invalid() || unsafe { IsIconic(hwnd).as_bool() } {
+        return None;
+    }
+    let pid = window_process_id(hwnd);
+    if pid == 0 {
+        return None;
+    }
+    let exe_path = process_image_path(pid);
+    let class_name = window_class_name(hwnd);
+    let kind = classify_overlay_kind_by_exe_or_class(exe_path.as_deref(), &class_name)?;
+    if expected_kind.is_some_and(|exp| exp != kind) {
+        return None;
+    }
+
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    let cloaked = is_window_cloaked(hwnd);
+    let rect = overlay_window_bounds(hwnd).unwrap_or_else(|| RectPx::new(0, 0, 0, 0));
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let hmon_raw = hmon.0 as isize;
+    let process_name = exe_file_name(exe_path.as_deref())
+        .unwrap_or("")
+        .to_string();
+
+    debug!(
+        ?kind,
+        hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+        class = %class_name,
+        process = %process_name,
+        visible,
+        cloaked,
+        rect = ?rect,
+        hmonitor = hmon_raw,
+        launcher_visible = ?launcher_visible,
+        "Inspected shell overlay window"
+    );
+
+    if !visible {
+        return None;
+    }
+
+    match kind {
+        ShellOverlayKind::Start => {
+            if launcher_visible == Some(false) && cloaked {
+                return None;
+            }
+            if cloaked && launcher_visible != Some(true) {
+                return None;
+            }
+        }
+        ShellOverlayKind::Search => {
+            if cloaked {
+                return None;
+            }
+        }
+    }
+
+    let has_bounds = rect.width() > 0 && rect.height() > 0;
+    let target_hmon = if has_bounds { hmon_raw } else { 0 };
+    if is_large_overlay_rect(rect)
+        || allow_small_or_cloaked_if_fg
+        || (kind == ShellOverlayKind::Start && launcher_visible == Some(true))
+    {
+        let overlay = match kind {
+            ShellOverlayKind::Start => ActiveShellOverlay::Start {
+                hmonitor_raw: target_hmon,
+            },
+            ShellOverlayKind::Search => ActiveShellOverlay::Search {
+                hmonitor_raw: target_hmon,
+            },
+        };
+        Some(ShellOverlayWindowInfo {
+            overlay,
+            hwnd_raw: hwnd.0 as isize,
+            process_name,
+            class_name,
+            title: window_title(hwnd),
+            rect,
+        })
+    } else {
+        None
+    }
+}
+
+/// Probes `GetForegroundWindow()` (and its `GA_ROOTOWNER`) directly, bypassing `EnumWindows`,
+/// so Windows 11 Start (`StartMenuExperienceHost.exe`) in non-desktop Z-order bands is still
+/// detected immediately on `EVENT_SYSTEM_FOREGROUND`.
+pub fn probe_foreground_shell_overlay(
+    launcher_visible: Option<bool>,
+) -> Option<ShellOverlayWindowInfo> {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
+    let candidates = if !root.is_invalid() && root != fg {
+        [Some(fg), Some(root)]
+    } else {
+        [Some(fg), None]
+    };
+
+    for cand in candidates.into_iter().flatten() {
+        if let Some(info) = inspect_shell_overlay_hwnd(cand, None, launcher_visible, true) {
+            if is_large_overlay_rect(info.rect) {
+                return Some(info);
+            }
+            if let Some(kind) = info.overlay.kind() {
+                if let Some(better) = find_shell_overlay_window(kind, launcher_visible) {
+                    if is_large_overlay_rect(better.rect) {
+                        return Some(better);
+                    }
+                }
+            }
+            return Some(info);
+        }
+    }
+    None
+}
+
+/// Discovers an active Start or Search overlay window via foreground inspection and
+/// `FindWindowExW` across shell overlay classes (catching `CoreWindow` even when `EnumWindows`
+/// filters out non-desktop Z-order bands).
+pub fn find_shell_overlay_window(
+    kind: ShellOverlayKind,
+    launcher_visible: Option<bool>,
+) -> Option<ShellOverlayWindowInfo> {
+    let fg = unsafe { GetForegroundWindow() };
+    let mut fg_small_fallback: Option<ShellOverlayWindowInfo> = None;
+
+    if !fg.is_invalid() {
+        let root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
+        let fg_candidates = if !root.is_invalid() && root != fg {
+            [Some(fg), Some(root)]
+        } else {
+            [Some(fg), None]
+        };
+        for cand in fg_candidates.into_iter().flatten() {
+            if let Some(info) = inspect_shell_overlay_hwnd(cand, Some(kind), launcher_visible, true)
+            {
+                if is_large_overlay_rect(info.rect) {
+                    return Some(info);
+                }
+                if fg_small_fallback.is_none() {
+                    fg_small_fallback = Some(info);
+                }
+            }
+        }
+    }
+
+    let classes: &[PCWSTR] = match kind {
+        ShellOverlayKind::Start => &[
+            w!("Windows.UI.Core.CoreWindow"),
+            w!("XamlExplorerHostIslandWindow"),
+            w!("DV2ControlHost"),
+            w!("ImmersiveLauncher"),
+        ],
+        ShellOverlayKind::Search => &[
+            w!("Windows.UI.Core.CoreWindow"),
+            w!("XamlExplorerHostIslandWindow"),
+        ],
+    };
+
+    let mut best: Option<(i64, ShellOverlayWindowInfo)> = None;
+    for &cls in classes {
+        let mut prev: Option<HWND> = None;
+        for _ in 0..64 {
+            let Ok(hwnd) = (unsafe { FindWindowExW(None, prev, cls, PCWSTR::null()) }) else {
+                break;
+            };
+            if hwnd.is_invalid() {
+                break;
+            }
+            prev = Some(hwnd);
+
+            let require_large = true;
+            if let Some(info) =
+                inspect_shell_overlay_hwnd(hwnd, Some(kind), launcher_visible, !require_large)
+            {
+                if is_large_overlay_rect(info.rect) {
+                    let area = (info.rect.width() as i64) * (info.rect.height() as i64);
+                    if best.as_ref().is_none_or(|(best_area, _)| area > *best_area) {
+                        best = Some((area, info));
+                    }
+                }
+            }
+        }
+    }
+
+    best.map(|(_, info)| info).or(fg_small_fallback)
+}
+
+/// Moves a Start or Search overlay window onto `target_hmonitor_raw` when it spawned on a
+/// different monitor. Returns `Some(new_rect)` if `SetWindowPos` succeeded, or `None` if no
+/// move was needed or the move failed.
+pub fn reposition_shell_overlay_window(
+    hwnd: HWND,
+    target_hmonitor_raw: isize,
+    dst_monitor_bounds: RectPx,
+    dst_bar_top_px: i32,
+) -> Option<RectPx> {
+    if hwnd.is_invalid() || target_hmonitor_raw == 0 {
+        return None;
+    }
+    let cur_rect = window_rect_for_reposition(hwnd)?;
+    let cur_hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let cur_hmon_raw = cur_hmon.0 as isize;
+    if cur_hmon_raw == target_hmonitor_raw {
+        return None;
+    }
+
+    let src_bounds = unsafe { monitor_bounds_and_work(cur_hmon) }
+        .map(|(b, _)| b)
+        .unwrap_or(cur_rect);
+    let new_rect = reposition_overlay_rect(cur_rect, src_bounds, dst_monitor_bounds, dst_bar_top_px);
+    let same_size =
+        new_rect.width() == cur_rect.width() && new_rect.height() == cur_rect.height();
+    let flags = if same_size {
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+    } else {
+        SWP_NOZORDER | SWP_NOACTIVATE
+    };
+
+    let res = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            new_rect.left,
+            new_rect.top,
+            new_rect.width(),
+            new_rect.height(),
+            flags,
+        )
+    };
+    match res {
+        Ok(()) => {
+            debug!(
+                hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+                from_hmon = cur_hmon_raw,
+                to_hmon = target_hmonitor_raw,
+                old_rect = ?cur_rect,
+                new_rect = ?new_rect,
+                same_size,
+                "Repositioned shell overlay window to target monitor"
+            );
+            Some(new_rect)
+        }
+        Err(err) => {
+            warn!(
+                hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+                from_hmon = cur_hmon_raw,
+                to_hmon = target_hmonitor_raw,
+                old_rect = ?cur_rect,
+                new_rect = ?new_rect,
+                error = %err,
+                "SetWindowPos failed while repositioning shell overlay window"
+            );
+            None
+        }
+    }
 }
 
 /// Returns `true` when `hwnd` is an active, visible, uncloaked Windows 11 Task View window.
@@ -528,6 +951,7 @@ struct OcclusionScanCtx<'a> {
     fg_pid: u32,
     fg_exe_path: Option<String>,
     fg_is_shell_overlay_host: bool,
+    launcher_visible: Option<bool>,
     targets: &'a [MonitorOcclusionTarget],
     overlay: Option<ShellOverlayWindowInfo>,
     occluded: Vec<Option<OccludingWindowInfo>>,
@@ -557,30 +981,52 @@ unsafe extern "system" fn occlusion_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOO
     if (style & WS_CHILD.0) != 0 {
         return BOOL(1);
     }
-    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-    if is_invisible_layered(hwnd, ex_style) {
-        return BOOL(1);
-    }
 
     let class_name = window_class_name(hwnd);
+    let is_classic_start = is_classic_start_class(&class_name);
 
-    // Detect active Start / Search overlays hosted by the foreground shell overlay process,
-    // and never treat them as regular occluding windows.
-    if ctx.fg_is_shell_overlay_host
-        && (hwnd == ctx.fg_hwnd || hwnd == ctx.fg_root_owner || pid == ctx.fg_pid)
+    // Detect active Start / Search overlays BEFORE filtering layered/transparent chrome,
+    // and never treat shell overlay host windows as regular occluders.
+    let matches_fg_overlay = ctx.fg_is_shell_overlay_host
+        && (hwnd == ctx.fg_hwnd || hwnd == ctx.fg_root_owner || pid == ctx.fg_pid);
+    if matches_fg_overlay || (is_classic_start && (hwnd == ctx.fg_hwnd || hwnd == ctx.fg_root_owner))
     {
-        if ctx.overlay.is_none() && !is_window_cloaked(hwnd) {
-            if let Some(win_rect) = extended_frame_bounds(hwnd) {
-                let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                if let Some(overlay) = classify_start_or_search_candidate(
-                    ctx.fg_exe_path.as_deref(),
-                    win_rect,
-                    hmon.0 as isize,
-                    true,
-                ) {
-                    let process_name = exe_file_name(ctx.fg_exe_path.as_deref())
-                        .unwrap_or("")
-                        .to_string();
+        if ctx.overlay.is_none() {
+            let cloaked = is_window_cloaked(hwnd);
+            let win_rect = overlay_window_bounds(hwnd).unwrap_or_else(|| RectPx::new(0, 0, 0, 0));
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let hmon_raw = hmon.0 as isize;
+            let exe_opt = if matches_fg_overlay {
+                ctx.fg_exe_path.as_deref()
+            } else {
+                None
+            };
+            let is_start = is_start_overlay_exe(exe_opt) || is_classic_start;
+            let cloaked_blocked = if is_start {
+                cloaked && ctx.launcher_visible != Some(true)
+            } else {
+                cloaked
+            };
+            if !cloaked_blocked {
+                let detected_overlay = if is_start && is_large_overlay_rect(win_rect) {
+                    Some(ActiveShellOverlay::Start {
+                        hmonitor_raw: hmon_raw,
+                    })
+                } else {
+                    classify_start_or_search_candidate(exe_opt, win_rect, hmon_raw, true)
+                };
+                if let Some(overlay) = detected_overlay {
+                    let process_name = exe_file_name(exe_opt).unwrap_or("").to_string();
+                    debug!(
+                        ?overlay,
+                        hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+                        class = %class_name,
+                        process = %process_name,
+                        cloaked,
+                        rect = ?win_rect,
+                        hmonitor = hmon_raw,
+                        "Detected shell overlay in EnumWindows"
+                    );
                     ctx.overlay = Some(ShellOverlayWindowInfo {
                         overlay,
                         hwnd_raw: hwnd.0 as isize,
@@ -592,6 +1038,11 @@ unsafe extern "system" fn occlusion_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOO
                 }
             }
         }
+        return BOOL(1);
+    }
+
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if is_invisible_layered(hwnd, ex_style) {
         return BOOL(1);
     }
 
@@ -740,6 +1191,16 @@ unsafe extern "system" fn occlusion_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOO
 /// per-monitor occlusion to `None` for monitors covered by an active Windows 11 shell overlay
 /// (`Start`, `Search`, or `TaskView`).
 pub fn evaluate_monitors_occlusion(targets: &[MonitorOcclusionTarget]) -> OcclusionEvaluation {
+    evaluate_monitors_occlusion_with_hints(targets, None, 0)
+}
+
+/// Evaluates occlusion state using `EnumWindows`, direct `GetForegroundWindow()` probing,
+/// `FindWindowExW` fallback discovery, and the official `IAppVisibility` launcher state hint.
+pub fn evaluate_monitors_occlusion_with_hints(
+    targets: &[MonitorOcclusionTarget],
+    launcher_visible: Option<bool>,
+    fallback_start_hmonitor_raw: isize,
+) -> OcclusionEvaluation {
     if targets.is_empty() {
         return OcclusionEvaluation {
             active_overlay: ActiveShellOverlay::None,
@@ -780,6 +1241,7 @@ pub fn evaluate_monitors_occlusion(targets: &[MonitorOcclusionTarget]) -> Occlus
         fg_pid,
         fg_exe_path,
         fg_is_shell_overlay_host,
+        launcher_visible,
         targets,
         overlay: None,
         occluded: vec![None; targets.len()],
@@ -789,10 +1251,39 @@ pub fn evaluate_monitors_occlusion(targets: &[MonitorOcclusionTarget]) -> Occlus
         let _ = EnumWindows(Some(occlusion_enum_proc), LPARAM(ptr));
     }
 
-    let active_overlay = ctx
+    let mut active_overlay = ctx
         .overlay
         .as_ref()
         .map_or(ActiveShellOverlay::None, |o| o.overlay);
+
+    // Direct foreground and FindWindowExW probing catch StartMenuExperienceHost windows
+    // residing in immersive Z-order bands that EnumWindows skips.
+    if active_overlay != ActiveShellOverlay::TaskView {
+        if let Some(fg_info) = probe_foreground_shell_overlay(launcher_visible) {
+            let should_replace = match &ctx.overlay {
+                None => true,
+                Some(existing) => {
+                    !is_large_overlay_rect(existing.rect) && is_large_overlay_rect(fg_info.rect)
+                }
+            };
+            if should_replace {
+                active_overlay = fg_info.overlay;
+                ctx.overlay = Some(fg_info);
+            }
+        }
+
+        if !active_overlay.is_active() && launcher_visible == Some(true) {
+            if let Some(found) = find_shell_overlay_window(ShellOverlayKind::Start, Some(true)) {
+                active_overlay = found.overlay;
+                ctx.overlay = Some(found);
+            } else {
+                active_overlay = ActiveShellOverlay::Start {
+                    hmonitor_raw: fallback_start_hmonitor_raw,
+                };
+            }
+        }
+    }
+
     for (idx, target) in targets.iter().enumerate() {
         if active_overlay.applies_to_monitor(target.hmonitor_raw) {
             ctx.occluded[idx] = None;
@@ -1372,5 +1863,238 @@ mod tests {
         fsm2.handle_event(ShynessEvent::TimerTick);
         fsm2.handle_event(ShynessEvent::AnimationStep { dt_ms: 200.0 });
         assert_eq!(fsm2.state(), ShynessState::Hidden);
+    }
+
+    #[test]
+    fn reposition_overlay_rect_primary_to_left_monitor() {
+        let primary = RectPx::new(0, 0, 1920, 1080);
+        let left_secondary = RectPx::new(-1920, 0, 0, 1080);
+        let overlay = RectPx::new(640, 290, 1280, 1018); // 640x728 on primary
+        let dst_bar_top = 1026;
+
+        let moved = reposition_overlay_rect(overlay, primary, left_secondary, dst_bar_top);
+        assert_eq!(moved.width(), 640);
+        assert_eq!(moved.height(), 728);
+        assert_eq!(moved.left, -1280);
+        assert_eq!(moved.right, -640);
+        assert_eq!(moved.bottom, dst_bar_top - OVERLAY_ABOVE_BAR_GAP_PX);
+        assert_eq!(moved.top, moved.bottom - 728);
+        assert!(moved.left >= left_secondary.left && moved.right <= left_secondary.right);
+        assert!(moved.top >= left_secondary.top && moved.bottom <= left_secondary.bottom);
+    }
+
+    #[test]
+    fn reposition_overlay_rect_mixed_resolutions_negative_y_and_clamping() {
+        let primary = RectPx::new(0, 0, 1920, 1080);
+        let tall_right = RectPx::new(1920, -360, 4480, 1080); // 2560x1440 with negative top
+        let overlay = RectPx::new(640, 290, 1280, 1018); // 640x728
+
+        let moved_tall = reposition_overlay_rect(overlay, primary, tall_right, 1020);
+        assert_eq!(moved_tall.width(), 640);
+        assert_eq!(moved_tall.height(), 728);
+        assert_eq!(moved_tall.left, 1920 + (2560 - 640) / 2);
+        assert_eq!(moved_tall.bottom, 1020 - OVERLAY_ABOVE_BAR_GAP_PX);
+        assert!(moved_tall.top >= tall_right.top && moved_tall.bottom <= tall_right.bottom);
+
+        // Oversized 4K overlay moved onto a smaller 1280x720 display clamps cleanly.
+        let small_dst = RectPx::new(1920, 0, 3200, 720);
+        let huge_overlay = RectPx::new(100, 0, 1700, 1200); // 1600x1200
+        let clamped = reposition_overlay_rect(huge_overlay, primary, small_dst, 666);
+        assert_eq!(clamped, small_dst);
+
+        // Out-of-bounds dst_bar_top_px falls back to preserving source bottom margin.
+        let src_with_margin = RectPx::new(640, 300, 1280, 1030); // bottom margin = 50px
+        let fallback = reposition_overlay_rect(src_with_margin, primary, small_dst, 0);
+        assert_eq!(fallback.width(), 640);
+        assert_eq!(fallback.height(), 720);
+        assert_eq!(fallback.top, 0);
+        assert_eq!(fallback.bottom, 720);
+
+        let small_overlay = RectPx::new(640, 500, 1280, 1030); // 640x530, bottom margin = 50px
+        let fallback_small = reposition_overlay_rect(small_overlay, primary, small_dst, -10);
+        assert_eq!(fallback_small.width(), 640);
+        assert_eq!(fallback_small.height(), 530);
+        assert_eq!(fallback_small.bottom, small_dst.bottom - 50);
+        assert_eq!(fallback_small.top, fallback_small.bottom - 530);
+        assert_eq!(fallback_small.left, 1920 + (1280 - 640) / 2);
+    }
+
+    #[test]
+    fn launcher_visibility_wakes_hidden_shyness_immediately_and_rehides_on_close() {
+        let targets = [primary_target(), secondary_target()];
+        let start_exe = r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe";
+
+        let max_primary = WindowSnapshot {
+            hwnd_raw: 0x101,
+            class_name: "Chrome_WidgetWin_1".to_string(),
+            title: "Primary".to_string(),
+            exe_path: Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string()),
+            rect: RectPx::new(0, 0, 1920, 1032),
+            is_zoomed: true,
+            monitor_raw: 1,
+            is_tool_or_noactivate: false,
+            is_foreground: true,
+        };
+        let max_secondary = WindowSnapshot {
+            hwnd_raw: 0x102,
+            class_name: "Chrome_WidgetWin_1".to_string(),
+            title: "Secondary".to_string(),
+            exe_path: Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string()),
+            rect: RectPx::new(1920, 0, 3840, 1032),
+            is_zoomed: true,
+            monitor_raw: 2,
+            is_tool_or_noactivate: false,
+            is_foreground: false,
+        };
+
+        let mut fsm1 = ShynessStateMachine::new(test_shyness_cfg());
+        let mut fsm2 = ShynessStateMachine::new(test_shyness_cfg());
+        for fsm in [&mut fsm1, &mut fsm2] {
+            fsm.handle_event(ShynessEvent::OcclusionChanged(true));
+            fsm.handle_event(ShynessEvent::TimerTick);
+            fsm.handle_event(ShynessEvent::AnimationStep { dt_ms: 200.0 });
+            assert_eq!(fsm.state(), ShynessState::Hidden);
+        }
+
+        // 1. LauncherVisibilityChange(true) arrives before StartMenuExperienceHost window is enumerated.
+        let eval_early = resolve_monitors_occlusion_with_launcher(
+            &targets,
+            &[max_primary.clone(), max_secondary.clone()],
+            true,
+            0,
+        );
+        assert_eq!(
+            eval_early.active_overlay,
+            ActiveShellOverlay::Start { hmonitor_raw: 0 }
+        );
+        assert!(eval_early.per_monitor[0].is_none());
+        assert!(eval_early.per_monitor[1].is_none());
+
+        for fsm in [&mut fsm1, &mut fsm2] {
+            let wake = fsm.handle_event(ShynessEvent::LockChanged(true));
+            assert!(wake.contains(&ShynessAction::SetTriggerWindowActive(false)));
+            assert!(wake.contains(&ShynessAction::StartSlideAnimation { to_hidden: false }));
+            assert!(!wake
+                .iter()
+                .any(|a| matches!(a, ShynessAction::ArmShowDelayTimer { .. })));
+            assert_eq!(fsm.state(), ShynessState::Showing);
+            fsm.handle_event(ShynessEvent::OcclusionChanged(false));
+            fsm.handle_event(ShynessEvent::AnimationStep { dt_ms: 200.0 });
+            assert_eq!(fsm.state(), ShynessState::Visible);
+
+            // Even if OcclusionChanged(true) arrives while locked, bar must remain Visible.
+            assert!(fsm.handle_event(ShynessEvent::OcclusionChanged(true)).is_empty());
+            assert_eq!(fsm.state(), ShynessState::Visible);
+        }
+
+        // 2. Fallback to a specific clicked monitor restricts the early Start wake to that monitor.
+        let eval_specific = resolve_monitors_occlusion_with_launcher(
+            &targets,
+            &[max_primary.clone(), max_secondary.clone()],
+            true,
+            2,
+        );
+        assert_eq!(
+            eval_specific.active_overlay,
+            ActiveShellOverlay::Start { hmonitor_raw: 2 }
+        );
+        assert!(eval_specific.per_monitor[0].is_some());
+        assert!(eval_specific.per_monitor[1].is_none());
+
+        // 3. Start window appears on monitor 1 -> monitor 1 stays locked Visible, monitor 2 unlocks and hides.
+        let start_win = WindowSnapshot {
+            hwnd_raw: 0x301,
+            class_name: "Windows.UI.Core.CoreWindow".to_string(),
+            title: "Start".to_string(),
+            exe_path: Some(start_exe.to_string()),
+            rect: RectPx::new(640, 290, 1280, 1018),
+            is_zoomed: false,
+            monitor_raw: 1,
+            is_tool_or_noactivate: true,
+            is_foreground: false,
+        };
+        let eval_refined = resolve_monitors_occlusion_with_launcher(
+            &targets,
+            &[start_win, max_primary.clone(), max_secondary.clone()],
+            true,
+            0,
+        );
+        assert_eq!(
+            eval_refined.active_overlay,
+            ActiveShellOverlay::Start { hmonitor_raw: 1 }
+        );
+        assert!(eval_refined.per_monitor[0].is_none());
+        assert!(eval_refined.per_monitor[1].is_some());
+
+        fsm1.handle_event(ShynessEvent::OcclusionChanged(false));
+        assert_eq!(fsm1.state(), ShynessState::Visible);
+        assert!(fsm1.is_locked());
+
+        let unlock2 = fsm2.handle_event(ShynessEvent::LockChanged(false));
+        assert_eq!(
+            unlock2,
+            vec![ShynessAction::ArmHideDelayTimer { delay_ms: 350 }]
+        );
+        fsm2.handle_event(ShynessEvent::TimerTick);
+        fsm2.handle_event(ShynessEvent::AnimationStep { dt_ms: 200.0 });
+        assert_eq!(fsm2.state(), ShynessState::Hidden);
+
+        // 4. LauncherVisibilityChange(false) + Start closed -> monitor 1 unlocks and hides.
+        let eval_closed = resolve_monitors_occlusion_with_launcher(
+            &targets,
+            &[max_primary, max_secondary],
+            false,
+            0,
+        );
+        assert_eq!(eval_closed.active_overlay, ActiveShellOverlay::None);
+        assert!(eval_closed.per_monitor[0].is_some());
+        fsm1.handle_event(ShynessEvent::OcclusionChanged(true));
+        let unlock1 = fsm1.handle_event(ShynessEvent::LockChanged(false));
+        assert_eq!(
+            unlock1,
+            vec![ShynessAction::ArmHideDelayTimer { delay_ms: 350 }]
+        );
+        fsm1.handle_event(ShynessEvent::TimerTick);
+        fsm1.handle_event(ShynessEvent::AnimationStep { dt_ms: 200.0 });
+        assert_eq!(fsm1.state(), ShynessState::Hidden);
+    }
+
+    #[test]
+    fn classic_start_classes_recognized_and_excluded_from_occlusion() {
+        let targets = [primary_target(), secondary_target()];
+
+        for cls in ["DV2ControlHost", "ImmersiveLauncher"] {
+            assert!(is_classic_start_class(cls));
+            assert_eq!(
+                classify_overlay_kind_by_exe_or_class(None, cls),
+                Some(ShellOverlayKind::Start)
+            );
+
+            let fg_classic = WindowSnapshot {
+                hwnd_raw: 0x601,
+                class_name: cls.to_string(),
+                title: "Start".to_string(),
+                exe_path: Some(r"C:\Windows\explorer.exe".to_string()),
+                rect: RectPx::new(0, 300, 500, 1026),
+                is_zoomed: false,
+                monitor_raw: 1,
+                is_tool_or_noactivate: false,
+                is_foreground: true,
+            };
+            let eval_fg = resolve_monitors_occlusion(&targets, &[fg_classic.clone()]);
+            assert_eq!(
+                eval_fg.active_overlay,
+                ActiveShellOverlay::Start { hmonitor_raw: 1 }
+            );
+            assert_eq!(eval_fg.per_monitor, vec![None, None]);
+
+            let mut bg_classic = fg_classic;
+            bg_classic.is_foreground = false;
+            let eval_bg = resolve_monitors_occlusion(&targets, &[bg_classic]);
+            assert_eq!(eval_bg.active_overlay, ActiveShellOverlay::None);
+            assert_eq!(eval_bg.per_monitor, vec![None, None]);
+        }
+
+        assert!(!is_classic_start_class("Chrome_WidgetWin_1"));
     }
 }

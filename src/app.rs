@@ -24,16 +24,17 @@ use crate::taskbar::segment::drain_segment_events;
 use crate::taskbar::window_tracker::WindowTracker;
 use crate::taskbar::{
     show_fluent_popup_menu, PendingPopupMenu, TaskbarManager, TIMER_OCCLUSION_DEBOUNCE,
-    TIMER_SYSTEM_OVERLAY_SWITCH,
+    TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_SYSTEM_OVERLAY_SWITCH,
 };
+use crate::win32::app_visibility::AppVisibilityMonitor;
 use crate::win32::failsafe::{
     clear_coordinator_hwnd, register_emergency_hotkey, rehide_native_taskbar_if_active,
     restore_native_taskbar_emergency, set_coordinator_hwnd, unregister_emergency_hotkey,
     EMERGENCY_HOTKEY_ID,
 };
 use crate::win32::{
-    WM_APP_CONFIG_RELOADED, WM_APP_DPI_CHANGED, WM_APP_EMERGENCY_EXIT, WM_APP_SEGMENT_EVENT,
-    WM_APP_TRIGGER_EVENT, WM_APP_WIN_EVENT,
+    WM_APP_CONFIG_RELOADED, WM_APP_DPI_CHANGED, WM_APP_EMERGENCY_EXIT,
+    WM_APP_LAUNCHER_VISIBILITY, WM_APP_SEGMENT_EVENT, WM_APP_TRIGGER_EVENT, WM_APP_WIN_EVENT,
 };
 
 const COORDINATOR_CLASS_NAME: PCWSTR = w!("AuraBarCoordinatorWindow");
@@ -78,6 +79,7 @@ struct CoordinatorState {
     taskbar_created_msg: u32,
     taskbar_manager: TaskbarManager,
     window_tracker: WindowTracker,
+    app_visibility: Option<AppVisibilityMonitor>,
     occlusion_debounce_armed: bool,
     popup_menu_open: bool,
 }
@@ -118,6 +120,18 @@ impl AppCoordinator {
         let window_tracker = WindowTracker::new(hwnd);
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 
+        let app_visibility = match AppVisibilityMonitor::subscribe(hwnd) {
+            Ok(monitor) => Some(monitor),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Failed to subscribe to IAppVisibility; continuing with WinEvent fallback"
+                );
+                None
+            }
+        };
+        taskbar_manager
+            .set_initial_launcher_visible(app_visibility.as_ref().and_then(|m| m.is_launcher_visible()));
         taskbar_manager.sync_windows(window_tracker.windows());
         taskbar_manager.evaluate_occlusions();
 
@@ -126,6 +140,7 @@ impl AppCoordinator {
             taskbar_created_msg,
             taskbar_manager,
             window_tracker,
+            app_visibility,
             occlusion_debounce_armed: false,
             popup_menu_open: false,
         }));
@@ -168,6 +183,7 @@ impl Drop for AppCoordinator {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_OCCLUSION_DEBOUNCE);
             let _ = KillTimer(Some(self.hwnd), TIMER_SYSTEM_OVERLAY_SWITCH);
+            let _ = KillTimer(Some(self.hwnd), TIMER_OVERLAY_REPOSITION_VERIFY);
             if IsWindow(Some(self.hwnd)).as_bool() {
                 let raw = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0)
                     as *mut RefCell<CoordinatorState>;
@@ -211,10 +227,29 @@ unsafe extern "system" fn coordinator_wnd_proc(
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<CoordinatorState>;
 
     if let Some(cell) = ptr.as_ref() {
-        if let Ok(state) = cell.try_borrow() {
+        if let Ok(mut state) = cell.try_borrow_mut() {
             if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-                info!("Explorer restarted (TaskbarCreated) — re-hiding native taskbar");
+                info!("Explorer restarted (TaskbarCreated) — re-hiding native taskbar and refreshing IAppVisibility");
                 rehide_native_taskbar_if_active();
+                state.app_visibility = None;
+                state.app_visibility = match AppVisibilityMonitor::subscribe(hwnd) {
+                    Ok(monitor) => Some(monitor),
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "Failed to re-subscribe to IAppVisibility after TaskbarCreated"
+                        );
+                        None
+                    }
+                };
+                let initial_vis = state
+                    .app_visibility
+                    .as_ref()
+                    .and_then(|m| m.is_launcher_visible());
+                state
+                    .taskbar_manager
+                    .set_initial_launcher_visible(initial_vis);
+                state.taskbar_manager.evaluate_occlusions();
                 state.taskbar_manager.assert_topmost();
                 return LRESULT(0);
             }
@@ -300,6 +335,26 @@ unsafe extern "system" fn coordinator_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_LAUNCHER_VISIBILITY => {
+            let visible = wparam.0 != 0;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state
+                        .taskbar_manager
+                        .handle_launcher_visibility_change(visible);
+                    if !visible {
+                        let _ = SetTimer(
+                            Some(hwnd),
+                            TIMER_OCCLUSION_DEBOUNCE,
+                            POST_MINIMIZE_OCCLUSION_DELAY_MS,
+                            None,
+                        );
+                        state.occlusion_debounce_armed = true;
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_WIN_EVENT => {
             let events = WindowTracker::drain_queued_events();
             if let Some(cell) = ptr.as_ref() {
@@ -312,6 +367,18 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         let st = &mut *state;
                         st.taskbar_manager
                             .sync_windows(st.window_tracker.windows());
+                    }
+                    if delta.foreground_changed
+                        && delta.foreground_overlay.is_none()
+                        && state.taskbar_manager.is_launcher_marked_visible()
+                    {
+                        let queried = state
+                            .app_visibility
+                            .as_ref()
+                            .and_then(|m| m.is_launcher_visible());
+                        state
+                            .taskbar_manager
+                            .sync_launcher_visibility_from_query(queried);
                     }
                     if delta.needs_occlusion_check {
                         if delta.location_only {
@@ -336,12 +403,14 @@ unsafe extern "system" fn coordinator_wnd_proc(
                             if delta.foreground_changed {
                                 state.taskbar_manager.on_foreground_changed();
                             }
-                            // Re-check shortly after minimize/restore/foreground/cloak because
-                            // Windows may fire the WinEvent before updating IsIconic, foreground,
-                            // or frame bounds.
+                            // Re-check shortly after minimize/restore/foreground/cloak/show/hide
+                            // because Windows may fire the WinEvent before updating IsIconic,
+                            // foreground, or frame bounds.
                             if delta.minimize_changed
                                 || delta.foreground_changed
                                 || delta.cloak_changed
+                                || delta.show_or_hide_changed
+                                || delta.foreground_overlay.is_some()
                             {
                                 let _ = SetTimer(
                                     Some(hwnd),
