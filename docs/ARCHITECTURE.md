@@ -48,11 +48,16 @@
   - `Win32_Graphics_Direct2D`, `Win32_Graphics_Direct2D_Common`, `Win32_Graphics_DirectWrite`, `Win32_Graphics_Dxgi_Common`
   - `Win32_Graphics_Imaging` (WIC `IWICImagingFactory` для декодирования `HICON` -> premultiplied BGRA -> `ID2D1Bitmap`)
 - **Отслеживание окон, COM, Shell и Jump Lists:**
-  - `Win32_UI_Accessibility` (`SetWinEventHook` / `UnhookWinEvent`)
-  - `Win32_System_Com`, `Win32_System_Com_StructuredStorage` (`IStorage`, `StgOpenStorageEx`, `PROPVARIANT` для `DestList` и свойств окон)
+  - `Win32_UI_Accessibility` (`SetWinEventHook` / `UnhookWinEvent`, UI Automation `CUIAutomation8` / `IUIAutomation2` для моста к скрытым иконкам трея)
+  - `Win32_System_Com`, `Win32_System_Com_StructuredStorage` (`IStorage`, `StgOpenStorageEx`, `PROPVARIANT`, `IConnectionPointContainer` / `IConnectionPoint`)
   - `Win32_Storage_FileSystem` (`FindFirstChangeNotificationW`, `GetFileVersionInfoW` / `VerQueryValueW`)
   - `Win32_Storage_EnhancedStorage` (`PKEY_AppUserModel_ID`, `PKEY_AppUserModel_RelaunchCommand`, `PKEY_AppUserModel_RelaunchDisplayNameResource`, `PKEY_AppUserModel_IsDestListSeparator`, `PKEY_Title`)
-  - `Win32_UI_Shell`, `Win32_UI_Shell_Common`, `Win32_UI_Shell_PropertiesSystem` (`SHAppBarMessage`, `SHGetFileInfoW`, `SHGetPropertyStoreForWindow`, `IApplicationDocumentLists`, `IShellLinkW`, `IShellItem`, `ShellExecuteExW`)
+  - `Win32_UI_Shell`, `Win32_UI_Shell_Common`, `Win32_UI_Shell_PropertiesSystem` (`SHAppBarMessage`, `SHGetFileInfoW`, `SHGetPropertyStoreForWindow`, `IApplicationDocumentLists`, `IShellLinkW`, `IShellItem`, `ShellExecuteExW`, `IAppVisibility`)
+- **Правый системный сегмент (Этап 3):**
+  - `Win32_Media_Audio`, `Win32_Media_Audio_Endpoints` (CoreAudio `IMMDeviceEnumerator`, `IAudioEndpointVolume`, `IAudioEndpointVolumeCallback`, `IMMNotificationClient`)
+  - `Win32_Networking_NetworkListManager` (`INetworkListManager`, `INetworkListManagerEvents`)
+  - `Win32_NetworkManagement_IpHelper`, `Win32_NetworkManagement_Ndis`, `Win32_NetworkManagement_WiFi` (`ConvertInterfaceGuidToLuid`, `GetIfEntry2`, `MIB_IF_ROW2`, `WlanOpenHandle` / `WlanQueryInterface` для типа адаптера и сигнала Wi-Fi)
+  - `Win32_Globalization`, `Win32_System_SystemInformation` (`GetLocalTime`, `GetTimeFormatEx`, `GetDateFormatEx`, `LCIDToLocaleName`, `GetLocaleInfoEx`)
 
 ### Опциональная Cargo-фича `uiaccess`
 
@@ -62,9 +67,8 @@
 - При сборке с `--features uiaccess` под target `msvc` скрипт `build.rs` встраивает манифест `resources/aurabar.uiaccess.manifest` (`<requestedExecutionLevel level="asInvoker" uiAccess="true" />`) **только** в бинарный таргет `aurabar` (`cargo:rustc-link-arg-bin=aurabar=/MANIFEST:EMBED`, `/MANIFESTUAC:NO`, `/MANIFESTINPUT:...`), благодаря чему библиотечные unit-тесты (`cargo test --lib --features uiaccess`) по-прежнему запускаются без цифровой подписи.
 - После подписи доверенным сертификатом и установки в защищённый каталог (`C:\Program Files\AuraBar\aurabar.exe` через `scripts/install-uiaccess.ps1`) Windows 11 выдаёт процессу токен `TokenUIAccess` и размещает окна панели в слое `ZBID_UIACCESS` — поверх системного экрана «Представление задач» (`Win+Tab`).
 
-### Планируемые дополнительные feature-флаги `windows` (Этапы 3–4)
+### Планируемые дополнительные feature-флаги `windows` (Этап 4)
 
-- **Этап 3 (Правый системный сегмент):** `Win32_Media_Audio`, `Win32_Media_Audio_Endpoints` (CoreAudio `IAudioEndpointVolume`), `Win32_Networking_NetworkListManager` (статус сети Ethernet / Wi-Fi / Offline). Для UI Automation моста к скрытым иконкам трея используется уже подключённая фича `Win32_UI_Accessibility`.
 - **Этап 4 (Меню «Пуск» и настройки):** `Win32_System_Shutdown` (действия питания). Фичи `Win32_UI_Shell_Common` и `Win32_System_Registry` (автозапуск `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) уже подключены в `Cargo.toml`.
 
 ---
@@ -114,7 +118,14 @@ AuraBar/
     │   ├── occlusion.rs                # Оценка перекрытия taskbar_zone (DWMWA_EXTENDED_FRAME_BOUNDS) и детекция Task View (Win+Tab)
     │   └── trigger.rs                  # EdgeTriggerWindow: 2px невидимое (alpha=1) окно-триггер у нижнего края монитора
     ├── tray/
-    │   └── mod.rs                      # Заготовка Этапа 3 (часы, раскладка, CoreAudio, сеть, UIA overflow-трей)
+    │   ├── mod.rs                      # TrayService (координация подмодулей, снапшот, подсказки)
+    │   ├── clock.rs                    # Локальные часы/дата, выровненный по границе минуты/секунды таймер
+    │   ├── volume.rs                   # CoreAudio (IAudioEndpointVolumeCallback + IMMNotificationClient, колесо, mute)
+    │   ├── network.rs                  # INetworkListManagerEvents + GetIfEntry2 + wlanapi (Ethernet / Wi-Fi / Offline)
+    │   ├── layout_lang.rs              # GetKeyboardLayout для last_foreground_hwnd (с поддержкой UWP CoreWindow) и переключение
+    │   ├── overflow.rs                 # Гибридный UIA-мост ^ (Вариант А: нативный overflow, Вариант Б: Fluent-меню)
+    │   ├── items.rs                    # Чистая DIP-раскладка и hit-testing элементов правого сегмента
+    │   └── tooltip.rs                  # Тёмная Fluent-подсказка (Direct2D + DirectWrite + DWM Acrylic, NOACTIVATE/TRANSPARENT)
     ├── start_menu/
     │   └── mod.rs                      # Заготовка Этапа 4 (двухколоночное меню «Пуск», .lnk/UWP, питание)
     └── settings_ui/
@@ -199,5 +210,5 @@ stateDiagram-v2
 
 - **Этап 1 (Фундамент и Безопасность) — завершён:** структура проекта, `config.toml` + Win32 watcher, failsafe скрытия/восстановления штатной панели (panic hook, Ctrl+C, `WM_QUERYENDSESSION`/`WM_ENDSESSION`, `Ctrl+Alt+Shift+Backspace`, `--restore`, `Drop`), мультимониторность и Per-Monitor DPI v2, раскладка и базовые сегментированные HWND-окна с DWM Acrylic / SWCA fallback и нативным скруглением Win11.
 - **Этап 2 (Ядро панели задач, Анти-мерцание, Fluent-меню, Jump Lists и Task View) — завершён:** `SetWinEventHook`, фильтрация окон (`WS_VISIBLE`, `WS_EX_TOOLWINDOW`, `DWMWA_CLOAKED`), извлечение и кэш иконок (WIC -> premultiplied BGRA -> `ID2D1Bitmap`), Direct2D-рендер центрального сегмента (системные кнопки, закреплённые + открытые окна, режим «Объединять при переполнении»), собственное Fluent-меню ПКМ на Direct2D + DWM Acrylic с user-space Jump Lists, полная реализация `ShynessStateMachine` с полноширинной keep-alive зоной без осцилляции, детекцией Task View (`Win+Tab`) и опциональной сборкой `--features uiaccess` (`ZBID_UIACCESS`); покрыто 49 unit-тестами.
-- **Этап 3 (Правый системный сегмент) — следующий:** часы/дата, раскладка клавиатуры (`GetKeyboardLayout`), громкость через CoreAudio (`IAudioEndpointVolume` + колесо мыши + mute), индикатор сети (`NetworkListManager`), вызов `Win+A` / `Win+N`, UIA-мост к скрытым иконкам трея.
+- **Этап 3 (Правый системный сегмент) — завершён:** секция `[tray]` с hot-reload и обратной совместимостью; часы/дата с выровненным по границе минуты/секунды таймером (`WM_TIMECHANGE` / `WM_POWERBROADCAST`); CoreAudio-громкость (`IAudioEndpointVolumeCallback` + `IMMNotificationClient`, переподключение устройства, колесо мыши с авто-снятием mute, средний клик); сеть (`INetworkListManagerEvents` через `IConnectionPoint`, ранжирование физических адаптеров над VPN/Hyper-V через `GetIfEntry2`, сигнал Wi-Fi через `wlanapi`); раскладка клавиатуры с учётом UWP `CoreWindow` и условным таймером `300 мс` (выключается при скрытой панели для 0% CPU); гибридный UIA-мост кнопки `^` (Вариант А с авто-fallback на Вариант Б); тёмный Direct2D-рендер правого сегмента, Fluent-меню ПКМ, Fluent-подсказки; интеграция `QuickSettings` (`Win+A`, включая `ShellHost.exe` / `ControlCenterWindow` на Win11 24H2/25H2 и `ShellExperienceHost.exe` на 22H2/23H2), `NotificationCenter` (`Win+N`) и `TrayOverflow` в `ActiveShellOverlay`.
 - **Этап 4 (Меню «Пуск» и Настройки) — в планах:** двухколоночное меню «Пуск» (`.lnk` + UWP, поиск, правая колонка, питание), легковесное окно настроек (выгрузка UI-ресурсов при закрытии) и автозапуск через `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.

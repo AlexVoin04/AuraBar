@@ -4,16 +4,23 @@ use tracing::warn;
 use windows::core::Result;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1HwndRenderTarget, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_ELLIPSE, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
-use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, DWRITE_MEASURING_MODE_NATURAL};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteTextFormat, DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use crate::config::{AppearanceConfig, BackdropMode, ColorRgba, SizePreset};
@@ -21,7 +28,19 @@ use crate::render::icons::{CachedIcon, IconCache, IconKey};
 use crate::render::RenderContext;
 use crate::taskbar::items::{CenterItemKind, CenterItemLayout, SystemButtonKind};
 use crate::taskbar::layout::SegmentKind;
+use crate::tray::items::{TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
+use crate::tray::network::NetworkKind;
+use crate::tray::volume::VolumeIconState;
 use crate::win32::dpi::dpi_to_scale;
+
+macro_rules! pt2 {
+    ($x:expr, $y:expr) => {{
+        let mut p = D2D1_ELLIPSE::default().point;
+        p.X = $x;
+        p.Y = $y;
+        p
+    }};
+}
 
 /// Hardware-accelerated Direct2D surface bound to a single taskbar segment HWND.
 ///
@@ -35,6 +54,10 @@ pub struct SegmentSurface {
     label_fmt_normal: Option<IDWriteTextFormat>,
     label_fmt_active: Option<IDWriteTextFormat>,
     badge_fmt: Option<IDWriteTextFormat>,
+    clock_time_fmt: Option<IDWriteTextFormat>,
+    clock_date_fmt: Option<IDWriteTextFormat>,
+    tray_lang_fmt: Option<IDWriteTextFormat>,
+    round_stroke: Option<ID2D1StrokeStyle>,
     width_px: u32,
     height_px: u32,
     dpi: f32,
@@ -50,6 +73,10 @@ impl SegmentSurface {
             label_fmt_normal: None,
             label_fmt_active: None,
             badge_fmt: None,
+            clock_time_fmt: None,
+            clock_date_fmt: None,
+            tray_lang_fmt: None,
+            round_stroke: None,
             width_px: width_px.max(1),
             height_px: height_px.max(1),
             dpi: dpi.max(96) as f32,
@@ -92,6 +119,9 @@ impl SegmentSurface {
             && self.label_fmt_normal.is_some()
             && self.label_fmt_active.is_some()
             && self.badge_fmt.is_some()
+            && self.clock_time_fmt.is_some()
+            && self.clock_date_fmt.is_some()
+            && self.tray_lang_fmt.is_some()
         {
             return;
         }
@@ -101,6 +131,37 @@ impl SegmentSurface {
         self.badge_fmt = ctx
             .create_badge_text_format((font_size_dip - 3.0).max(8.5))
             .ok();
+        self.clock_time_fmt = ctx
+            .create_badge_text_format((font_size_dip - 0.5).max(11.0))
+            .ok();
+        let date_fmt = ctx
+            .create_label_text_format((font_size_dip - 2.2).max(9.5), false)
+            .ok();
+        if let Some(ref f) = date_fmt {
+            unsafe {
+                let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        }
+        self.clock_date_fmt = date_fmt;
+        self.tray_lang_fmt = ctx
+            .create_badge_text_format((font_size_dip - 1.2).max(10.0))
+            .ok();
+    }
+
+    fn ensure_round_stroke(&mut self, ctx: &RenderContext) -> Option<ID2D1StrokeStyle> {
+        if self.round_stroke.is_none() {
+            let props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 10.0,
+                dashStyle: D2D1_DASH_STYLE_SOLID,
+                dashOffset: 0.0,
+            };
+            self.round_stroke = unsafe { ctx.d2d_factory.CreateStrokeStyle(&props, None).ok() };
+        }
+        self.round_stroke.clone()
     }
 
     fn drop_target(&mut self) {
@@ -613,7 +674,317 @@ impl SegmentSurface {
         }
     }
 
-    /// Stage 1 placeholder renderer retained for the Left and Right segments until Stages 3–4.
+    /// Renders the Stage 3 interactive right system segment: chevron, volume, network,
+    /// keyboard layout, two-line clock/date, and notification bell with crisp Direct2D vectors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_right_segment(
+        &mut self,
+        ctx: &RenderContext,
+        appearance: &AppearanceConfig,
+        preset: SizePreset,
+        items: &[TrayItemLayout],
+        snapshot: &TrayVisualSnapshot,
+        hovered_idx: Option<usize>,
+        pressed_idx: Option<usize>,
+    ) {
+        let rt = match self.ensure_target(ctx) {
+            Ok(rt) => rt,
+            Err(err) => {
+                warn!(error = %err, "Failed to create D2D HWND render target for right segment");
+                return;
+            }
+        };
+
+        let metrics = preset.metrics();
+        self.ensure_text_formats(ctx, metrics.font_size_dip);
+        let stroke = self.ensure_round_stroke(ctx);
+
+        let clear_color = compute_clear_color(appearance);
+        let scale = dpi_to_scale(self.dpi as u32);
+        let width_dip = self.width_px as f32 / scale;
+        let height_dip = self.height_px as f32 / scale;
+        let dark = appearance.dark_mode;
+
+        let text_primary = if dark {
+            rgba_f(0.95, 0.96, 0.99, 0.96)
+        } else {
+            rgba_f(0.09, 0.10, 0.14, 0.96)
+        };
+        let text_muted = if dark {
+            rgba_f(0.84, 0.86, 0.91, 0.78)
+        } else {
+            rgba_f(0.20, 0.22, 0.28, 0.80)
+        };
+        let icon_dim = if dark {
+            rgba_f(0.84, 0.86, 0.91, 0.36)
+        } else {
+            rgba_f(0.20, 0.22, 0.28, 0.34)
+        };
+        let accent = ColorRgba::parse_hex(&appearance.accent_color, Some(0.98))
+            .unwrap_or(ColorRgba {
+                r: 0x60,
+                g: 0xCD,
+                b: 0xFF,
+                a: 0xFA,
+            })
+            .to_d2d_straight();
+        let warning = rgba_f(0.99, 0.76, 0.28, 0.98);
+        let danger = rgba_f(0.96, 0.42, 0.42, 0.96);
+        let hairline = if dark {
+            rgba_f(1.0, 1.0, 1.0, 0.10)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.09)
+        };
+        let hover_bg = if dark {
+            rgba_f(1.0, 1.0, 1.0, 0.10)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.07)
+        };
+        let press_bg = if dark {
+            rgba_f(1.0, 1.0, 1.0, 0.16)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.12)
+        };
+        let active_bg = if dark {
+            rgba_f(1.0, 1.0, 1.0, 0.10)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.07)
+        };
+
+        let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
+
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&clear_color));
+
+            if let Ok(hairline_brush) = rt.CreateSolidColorBrush(&hairline, None) {
+                let inset = 0.5;
+                let frame = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: inset,
+                        top: inset,
+                        right: (width_dip - inset).max(inset),
+                        bottom: (height_dip - inset).max(inset),
+                    },
+                    radiusX: appearance.corner_radius_dip,
+                    radiusY: appearance.corner_radius_dip,
+                };
+                rt.DrawRoundedRectangle(&frame, &hairline_brush, 1.0, None);
+            }
+
+            let brush_fg = rt.CreateSolidColorBrush(&text_primary, None).ok();
+            let brush_muted = rt.CreateSolidColorBrush(&text_muted, None).ok();
+            let brush_dim = rt.CreateSolidColorBrush(&icon_dim, None).ok();
+            let brush_accent = rt.CreateSolidColorBrush(&accent, None).ok();
+            let brush_warning = rt.CreateSolidColorBrush(&warning, None).ok();
+            let brush_danger = rt.CreateSolidColorBrush(&danger, None).ok();
+            let brush_hover = rt.CreateSolidColorBrush(&hover_bg, None).ok();
+            let brush_press = rt.CreateSolidColorBrush(&press_bg, None).ok();
+            let brush_active = rt.CreateSolidColorBrush(&active_bg, None).ok();
+
+            for (idx, item) in items.iter().enumerate() {
+                let [l, t, r, b] = item.rect_dip;
+                let item_w = (r - l).max(1.0);
+                let item_h = (b - t).max(1.0);
+                let is_hovered = hovered_idx == Some(idx);
+                let is_pressed = pressed_idx == Some(idx);
+                let is_active = match item.kind {
+                    TrayItemKind::Chevron => snapshot.active_overflow,
+                    TrayItemKind::Volume | TrayItemKind::Network => snapshot.active_quick_settings,
+                    TrayItemKind::Clock | TrayItemKind::Notifications => {
+                        snapshot.active_notifications
+                    }
+                    TrayItemKind::KeyboardLayout => false,
+                };
+
+                let bg_brush = if is_pressed {
+                    brush_press.as_ref()
+                } else if is_hovered {
+                    brush_hover.as_ref()
+                } else if is_active {
+                    brush_active.as_ref()
+                } else {
+                    None
+                };
+
+                if let Some(bg) = bg_brush {
+                    let pill = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: l,
+                            top: t,
+                            right: r,
+                            bottom: b,
+                        },
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    rt.FillRoundedRectangle(&pill, bg);
+                }
+
+                let eff_icon = 16.0_f32
+                    .min((item_w - 6.0).max(10.0))
+                    .min((item_h - 10.0).max(10.0));
+                let cx = (l + r) * 0.5;
+                let cy = (t + b) * 0.5 - if is_active { 1.0 } else { 0.0 };
+                let icon_rect = D2D_RECT_F {
+                    left: cx - eff_icon * 0.5,
+                    top: cy - eff_icon * 0.5,
+                    right: cx + eff_icon * 0.5,
+                    bottom: cy + eff_icon * 0.5,
+                };
+
+                match item.kind {
+                    TrayItemKind::Chevron => {
+                        if let Some(fg) = brush_fg.as_ref() {
+                            draw_chevron_glyph(
+                                &rt,
+                                icon_rect,
+                                snapshot.active_overflow,
+                                fg,
+                                stroke.as_ref(),
+                            );
+                        }
+                    }
+                    TrayItemKind::Volume => {
+                        if let (Some(fg), Some(muted), Some(danger_b)) = (
+                            brush_fg.as_ref(),
+                            brush_muted.as_ref(),
+                            brush_danger.as_ref(),
+                        ) {
+                            draw_volume_glyph(
+                                &ctx.d2d_factory,
+                                &rt,
+                                icon_rect,
+                                snapshot.volume_icon,
+                                fg,
+                                muted,
+                                danger_b,
+                                stroke.as_ref(),
+                            );
+                        }
+                    }
+                    TrayItemKind::Network => {
+                        if let (Some(fg), Some(dim), Some(warn_b), Some(muted)) = (
+                            brush_fg.as_ref(),
+                            brush_dim.as_ref(),
+                            brush_warning.as_ref(),
+                            brush_muted.as_ref(),
+                        ) {
+                            draw_network_glyph(
+                                &ctx.d2d_factory,
+                                &rt,
+                                icon_rect,
+                                snapshot.network_kind,
+                                fg,
+                                dim,
+                                warn_b,
+                                muted,
+                                stroke.as_ref(),
+                            );
+                        }
+                    }
+                    TrayItemKind::KeyboardLayout => {
+                        if let (Some(fmt), Some(fg)) =
+                            (self.tray_lang_fmt.as_ref(), brush_fg.as_ref())
+                        {
+                            let rect = D2D_RECT_F {
+                                left: l + 2.0,
+                                top: t,
+                                right: r - 2.0,
+                                bottom: b,
+                            };
+                            let utf16: Vec<u16> = snapshot.lang_code.encode_utf16().collect();
+                            rt.DrawText(
+                                &utf16,
+                                fmt,
+                                &rect,
+                                fg,
+                                text_opts,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
+                    }
+                    TrayItemKind::Clock => {
+                        let mid_y = t + item_h * 0.50;
+                        if let (Some(fmt_t), Some(fg)) =
+                            (self.clock_time_fmt.as_ref(), brush_fg.as_ref())
+                        {
+                            let time_rect = D2D_RECT_F {
+                                left: l + 2.0,
+                                top: t + 1.0,
+                                right: r - 2.0,
+                                bottom: mid_y + 2.0,
+                            };
+                            let utf16: Vec<u16> = snapshot.clock_time.encode_utf16().collect();
+                            rt.DrawText(
+                                &utf16,
+                                fmt_t,
+                                &time_rect,
+                                fg,
+                                text_opts,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
+                        if let (Some(fmt_d), Some(muted)) =
+                            (self.clock_date_fmt.as_ref(), brush_muted.as_ref())
+                        {
+                            let date_rect = D2D_RECT_F {
+                                left: l + 2.0,
+                                top: mid_y - 2.0,
+                                right: r - 2.0,
+                                bottom: b - 1.0,
+                            };
+                            let utf16: Vec<u16> = snapshot.clock_date.encode_utf16().collect();
+                            rt.DrawText(
+                                &utf16,
+                                fmt_d,
+                                &date_rect,
+                                muted,
+                                text_opts,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
+                    }
+                    TrayItemKind::Notifications => {
+                        if let Some(fg) = brush_fg.as_ref() {
+                            draw_bell_glyph(&ctx.d2d_factory, &rt, icon_rect, fg, stroke.as_ref());
+                        }
+                    }
+                }
+
+                if is_active {
+                    let pill_w = 14.0_f32.min((item_w - 8.0).max(4.0));
+                    let pill_h = 2.5;
+                    let pill_x = l + (item_w - pill_w) * 0.5;
+                    let pill_y = b - pill_h - 1.0;
+                    let indicator = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: pill_x,
+                            top: pill_y,
+                            right: pill_x + pill_w,
+                            bottom: pill_y + pill_h,
+                        },
+                        radiusX: 1.25,
+                        radiusY: 1.25,
+                    };
+                    if let Some(ab) = brush_accent.as_ref() {
+                        rt.FillRoundedRectangle(&indicator, ab);
+                    }
+                }
+            }
+
+            if let Err(err) = rt.EndDraw(None, None) {
+                if err.code() == D2DERR_RECREATE_TARGET {
+                    warn!("D2DERR_RECREATE_TARGET encountered on right segment; dropping target");
+                    self.drop_target();
+                } else {
+                    warn!(error = %err, "D2D EndDraw failed on right segment");
+                }
+            }
+        }
+    }
+
+    /// Stage 1 placeholder renderer retained for the Left segment until Stage 4.
     pub fn paint_stage1_placeholder(
         &mut self,
         ctx: &RenderContext,
@@ -823,6 +1194,303 @@ unsafe fn draw_task_view_glyph(
     };
     rt.FillRoundedRectangle(&front, accent_brush);
     rt.DrawRoundedRectangle(&front, fg_brush, 1.2, None);
+}
+
+unsafe fn draw_arc(
+    factory: &ID2D1Factory,
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    start_deg: f32,
+    end_deg: f32,
+    brush: &ID2D1SolidColorBrush,
+    width: f32,
+    stroke: Option<&ID2D1StrokeStyle>,
+) {
+    let Ok(geo) = factory.CreatePathGeometry() else {
+        return;
+    };
+    let Ok(sink) = geo.Open() else {
+        return;
+    };
+    let s_rad = start_deg.to_radians();
+    let e_rad = end_deg.to_radians();
+    let start_pt = pt2!(cx + radius * s_rad.cos(), cy + radius * s_rad.sin());
+    let end_pt = pt2!(cx + radius * e_rad.cos(), cy + radius * e_rad.sin());
+    sink.BeginFigure(start_pt, D2D1_FIGURE_BEGIN_HOLLOW);
+    let arc = D2D1_ARC_SEGMENT {
+        point: end_pt,
+        size: D2D_SIZE_F {
+            width: radius,
+            height: radius,
+        },
+        rotationAngle: 0.0,
+        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        arcSize: D2D1_ARC_SIZE_SMALL,
+    };
+    sink.AddArc(&arc);
+    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+    let _ = sink.Close();
+    rt.DrawGeometry(&geo, brush, width, stroke);
+}
+
+unsafe fn draw_chevron_glyph(
+    rt: &ID2D1HwndRenderTarget,
+    rect: D2D_RECT_F,
+    flipped_down: bool,
+    fg: &ID2D1SolidColorBrush,
+    stroke: Option<&ID2D1StrokeStyle>,
+) {
+    let cx = (rect.left + rect.right) * 0.5;
+    let cy = (rect.top + rect.bottom) * 0.5;
+    let half_w = (rect.right - rect.left) * 0.28;
+    let half_h = (rect.bottom - rect.top) * 0.16;
+    let (y_tip, y_wings) = if flipped_down {
+        (cy + half_h, cy - half_h)
+    } else {
+        (cy - half_h, cy + half_h)
+    };
+    rt.DrawLine(pt2!(cx - half_w, y_wings), pt2!(cx, y_tip), fg, 1.5, stroke);
+    rt.DrawLine(pt2!(cx, y_tip), pt2!(cx + half_w, y_wings), fg, 1.5, stroke);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_volume_glyph(
+    factory: &ID2D1Factory,
+    rt: &ID2D1HwndRenderTarget,
+    rect: D2D_RECT_F,
+    state: VolumeIconState,
+    fg: &ID2D1SolidColorBrush,
+    muted_brush: &ID2D1SolidColorBrush,
+    danger_brush: &ID2D1SolidColorBrush,
+    stroke: Option<&ID2D1StrokeStyle>,
+) {
+    let s = (rect.right - rect.left).min(rect.bottom - rect.top);
+    let l = rect.left;
+    let cy = (rect.top + rect.bottom) * 0.5;
+
+    let body_brush = if matches!(state, VolumeIconState::NoAudioDevice) {
+        muted_brush
+    } else {
+        fg
+    };
+
+    if let Ok(geo) = factory.CreatePathGeometry() {
+        if let Ok(sink) = geo.Open() {
+            sink.BeginFigure(pt2!(l + s * 0.06, cy - s * 0.17), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(pt2!(l + s * 0.23, cy - s * 0.17));
+            sink.AddLine(pt2!(l + s * 0.44, cy - s * 0.36));
+            sink.AddLine(pt2!(l + s * 0.44, cy + s * 0.36));
+            sink.AddLine(pt2!(l + s * 0.23, cy + s * 0.17));
+            sink.AddLine(pt2!(l + s * 0.06, cy + s * 0.17));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            rt.FillGeometry(&geo, body_brush, None);
+        }
+    }
+
+    let origin_x = l + s * 0.42;
+    match state {
+        VolumeIconState::NoAudioDevice => {
+            rt.DrawLine(
+                pt2!(l + s * 0.62, cy - s * 0.20),
+                pt2!(l + s * 0.90, cy + s * 0.20),
+                danger_brush,
+                1.4,
+                stroke,
+            );
+            rt.DrawLine(
+                pt2!(l + s * 0.90, cy - s * 0.20),
+                pt2!(l + s * 0.62, cy + s * 0.20),
+                danger_brush,
+                1.4,
+                stroke,
+            );
+        }
+        VolumeIconState::Muted => {
+            rt.DrawLine(
+                pt2!(l + s * 0.60, cy - s * 0.18),
+                pt2!(l + s * 0.88, cy + s * 0.18),
+                muted_brush,
+                1.45,
+                stroke,
+            );
+            rt.DrawLine(
+                pt2!(l + s * 0.88, cy - s * 0.18),
+                pt2!(l + s * 0.60, cy + s * 0.18),
+                muted_brush,
+                1.45,
+                stroke,
+            );
+        }
+        VolumeIconState::Low => {
+            draw_arc(factory, rt, origin_x, cy, s * 0.20, -45.0, 45.0, fg, 1.35, stroke);
+        }
+        VolumeIconState::Medium => {
+            draw_arc(factory, rt, origin_x, cy, s * 0.20, -45.0, 45.0, fg, 1.35, stroke);
+            draw_arc(factory, rt, origin_x, cy, s * 0.36, -45.0, 45.0, fg, 1.35, stroke);
+        }
+        VolumeIconState::High => {
+            draw_arc(factory, rt, origin_x, cy, s * 0.19, -45.0, 45.0, fg, 1.3, stroke);
+            draw_arc(factory, rt, origin_x, cy, s * 0.34, -45.0, 45.0, fg, 1.3, stroke);
+            draw_arc(factory, rt, origin_x, cy, s * 0.49, -45.0, 45.0, fg, 1.3, stroke);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_network_glyph(
+    factory: &ID2D1Factory,
+    rt: &ID2D1HwndRenderTarget,
+    rect: D2D_RECT_F,
+    kind: NetworkKind,
+    fg: &ID2D1SolidColorBrush,
+    dim: &ID2D1SolidColorBrush,
+    warn_brush: &ID2D1SolidColorBrush,
+    muted: &ID2D1SolidColorBrush,
+    stroke: Option<&ID2D1StrokeStyle>,
+) {
+    let s = (rect.right - rect.left).min(rect.bottom - rect.top);
+    let cx = (rect.left + rect.right) * 0.5;
+    let cy = (rect.top + rect.bottom) * 0.5;
+
+    match kind {
+        NetworkKind::Ethernet { has_internet } => {
+            let monitor = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: cx - s * 0.38,
+                    top: cy - s * 0.32,
+                    right: cx + s * 0.38,
+                    bottom: cy + s * 0.18,
+                },
+                radiusX: 1.5,
+                radiusY: 1.5,
+            };
+            rt.DrawRoundedRectangle(&monitor, fg, 1.3, stroke);
+            rt.DrawLine(
+                pt2!(cx, cy + s * 0.18),
+                pt2!(cx, cy + s * 0.36),
+                fg,
+                1.3,
+                stroke,
+            );
+            rt.DrawLine(
+                pt2!(cx - s * 0.24, cy + s * 0.36),
+                pt2!(cx + s * 0.24, cy + s * 0.36),
+                fg,
+                1.4,
+                stroke,
+            );
+            if !has_internet {
+                let mut dot = D2D1_ELLIPSE::default();
+                dot.point = pt2!(rect.right - s * 0.14, rect.bottom - s * 0.16);
+                dot.radiusX = s * 0.16;
+                dot.radiusY = s * 0.16;
+                rt.FillEllipse(&dot, warn_brush);
+            }
+        }
+        NetworkKind::WiFi {
+            has_internet,
+            signal_quality,
+        } => {
+            let base_y = cy + s * 0.30;
+            let q = signal_quality.unwrap_or(100);
+            let mut dot = D2D1_ELLIPSE::default();
+            dot.point = pt2!(cx, base_y);
+            dot.radiusX = s * 0.085;
+            dot.radiusY = s * 0.085;
+            rt.FillEllipse(&dot, fg);
+
+            let b1 = if q >= 15 { fg } else { dim };
+            let b2 = if q >= 45 { fg } else { dim };
+            let b3 = if q >= 75 { fg } else { dim };
+            draw_arc(factory, rt, cx, base_y, s * 0.26, -135.0, -45.0, b1, 1.35, stroke);
+            draw_arc(factory, rt, cx, base_y, s * 0.45, -135.0, -45.0, b2, 1.35, stroke);
+            draw_arc(factory, rt, cx, base_y, s * 0.64, -135.0, -45.0, b3, 1.35, stroke);
+
+            if !has_internet {
+                let mut badge = D2D1_ELLIPSE::default();
+                badge.point = pt2!(rect.right - s * 0.14, rect.bottom - s * 0.16);
+                badge.radiusX = s * 0.16;
+                badge.radiusY = s * 0.16;
+                rt.FillEllipse(&badge, warn_brush);
+            }
+        }
+        NetworkKind::Offline => {
+            let r = s * 0.36;
+            let mut globe = D2D1_ELLIPSE::default();
+            globe.point = pt2!(cx, cy);
+            globe.radiusX = r;
+            globe.radiusY = r;
+            rt.DrawEllipse(&globe, muted, 1.25, stroke);
+
+            let mut merid = D2D1_ELLIPSE::default();
+            merid.point = pt2!(cx, cy);
+            merid.radiusX = r * 0.46;
+            merid.radiusY = r;
+            rt.DrawEllipse(&merid, muted, 1.0, stroke);
+
+            rt.DrawLine(pt2!(cx - r, cy), pt2!(cx + r, cy), muted, 1.0, stroke);
+            rt.DrawLine(
+                pt2!(rect.left + s * 0.14, rect.bottom - s * 0.14),
+                pt2!(rect.right - s * 0.14, rect.top + s * 0.14),
+                fg,
+                1.45,
+                stroke,
+            );
+        }
+    }
+}
+
+unsafe fn draw_bell_glyph(
+    factory: &ID2D1Factory,
+    rt: &ID2D1HwndRenderTarget,
+    rect: D2D_RECT_F,
+    fg: &ID2D1SolidColorBrush,
+    stroke: Option<&ID2D1StrokeStyle>,
+) {
+    let cx = (rect.left + rect.right) * 0.5;
+    let cy = (rect.top + rect.bottom) * 0.5;
+    let s = (rect.right - rect.left).min(rect.bottom - rect.top);
+
+    if let Ok(geo) = factory.CreatePathGeometry() {
+        if let Ok(sink) = geo.Open() {
+            let rim_y = cy + s * 0.22;
+            sink.BeginFigure(pt2!(cx - s * 0.34, rim_y), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddLine(pt2!(cx - s * 0.24, cy + s * 0.08));
+            sink.AddLine(pt2!(cx - s * 0.24, cy - s * 0.10));
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: pt2!(cx + s * 0.24, cy - s * 0.10),
+                size: D2D_SIZE_F {
+                    width: s * 0.24,
+                    height: s * 0.24,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(pt2!(cx + s * 0.24, cy + s * 0.08));
+            sink.AddLine(pt2!(cx + s * 0.34, rim_y));
+            sink.AddLine(pt2!(cx - s * 0.34, rim_y));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            rt.DrawGeometry(&geo, fg, 1.3, stroke);
+        }
+    }
+    // Small clapper below the rim.
+    draw_arc(
+        factory,
+        rt,
+        cx,
+        cy + s * 0.24,
+        s * 0.10,
+        15.0,
+        165.0,
+        fg,
+        1.3,
+        stroke,
+    );
 }
 
 fn compute_clear_color(appearance: &AppearanceConfig) -> D2D1_COLOR_F {

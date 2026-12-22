@@ -33,6 +33,7 @@ pub struct AuraConfig {
     pub taskbar: TaskbarConfig,
     pub appearance: AppearanceConfig,
     pub shyness: ShynessConfig,
+    pub tray: TrayConfig,
     pub start_menu: StartMenuConfig,
 }
 
@@ -51,6 +52,11 @@ impl AuraConfig {
         self.shyness.hide_delay_ms = self.shyness.hide_delay_ms.clamp(0, 5000);
         self.shyness.animation_ms = self.shyness.animation_ms.clamp(50, 1000);
         self.shyness.trigger_height_px = self.shyness.trigger_height_px.clamp(1, 8);
+
+        if !self.tray.volume_wheel_step.is_finite() {
+            self.tray.volume_wheel_step = 0.02;
+        }
+        self.tray.volume_wheel_step = self.tray.volume_wheel_step.clamp(0.01, 0.20);
 
         self.start_menu.max_pinned_items = self.start_menu.max_pinned_items.clamp(1, 20);
     }
@@ -314,6 +320,49 @@ impl Default for ShynessConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrayConfig {
+    pub show_on_secondary_monitors: bool,
+    pub show_chevron: bool,
+    pub show_volume: bool,
+    pub show_network: bool,
+    pub show_keyboard_layout: bool,
+    pub show_clock: bool,
+    pub show_notifications: bool,
+    pub clock_show_seconds: bool,
+    pub volume_wheel_step: f32,
+    pub padding: SizePreset,
+}
+
+impl Default for TrayConfig {
+    fn default() -> Self {
+        Self {
+            show_on_secondary_monitors: true,
+            show_chevron: true,
+            show_volume: true,
+            show_network: true,
+            show_keyboard_layout: true,
+            show_clock: true,
+            show_notifications: true,
+            clock_show_seconds: false,
+            volume_wheel_step: 0.02,
+            padding: SizePreset::M,
+        }
+    }
+}
+
+impl TrayConfig {
+    pub fn any_widget_enabled(&self) -> bool {
+        self.show_chevron
+            || self.show_volume
+            || self.show_network
+            || self.show_keyboard_layout
+            || self.show_clock
+            || self.show_notifications
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PowerAction {
@@ -457,6 +506,7 @@ mod tests {
         cfg.appearance.corner_radius_dip = -1.0;
         cfg.shyness.animation_ms = 5;
         cfg.shyness.trigger_height_px = 0;
+        cfg.tray.volume_wheel_step = 0.50;
         cfg.start_menu.max_pinned_items = 99;
         cfg.validate();
 
@@ -467,8 +517,47 @@ mod tests {
         assert_eq!(cfg.appearance.corner_radius_dip, 0.0);
         assert_eq!(cfg.shyness.animation_ms, 50);
         assert_eq!(cfg.shyness.trigger_height_px, 1);
+        assert!((cfg.tray.volume_wheel_step - 0.20).abs() < 1e-6);
         assert_eq!(cfg.start_menu.max_pinned_items, 20);
         assert_eq!(TaskbarConfig::default().jump_list_max_items, 13);
+
+        cfg.tray.volume_wheel_step = -0.1;
+        cfg.validate();
+        assert!((cfg.tray.volume_wheel_step - 0.01).abs() < 1e-6);
+
+        cfg.tray.volume_wheel_step = f32::NAN;
+        cfg.validate();
+        assert!((cfg.tray.volume_wheel_step - 0.02).abs() < 1e-6);
+    }
+
+    #[test]
+    fn legacy_config_without_tray_section_uses_defaults() {
+        let legacy = r#"
+[general]
+hide_native_taskbar = true
+
+[taskbar]
+size_preset = "M"
+
+[appearance]
+dark_mode = true
+
+[shyness]
+enabled = true
+"#;
+        let parsed = AuraConfig::load_from_str(legacy).expect("parse legacy config without [tray]");
+        assert_eq!(parsed.tray, TrayConfig::default());
+        assert!(parsed.tray.any_widget_enabled());
+
+        let partial_tray = AuraConfig::load_from_str(
+            "[tray]\nshow_chevron = false\nclock_show_seconds = true\nvolume_wheel_step = 0.05\npadding = \"S\"\n",
+        )
+        .expect("parse partial tray config");
+        assert!(!partial_tray.tray.show_chevron);
+        assert!(partial_tray.tray.show_volume);
+        assert!(partial_tray.tray.clock_show_seconds);
+        assert!((partial_tray.tray.volume_wheel_step - 0.05).abs() < 1e-6);
+        assert_eq!(partial_tray.tray.padding, SizePreset::S);
     }
 
     #[test]

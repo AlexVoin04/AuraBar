@@ -45,6 +45,9 @@ const IGNORED_TASKBAR_CLASSES: &[&str] = &[
     "AuraBarCoordinatorWindow",
     "AuraBarEdgeTriggerWindow",
     "AuraBarPopupMenuWindow",
+    "AuraBarTooltipWindow",
+    "ControlCenterWindow",
+    "TopLevelWindowForOverflowXamlIsland",
     "Windows.UI.Core.CoreWindow",
     "Shell_InputSwitchTopLevelWindow",
     "MultitaskingViewFrame",
@@ -468,6 +471,7 @@ pub struct WindowTracker {
     by_hwnd: HashMap<isize, TrackedWindow>,
     sorted: Vec<TrackedWindow>,
     active_hwnd_raw: isize,
+    last_non_aurabar_fg_hwnd_raw: isize,
     next_seq: u64,
 }
 
@@ -480,10 +484,27 @@ impl WindowTracker {
             by_hwnd: HashMap::new(),
             sorted: Vec::new(),
             active_hwnd_raw: 0,
+            last_non_aurabar_fg_hwnd_raw: 0,
             next_seq: 1,
         };
         tracker.rescan_all();
         tracker
+    }
+
+    fn update_last_non_aurabar_foreground(&mut self) {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            return;
+        }
+        let pid = window_process_id(fg);
+        if pid == 0 || pid == self.our_pid {
+            return;
+        }
+        let exe = process_image_path(pid);
+        if is_shell_overlay_host_exe(exe.as_deref()) {
+            return;
+        }
+        self.last_non_aurabar_fg_hwnd_raw = fg.0 as isize;
     }
 
     /// Drains all queued out-of-context WinEvents and re-arms the posted notification flag.
@@ -496,6 +517,7 @@ impl WindowTracker {
     pub fn rescan_all(&mut self) {
         let active_hwnd_raw = resolve_effective_foreground_hwnd();
         self.active_hwnd_raw = active_hwnd_raw;
+        self.update_last_non_aurabar_foreground();
 
         let mut ctx = EnumWindowsCtx {
             our_pid: self.our_pid,
@@ -580,6 +602,8 @@ impl WindowTracker {
                             "EVENT_SYSTEM_FOREGROUND matched shell overlay directly"
                         );
                         delta.foreground_overlay = Some(overlay_info);
+                    } else {
+                        self.update_last_non_aurabar_foreground();
                     }
                     let fg = resolve_effective_foreground_hwnd();
                     if self.update_active_flags(fg) {
@@ -717,6 +741,10 @@ impl WindowTracker {
 
     pub fn active_hwnd_raw(&self) -> isize {
         self.active_hwnd_raw
+    }
+
+    pub fn last_foreground_hwnd_raw(&self) -> isize {
+        self.last_non_aurabar_fg_hwnd_raw
     }
 }
 

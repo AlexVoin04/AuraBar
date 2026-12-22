@@ -120,13 +120,16 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
     let monitors = enumerate_monitors();
     let uiaccess = is_uiaccess_enabled();
 
-    println!("AuraBar Stage 2 environment check: OK");
+    println!("AuraBar Stage 3 environment check: OK");
     println!("  DPI awareness : Per-Monitor DPI v2 requested");
     println!("  UIAccess: {}", uiaccess_status_text(uiaccess));
     println!("  Config path   : {}", cfg_path.display());
     println!(
-        "  Backdrop      : {:?} (preset {:?}, left_segment={})",
-        config.appearance.backdrop, config.taskbar.size_preset, config.taskbar.enable_left_segment
+        "  Backdrop      : {:?} (preset {:?}, left_segment={}, tray_secondary={})",
+        config.appearance.backdrop,
+        config.taskbar.size_preset,
+        config.taskbar.enable_left_segment,
+        config.tray.show_on_secondary_monitors
     );
     println!("  Direct2D      : ID2D1Factory OK");
     println!("  DirectWrite   : IDWriteFactory OK");
@@ -135,7 +138,12 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
 
     for (idx, mon) in monitors.iter().enumerate() {
         let (lw, cw, rw) = stage1_desired_widths(mon.is_primary);
-        let layout = compute_monitor_layout(mon, &config.taskbar, lw, cw, rw);
+        let eff_rw = if !mon.is_primary && !config.tray.show_on_secondary_monitors {
+            0.0
+        } else {
+            rw
+        };
+        let layout = compute_monitor_layout(mon, &config.taskbar, lw, cw, eff_rw);
         println!(
             "    [{}] {} {} ({}x{} @ ({},{}) | {}x{} DPI {:.0}% | {} Hz)",
             idx,
@@ -170,15 +178,19 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
             layout.center.width(),
             layout.center.height()
         );
-        println!(
-            "        right  : ({}, {}) -> ({}, {}) [{}x{}]",
-            layout.right.left,
-            layout.right.top,
-            layout.right.right,
-            layout.right.bottom,
-            layout.right.width(),
-            layout.right.height()
-        );
+        if let Some(right) = layout.right {
+            println!(
+                "        right  : ({}, {}) -> ({}, {}) [{}x{}]",
+                right.left,
+                right.top,
+                right.right,
+                right.bottom,
+                right.width(),
+                right.height()
+            );
+        } else {
+            println!("        right  : (hidden)");
+        }
     }
 
     Ok(())
@@ -239,7 +251,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Step 7: Create floating segment windows, coordinator HWND, config watcher, and run loop.
     let coordinator = AppCoordinator::new(config_path, config)?;
-    info!("AuraBar Stage 2 running (press Ctrl+Alt+Shift+Backspace for emergency exit)");
+    info!("AuraBar Stage 3 running (press Ctrl+Alt+Shift+Backspace for emergency exit)");
     coordinator.run_message_loop();
 
     // Explicit drop order: coordinator -> taskbar_guard -> com -> single_instance.

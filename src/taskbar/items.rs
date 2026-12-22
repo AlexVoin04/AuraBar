@@ -92,14 +92,20 @@ pub fn compute_available_center_dip(
     let usable_w = (inner_right - inner_left).max(1);
 
     let min_center_w = dip_to_px(48.0, scale).min(usable_w);
-    let raw_right_w = dip_to_px(desired_right_dip, scale).max(1);
-    let max_right_w = (usable_w - min_center_w - gap).max(1);
-    let right_w = raw_right_w.min(max_right_w);
-    let right_left = inner_right - right_w;
+    let right_left_opt = if desired_right_dip > 0.0 {
+        let raw_right_w = dip_to_px(desired_right_dip, scale).max(1);
+        let max_right_w = (usable_w - min_center_w - gap).max(1);
+        let right_w = raw_right_w.min(max_right_w);
+        Some(inner_right - right_w)
+    } else {
+        None
+    };
 
+    let right_edge_limit = right_left_opt.unwrap_or(inner_right + gap);
     let left_right = if config.enable_left_segment {
         let raw_left_w = dip_to_px(desired_left_dip, scale).max(1);
-        let max_left_w = (right_left - inner_left - min_center_w - gap * 2).max(0);
+        let extra_gap = if right_left_opt.is_some() { gap * 2 } else { gap };
+        let max_left_w = (right_edge_limit - inner_left - min_center_w - extra_gap).max(0);
         let left_w = raw_left_w.min(max_left_w);
         if left_w > 0 {
             inner_left + left_w
@@ -115,7 +121,10 @@ pub fn compute_available_center_dip(
     } else {
         inner_left
     };
-    let center_max_right = (right_left - gap).max(center_min_left + 1);
+    let center_max_right = match right_left_opt {
+        Some(right_left) => (right_left - gap).max(center_min_left + 1),
+        None => inner_right.max(center_min_left + 1),
+    };
     let avail_px = (center_max_right - center_min_left)
         .min(monitor.bounds.width().max(1))
         .max(1);
@@ -701,8 +710,9 @@ mod tests {
 
         // Dynamic layout must never overlap right segment.
         let layout = compute_monitor_layout(&mon, &cfg, 140.0, plan.desired_center_dip, 210.0);
-        assert!(layout.center.right + 8 <= layout.right.left);
-        assert!(!layout.center.intersects(&layout.right));
+        let right = layout.right.expect("right segment should exist");
+        assert!(layout.center.right + 8 <= right.left);
+        assert!(!layout.center.intersects(&right));
     }
 
     #[test]
@@ -724,7 +734,8 @@ mod tests {
             .all(|i| matches!(i.kind, CenterItemKind::Window { .. })));
 
         let layout = compute_monitor_layout(&mon, &cfg, 140.0, plan.desired_center_dip, 210.0);
-        assert!(!layout.center.intersects(&layout.right));
+        let right = layout.right.expect("right segment should exist");
+        assert!(!layout.center.intersects(&right));
     }
 
     #[test]

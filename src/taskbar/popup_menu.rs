@@ -38,8 +38,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassExW, SW_SHOW, SetWindowLongPtrW, ShowWindow, TranslateMessage,
     WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN,
-    WM_NCRBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_NCRBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{AppearanceConfig, BackdropMode, ColorRgba};
@@ -88,6 +88,9 @@ pub enum PopupMenuCommand {
     LaunchTaskManager,
     TogglePin(String),
     CloseWindows(Vec<isize>),
+    ToggleMute,
+    OpenSettingsUri(String),
+    InvokeOverflowIcon { index: usize, right_click: bool },
     OpenSettings,
     ExitAuraBar,
 }
@@ -101,6 +104,11 @@ pub enum MenuGlyph {
     Settings,
     Exit,
     AppFallback,
+    Volume,
+    VolumeMute,
+    Mixer,
+    Network,
+    Clock,
 }
 
 #[derive(Clone)]
@@ -1060,6 +1068,30 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_RBUTTONUP => {
+            let (cx, cy) = client_coords_from_lparam(lparam);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupMenuState>;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    let scale = dpi_to_scale(st.dpi);
+                    if let Some(h) = st.hit_test_item(px_to_dip(cx, scale), px_to_dip(cy, scale)) {
+                        if let Some(MenuRow::Item {
+                            command: PopupMenuCommand::InvokeOverflowIcon { index, .. },
+                            enabled: true,
+                            ..
+                        }) = st.rows.get(h)
+                        {
+                            st.chosen = Some(PopupMenuCommand::InvokeOverflowIcon {
+                                index: *index,
+                                right_click: true,
+                            });
+                            st.done = true;
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_CAPTURECHANGED => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupMenuState>;
             let repaint = ptr
@@ -1427,6 +1459,121 @@ unsafe fn draw_menu_glyph(
                 radiusY: 2.5,
             };
             rt.DrawRoundedRectangle(&cell, fg, 1.3, None);
+        }
+        MenuGlyph::Volume | MenuGlyph::VolumeMute => {
+            let body = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.left + s * 0.12,
+                    top: cy - s * 0.18,
+                    right: cx - s * 0.04,
+                    bottom: cy + s * 0.18,
+                },
+                radiusX: 1.0,
+                radiusY: 1.0,
+            };
+            rt.FillRoundedRectangle(&body, fg);
+            rt.DrawLine(
+                pt2!(cx - s * 0.04, cy - s * 0.16),
+                pt2!(cx + s * 0.12, cy - s * 0.32),
+                fg,
+                1.35,
+                None,
+            );
+            rt.DrawLine(
+                pt2!(cx - s * 0.04, cy + s * 0.16),
+                pt2!(cx + s * 0.12, cy + s * 0.32),
+                fg,
+                1.35,
+                None,
+            );
+            rt.DrawLine(
+                pt2!(cx + s * 0.12, cy - s * 0.32),
+                pt2!(cx + s * 0.12, cy + s * 0.32),
+                fg,
+                1.35,
+                None,
+            );
+            if glyph == MenuGlyph::VolumeMute {
+                rt.DrawLine(
+                    pt2!(cx + s * 0.22, cy - s * 0.16),
+                    pt2!(rect.right - s * 0.10, cy + s * 0.16),
+                    fg,
+                    1.3,
+                    None,
+                );
+                rt.DrawLine(
+                    pt2!(rect.right - s * 0.10, cy - s * 0.16),
+                    pt2!(cx + s * 0.22, cy + s * 0.16),
+                    fg,
+                    1.3,
+                    None,
+                );
+            } else {
+                rt.DrawLine(
+                    pt2!(cx + s * 0.26, cy - s * 0.14),
+                    pt2!(cx + s * 0.26, cy + s * 0.14),
+                    accent,
+                    1.3,
+                    None,
+                );
+                rt.DrawLine(
+                    pt2!(cx + s * 0.40, cy - s * 0.26),
+                    pt2!(cx + s * 0.40, cy + s * 0.26),
+                    accent,
+                    1.3,
+                    None,
+                );
+            }
+        }
+        MenuGlyph::Mixer => {
+            for (i, pos_ratio) in [0.24_f32, 0.50, 0.76].into_iter().enumerate() {
+                let x = rect.left + s * pos_ratio;
+                rt.DrawLine(
+                    pt2!(x, rect.top + s * 0.16),
+                    pt2!(x, rect.bottom - s * 0.16),
+                    fg,
+                    1.2,
+                    None,
+                );
+                let knob_y = match i {
+                    0 => rect.top + s * 0.36,
+                    1 => rect.top + s * 0.64,
+                    _ => rect.top + s * 0.44,
+                };
+                let mut knob = D2D1_ELLIPSE::default();
+                knob.point = pt2!(x, knob_y);
+                knob.radiusX = s * 0.10;
+                knob.radiusY = s * 0.10;
+                rt.FillEllipse(&knob, accent);
+            }
+        }
+        MenuGlyph::Network => {
+            let mut globe = D2D1_ELLIPSE::default();
+            globe.point = pt2!(cx, cy);
+            globe.radiusX = s * 0.34;
+            globe.radiusY = s * 0.34;
+            rt.DrawEllipse(&globe, fg, 1.25, None);
+            let mut merid = D2D1_ELLIPSE::default();
+            merid.point = pt2!(cx, cy);
+            merid.radiusX = s * 0.16;
+            merid.radiusY = s * 0.34;
+            rt.DrawEllipse(&merid, fg, 1.0, None);
+            rt.DrawLine(
+                pt2!(cx - s * 0.34, cy),
+                pt2!(cx + s * 0.34, cy),
+                fg,
+                1.0,
+                None,
+            );
+        }
+        MenuGlyph::Clock => {
+            let mut dial = D2D1_ELLIPSE::default();
+            dial.point = pt2!(cx, cy);
+            dial.radiusX = s * 0.36;
+            dial.radiusY = s * 0.36;
+            rt.DrawEllipse(&dial, fg, 1.25, None);
+            rt.DrawLine(pt2!(cx, cy), pt2!(cx, cy - s * 0.20), accent, 1.35, None);
+            rt.DrawLine(pt2!(cx, cy), pt2!(cx + s * 0.16, cy + s * 0.06), fg, 1.35, None);
         }
     }
 }

@@ -13,7 +13,7 @@ pub enum SegmentKind {
 pub struct MonitorLayout {
     pub left: Option<RectPx>,
     pub center: RectPx,
-    pub right: RectPx,
+    pub right: Option<RectPx>,
     /// Full-width bottom strip used by Stage 2 Intelli-Hide occlusion detection.
     pub taskbar_zone: RectPx,
 }
@@ -49,16 +49,25 @@ pub fn compute_monitor_layout(
     let usable_w = (inner_right - inner_left).max(1);
 
     let min_center_w = dip_to_px(48.0, scale).min(usable_w);
-    let raw_right_w = dip_to_px(desired_right_dip, scale).max(1);
-    let max_right_w = (usable_w - min_center_w - gap).max(1);
-    let right_w = raw_right_w.min(max_right_w);
+    let right = if desired_right_dip > 0.0 {
+        let raw_right_w = dip_to_px(desired_right_dip, scale).max(1);
+        let max_right_w = (usable_w - min_center_w - gap).max(1);
+        let right_w = raw_right_w.min(max_right_w);
+        let right_left = inner_right - right_w;
+        Some(RectPx::new(right_left, top, inner_right, bottom))
+    } else {
+        None
+    };
 
-    let right_left = inner_right - right_w;
-    let right = RectPx::new(right_left, top, inner_right, bottom);
+    let right_edge_limit = match right {
+        Some(r) => r.left,
+        None => inner_right + gap,
+    };
 
     let left = if config.enable_left_segment {
         let raw_left_w = dip_to_px(desired_left_dip, scale).max(1);
-        let max_left_w = (right_left - inner_left - min_center_w - gap * 2).max(0);
+        let extra_gap = if right.is_some() { gap * 2 } else { gap };
+        let max_left_w = (right_edge_limit - inner_left - min_center_w - extra_gap).max(0);
         let left_w = raw_left_w.min(max_left_w);
         if left_w > 0 {
             Some(RectPx::new(inner_left, top, inner_left + left_w, bottom))
@@ -73,7 +82,10 @@ pub fn compute_monitor_layout(
         Some(l) => l.right + gap,
         None => inner_left,
     };
-    let center_max_right = (right.left - gap).max(center_min_left + 1);
+    let center_max_right = match right {
+        Some(r) => (r.left - gap).max(center_min_left + 1),
+        None => inner_right.max(center_min_left + 1),
+    };
     let available_center_w = (center_max_right - center_min_left).max(1);
 
     let desired_center_w = dip_to_px(desired_center_dip, scale).max(1);
@@ -120,16 +132,17 @@ mod tests {
         let mon = make_monitor(RectPx::new(0, 0, 1920, 1080), 96, true);
         let cfg = TaskbarConfig::default();
         let layout = compute_monitor_layout(&mon, &cfg, 140.0, 320.0, 210.0);
+        let right = layout.right.expect("right segment should be present");
 
         assert!(layout.left.is_none());
         assert_eq!(layout.center.width(), 320);
         assert_eq!(layout.center.left, (1920 - 320) / 2);
-        assert_eq!(layout.right.right, 1920 - 12);
-        assert_eq!(layout.right.width(), 210);
+        assert_eq!(right.right, 1920 - 12);
+        assert_eq!(right.width(), 210);
         assert_eq!(layout.center.bottom, 1080 - 8);
-        assert_eq!(layout.right.bottom, 1080 - 8);
+        assert_eq!(right.bottom, 1080 - 8);
         assert_eq!(layout.taskbar_zone, RectPx::new(0, layout.center.top, 1920, 1080));
-        assert!(!layout.center.intersects(&layout.right));
+        assert!(!layout.center.intersects(&right));
     }
 
     #[test]
@@ -143,9 +156,10 @@ mod tests {
         let layout = compute_monitor_layout(&mon, &cfg, 140.0, 320.0, 210.0);
 
         let left = layout.left.expect("left segment should be present");
+        let right = layout.right.expect("right segment should be present");
         assert_eq!(left.left, 12);
         assert!(left.right + 8 <= layout.center.left);
-        assert!(layout.center.right + 8 <= layout.right.left);
+        assert!(layout.center.right + 8 <= right.left);
     }
 
     #[test]
@@ -153,13 +167,14 @@ mod tests {
         let mon = make_monitor(RectPx::new(-1920, 0, 0, 1080), 144, false);
         let cfg = TaskbarConfig::default();
         let layout = compute_monitor_layout(&mon, &cfg, 140.0, 220.0, 210.0);
+        let right = layout.right.expect("right segment should be present");
 
         assert!(layout.center.left >= mon.bounds.left);
-        assert!(layout.right.right <= mon.bounds.right);
+        assert!(right.right <= mon.bounds.right);
         assert_eq!(layout.center.width(), 330); // 220 * 1.5
         assert_eq!(layout.center.height(), 69); // 46 * 1.5
-        assert_eq!(layout.right.right, -18); // 0 - (12 * 1.5)
-        assert!(!layout.center.intersects(&layout.right));
+        assert_eq!(right.right, -18); // 0 - (12 * 1.5)
+        assert!(!layout.center.intersects(&right));
     }
 
     #[test]
@@ -172,15 +187,26 @@ mod tests {
             ..TaskbarConfig::default()
         };
         let layout = compute_monitor_layout(&mon, &cfg, 180.0, 400.0, 220.0);
+        let right = layout.right.expect("right segment should be present");
 
-        assert!(layout.right.right <= 500 - 12);
-        assert!(layout.center.right + 8 <= layout.right.left);
+        assert!(right.right <= 500 - 12);
+        assert!(layout.center.right + 8 <= right.left);
         assert!(layout.center.width() > 0);
         if let Some(left) = layout.left {
             assert!(left.right + 8 <= layout.center.left);
             assert!(!left.intersects(&layout.center));
         }
-        assert!(!layout.center.intersects(&layout.right));
+        assert!(!layout.center.intersects(&right));
+    }
+
+    #[test]
+    fn layout_without_right_segment_expands_center_budget() {
+        let mon = make_monitor(RectPx::new(0, 0, 1920, 1080), 96, false);
+        let cfg = TaskbarConfig::default();
+        let layout = compute_monitor_layout(&mon, &cfg, 140.0, 1900.0, 0.0);
+        assert!(layout.right.is_none());
+        assert_eq!(layout.center.left, 12);
+        assert_eq!(layout.center.right, 1920 - 12);
     }
 
     #[test]

@@ -1,0 +1,518 @@
+//! Compact non-activating Fluent tooltip window rendered with Direct2D + DirectWrite
+//! + DWM Acrylic (`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`).
+
+use std::cell::RefCell;
+use std::mem::size_of;
+use std::rc::Rc;
+use std::sync::Once;
+
+use tracing::warn;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1HwndRenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteTextFormat, DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HBRUSH, PAINTSTRUCT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow,
+    RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    WM_ERASEBKGND, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+use crate::config::{AppearanceConfig, BackdropMode, ColorRgba};
+use crate::render::RenderContext;
+use crate::win32::dpi::{dip_to_px, dpi_to_scale};
+use crate::win32::dwm::apply_segment_backdrop;
+use crate::win32::monitor::RectPx;
+
+const TOOLTIP_CLASS_NAME: PCWSTR = w!("AuraBarTooltipWindow");
+static REGISTER_TOOLTIP_CLASS: Once = Once::new();
+
+const PAD_X_DIP: f32 = 10.0;
+const PAD_Y_DIP: f32 = 6.0;
+const FONT_SIZE_DIP: f32 = 12.0;
+const LINE_HEIGHT_DIP: f32 = 17.0;
+const MAX_WIDTH_DIP: f32 = 280.0;
+const GAP_ABOVE_BAR_DIP: f32 = 8.0;
+const MONITOR_MARGIN_DIP: f32 = 6.0;
+
+fn ensure_tooltip_class_registered() {
+    REGISTER_TOOLTIP_CLASS.call_once(|| unsafe {
+        let hinstance = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(tooltip_wnd_proc),
+            hInstance: hinstance.into(),
+            hbrBackground: HBRUSH::default(),
+            lpszClassName: TOOLTIP_CLASS_NAME,
+            ..Default::default()
+        };
+        let atom = RegisterClassExW(&wc);
+        if atom == 0 {
+            warn!("RegisterClassExW(AuraBarTooltipWindow) returned 0");
+        }
+    });
+}
+
+/// Pure function estimating tooltip size in DIP from 1..N lines of text.
+pub fn estimate_tooltip_size_dip(text: &str) -> (f32, f32) {
+    let lines: Vec<&str> = text.lines().collect();
+    let line_count = lines.len().max(1) as f32;
+    let max_chars = lines
+        .iter()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(1) as f32;
+    let width = (max_chars * 6.8 + PAD_X_DIP * 2.0).clamp(52.0, MAX_WIDTH_DIP);
+    let height = (line_count * LINE_HEIGHT_DIP + PAD_Y_DIP * 2.0).max(28.0);
+    (width, height)
+}
+
+/// Pure positioning math placing the tooltip centered above `anchor_center_x` /
+/// `anchor_top_y`, clamped cleanly inside `monitor_bounds`.
+pub fn compute_tooltip_rect(
+    monitor_bounds: RectPx,
+    anchor_center_x: i32,
+    anchor_top_y: i32,
+    width_px: i32,
+    height_px: i32,
+    scale: f32,
+) -> RectPx {
+    let eff_scale = if scale > 0.0 { scale } else { 1.0 };
+    let margin = dip_to_px(MONITOR_MARGIN_DIP, eff_scale).max(4);
+    let gap = dip_to_px(GAP_ABOVE_BAR_DIP, eff_scale).max(4);
+
+    let safe_left = monitor_bounds.left + margin;
+    let safe_right = (monitor_bounds.right - margin).max(safe_left + 1);
+    let safe_top = monitor_bounds.top + margin;
+    let safe_bottom = (monitor_bounds.bottom - margin).max(safe_top + 1);
+
+    let w = width_px.max(1).min(safe_right - safe_left);
+    let h = height_px.max(1).min(safe_bottom - safe_top);
+
+    let left = (anchor_center_x - w / 2).clamp(safe_left, (safe_right - w).max(safe_left));
+    let bottom = (anchor_top_y - gap).clamp(safe_top + h, safe_bottom);
+    let top = (bottom - h).max(safe_top);
+    RectPx::new(left, top, left + w, top + h)
+}
+
+struct TooltipPaintState {
+    hwnd: HWND,
+    render_ctx: Rc<RenderContext>,
+    target: Option<ID2D1HwndRenderTarget>,
+    text_fmt: Option<IDWriteTextFormat>,
+    text: String,
+    appearance: AppearanceConfig,
+    width_px: u32,
+    height_px: u32,
+    dpi: u32,
+}
+
+impl TooltipPaintState {
+    fn drop_target(&mut self) {
+        self.target = None;
+    }
+
+    fn ensure_target(&mut self) -> Option<ID2D1HwndRenderTarget> {
+        if self.target.is_none() {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi as f32,
+                dpiY: self.dpi as f32,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: self.width_px.max(1),
+                    height: self.height_px.max(1),
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            self.target = unsafe {
+                self.render_ctx
+                    .d2d_factory
+                    .CreateHwndRenderTarget(&rt_props, &hwnd_props)
+                    .ok()
+            };
+        }
+        self.target.clone()
+    }
+
+    fn resize(&mut self, width_px: u32, height_px: u32, dpi: u32) {
+        self.width_px = width_px.max(1);
+        self.height_px = height_px.max(1);
+        self.dpi = dpi.max(96);
+        if let Some(rt) = &self.target {
+            unsafe {
+                rt.SetDpi(self.dpi as f32, self.dpi as f32);
+            }
+            let size = D2D_SIZE_U {
+                width: self.width_px,
+                height: self.height_px,
+            };
+            if unsafe { rt.Resize(&size) }.is_err() {
+                self.drop_target();
+            }
+        }
+    }
+
+    fn paint(&mut self) {
+        let Some(rt) = self.ensure_target() else {
+            return;
+        };
+        if self.text_fmt.is_none() {
+            let fmt = self.render_ctx.create_text_format(FONT_SIZE_DIP).ok();
+            if let Some(ref f) = fmt {
+                unsafe {
+                    let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                }
+            }
+            self.text_fmt = fmt;
+        }
+        let scale = dpi_to_scale(self.dpi);
+        let width_dip = self.width_px as f32 / scale;
+        let height_dip = self.height_px as f32 / scale;
+        let dark = self.appearance.dark_mode;
+
+        let base = ColorRgba::parse_hex(&self.appearance.tint_color, Some(self.appearance.tint_opacity))
+            .unwrap_or(ColorRgba {
+                r: 0x1E,
+                g: 0x1E,
+                b: 0x24,
+                a: 215,
+            });
+        let clear_color = match self.appearance.backdrop {
+            BackdropMode::Solid => base.to_d2d_straight(),
+            BackdropMode::DwmAcrylic | BackdropMode::Mica => {
+                let mut tinted = base;
+                tinted.a = base.a.max(210);
+                tinted.to_d2d_premultiplied()
+            }
+            BackdropMode::SwcaAcrylic => D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            },
+        };
+        let fg = if dark {
+            D2D1_COLOR_F {
+                r: 0.96,
+                g: 0.97,
+                b: 1.0,
+                a: 0.96,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 0.09,
+                g: 0.10,
+                b: 0.14,
+                a: 0.96,
+            }
+        };
+        let hairline = if dark {
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.14,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.12,
+            }
+        };
+
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&clear_color));
+
+            if let Ok(border_brush) = rt.CreateSolidColorBrush(&hairline, None) {
+                let frame = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 0.5,
+                        top: 0.5,
+                        right: (width_dip - 0.5).max(0.5),
+                        bottom: (height_dip - 0.5).max(0.5),
+                    },
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                rt.DrawRoundedRectangle(&frame, &border_brush, 1.0, None);
+            }
+
+            if let (Some(fmt), Ok(brush)) = (
+                self.text_fmt.as_ref(),
+                rt.CreateSolidColorBrush(&fg, None),
+            ) {
+                let text_rect = D2D_RECT_F {
+                    left: PAD_X_DIP * 0.6,
+                    top: PAD_Y_DIP * 0.5,
+                    right: (width_dip - PAD_X_DIP * 0.6).max(PAD_X_DIP * 0.6),
+                    bottom: (height_dip - PAD_Y_DIP * 0.5).max(PAD_Y_DIP * 0.5),
+                };
+                let utf16: Vec<u16> = self.text.encode_utf16().collect();
+                rt.DrawText(
+                    &utf16,
+                    fmt,
+                    &text_rect,
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            if let Err(err) = rt.EndDraw(None, None) {
+                if err.code() == D2DERR_RECREATE_TARGET {
+                    self.drop_target();
+                } else {
+                    warn!(error = %err, "Tooltip D2D EndDraw failed");
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn tooltip_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TooltipPaintState>;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.paint();
+                }
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Reusable RAII Fluent tooltip window (created lazily on first hover).
+pub struct FluentTooltip {
+    render_ctx: Rc<RenderContext>,
+    hwnd: Option<HWND>,
+    visible: bool,
+}
+
+impl FluentTooltip {
+    pub fn new(render_ctx: Rc<RenderContext>) -> Self {
+        Self {
+            render_ctx,
+            hwnd: None,
+            visible: false,
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    fn ensure_window(&mut self, appearance: &AppearanceConfig) -> Option<HWND> {
+        if let Some(hwnd) = self.hwnd {
+            if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                return Some(hwnd);
+            }
+            self.hwnd = None;
+        }
+        ensure_tooltip_class_registered();
+        let hinstance = unsafe { GetModuleHandleW(None).ok()? };
+        let ex_style =
+            WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                TOOLTIP_CLASS_NAME,
+                w!("AuraBarTooltip"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .ok()?
+        };
+
+        let mut tip_appearance = appearance.clone();
+        tip_appearance.show_border = true;
+        tip_appearance.corner_radius_dip = 6.0;
+
+        let state = Box::new(RefCell::new(TooltipPaintState {
+            hwnd,
+            render_ctx: Rc::clone(&self.render_ctx),
+            target: None,
+            text_fmt: None,
+            text: String::new(),
+            appearance: tip_appearance.clone(),
+            width_px: 1,
+            height_px: 1,
+            dpi: 96,
+        }));
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+        }
+        apply_segment_backdrop(hwnd, &tip_appearance);
+        self.hwnd = Some(hwnd);
+        Some(hwnd)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_or_update(
+        &mut self,
+        monitor_bounds: RectPx,
+        dpi: u32,
+        anchor_center_x: i32,
+        anchor_top_y: i32,
+        text: &str,
+        appearance: &AppearanceConfig,
+    ) {
+        if text.trim().is_empty() {
+            self.hide();
+            return;
+        }
+        let Some(hwnd) = self.ensure_window(appearance) else {
+            return;
+        };
+        let eff_dpi = dpi.max(96);
+        let scale = dpi_to_scale(eff_dpi);
+        let (w_dip, h_dip) = estimate_tooltip_size_dip(text);
+        let rect = compute_tooltip_rect(
+            monitor_bounds,
+            anchor_center_x,
+            anchor_top_y,
+            dip_to_px(w_dip, scale),
+            dip_to_px(h_dip, scale),
+            scale,
+        );
+
+        let mut tip_appearance = appearance.clone();
+        tip_appearance.show_border = true;
+        tip_appearance.corner_radius_dip = 6.0;
+
+        let backdrop_changed = unsafe {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TooltipPaintState>;
+            ptr.as_ref()
+                .and_then(|c| c.try_borrow_mut().ok())
+                .map(|mut st| {
+                    let bd_diff = st.appearance.backdrop != tip_appearance.backdrop
+                        || st.appearance.dark_mode != tip_appearance.dark_mode
+                        || st.appearance.tint_color != tip_appearance.tint_color
+                        || (st.appearance.tint_opacity - tip_appearance.tint_opacity).abs() > 0.01
+                        || st.appearance.border_color != tip_appearance.border_color;
+                    st.text = text.to_string();
+                    st.appearance = tip_appearance.clone();
+                    st.resize(rect.width().max(1) as u32, rect.height().max(1) as u32, eff_dpi);
+                    bd_diff
+                })
+                .unwrap_or(false)
+        };
+        if backdrop_changed {
+            apply_segment_backdrop(hwnd, &tip_appearance);
+        }
+
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                rect.left,
+                rect.top,
+                rect.width().max(1),
+                rect.height().max(1),
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        self.visible = true;
+    }
+
+    pub fn hide(&mut self) {
+        if !self.visible {
+            return;
+        }
+        self.visible = false;
+        if let Some(hwnd) = self.hwnd {
+            if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FluentTooltip {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.hwnd.take() {
+            unsafe {
+                if IsWindow(Some(hwnd)).as_bool() {
+                    let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0)
+                        as *mut RefCell<TooltipPaintState>;
+                    let _ = DestroyWindow(hwnd);
+                    if !raw.is_null() {
+                        drop(Box::from_raw(raw));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tooltip_rect_centers_and_clamps_on_monitor() {
+        let mon = RectPx::new(0, 0, 1920, 1080);
+        let r = compute_tooltip_rect(mon, 1700, 1026, 120, 32, 1.0);
+        assert_eq!(r.left, 1640);
+        assert_eq!(r.right, 1760);
+        assert_eq!(r.bottom, 1018);
+
+        // Near right edge clamps inward.
+        let r2 = compute_tooltip_rect(mon, 1900, 1026, 140, 32, 1.0);
+        assert_eq!(r2.right, 1914);
+        assert_eq!(r2.left, 1774);
+
+        let (w1, h1) = estimate_tooltip_size_dip("Громкость: 64%");
+        let (w2, h2) = estimate_tooltip_size_dip("Вторник, 22 декабря 2026 г.\nВторник");
+        assert!(w1 >= 52.0 && w2 > w1);
+        assert!(h2 > h1);
+    }
+}

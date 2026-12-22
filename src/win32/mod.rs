@@ -79,6 +79,18 @@ pub const WM_APP_DPI_CHANGED: u32 = WM_APP + 6;
 /// Posted by `IAppVisibilityEvents::LauncherVisibilityChange` when Windows Start menu visibility changes.
 pub const WM_APP_LAUNCHER_VISIBILITY: u32 = WM_APP + 7;
 
+/// Posted by background CoreAudio / NetworkListManager COM callbacks to the UI coordinator.
+pub const WM_APP_TRAY_EVENT: u32 = WM_APP + 8;
+
+/// `WM_APP_TRAY_EVENT` payload: default endpoint volume level or mute state changed.
+pub const TRAY_EVENT_VOLUME_CHANGED: usize = 1;
+
+/// `WM_APP_TRAY_EVENT` payload: audio endpoints added, removed, or default device changed.
+pub const TRAY_EVENT_AUDIO_DEVICE_CHANGED: usize = 2;
+
+/// `WM_APP_TRAY_EVENT` payload: network connectivity changed via `INetworkListManagerEvents`.
+pub const TRAY_EVENT_NETWORK_CHANGED: usize = 3;
+
 /// Encodes a Rust `&str` as a null-terminated UTF-16 buffer for Win32 `*W` APIs.
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
