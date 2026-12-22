@@ -29,7 +29,7 @@ use crate::config::{AppearanceConfig, SizePreset};
 use crate::render::icons::IconCache;
 use crate::render::surface::SegmentSurface;
 use crate::render::RenderContext;
-use crate::taskbar::items::{hit_test_center_item, CenterItemLayout};
+use crate::taskbar::items::{hit_test_center_item, CenterItemLayout, SystemButtonKind};
 use crate::taskbar::layout::SegmentKind;
 use crate::win32::dpi::{dpi_to_scale, px_to_dip};
 use crate::win32::dwm::apply_segment_backdrop;
@@ -49,6 +49,10 @@ pub enum SegmentUiEvent {
     PointerLeave {
         hmonitor_raw: isize,
         kind: SegmentKind,
+    },
+    LeftButtonDown {
+        hmonitor_raw: isize,
+        item_index: usize,
     },
     LeftClick {
         hmonitor_raw: isize,
@@ -127,6 +131,7 @@ struct SegmentState {
     surface: SegmentSurface,
     items: Vec<CenterItemLayout>,
     separator_x_dip: Option<f32>,
+    active_system_button: Option<SystemButtonKind>,
     hovered_idx: Option<usize>,
     pressed_idx: Option<usize>,
     mouse_tracking: bool,
@@ -195,6 +200,7 @@ impl SegmentWindow {
             surface,
             items: Vec::new(),
             separator_x_dip: None,
+            active_system_button: None,
             hovered_idx: None,
             pressed_idx: None,
             mouse_tracking: false,
@@ -390,6 +396,26 @@ impl SegmentWindow {
         }
     }
 
+    pub fn set_active_system_button(&mut self, active: Option<SystemButtonKind>) {
+        let changed = unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    let diff = state.active_system_button != active;
+                    state.active_system_button = active;
+                    diff
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.invalidate();
+        }
+    }
+
     pub fn update_style(&mut self, appearance: &AppearanceConfig, preset: SizePreset) {
         apply_segment_backdrop(self.hwnd, appearance);
         unsafe {
@@ -497,6 +523,7 @@ unsafe extern "system" fn segment_wnd_proc(
                             preset,
                             items,
                             separator_x_dip,
+                            active_system_button,
                             hovered_idx,
                             pressed_idx,
                             icon_cache,
@@ -510,6 +537,7 @@ unsafe extern "system" fn segment_wnd_proc(
                                 *preset,
                                 items,
                                 *separator_x_dip,
+                                *active_system_button,
                                 *hovered_idx,
                                 *pressed_idx,
                                 &mut cache,
@@ -622,6 +650,7 @@ unsafe extern "system" fn segment_wnd_proc(
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
             let mut captured = false;
             let mut repaint = false;
+            let mut down_event = None;
             if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     if st.kind == SegmentKind::Center {
@@ -642,6 +671,15 @@ unsafe extern "system" fn segment_wnd_proc(
                         repaint = hit != st.pressed_idx;
                         st.pressed_idx = hit;
                         captured = hit.is_some();
+                        if let Some(item_index) = hit {
+                            down_event = Some((
+                                st.coordinator_hwnd,
+                                SegmentUiEvent::LeftButtonDown {
+                                    hmonitor_raw: st.hmonitor_raw,
+                                    item_index,
+                                },
+                            ));
+                        }
                     }
                 }
             }
@@ -650,6 +688,9 @@ unsafe extern "system" fn segment_wnd_proc(
             }
             if repaint {
                 let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            if let Some((coord, ev)) = down_event {
+                push_segment_event(coord, ev);
             }
             LRESULT(0)
         }

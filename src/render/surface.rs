@@ -177,6 +177,7 @@ impl SegmentSurface {
         preset: SizePreset,
         items: &[CenterItemLayout],
         separator_x_dip: Option<f32>,
+        active_system_button: Option<SystemButtonKind>,
         hovered_idx: Option<usize>,
         pressed_idx: Option<usize>,
         icon_cache: &mut IconCache,
@@ -350,6 +351,7 @@ impl SegmentSurface {
                 let is_hovered = hovered_idx == Some(idx);
                 let is_pressed = pressed_idx == Some(idx);
                 let is_active = match &item.kind {
+                    CenterItemKind::System(sys_kind) => active_system_button == Some(*sys_kind),
                     CenterItemKind::Window { is_active, .. }
                     | CenterItemKind::AppGroup { is_active, .. } => *is_active,
                     _ => false,
@@ -392,7 +394,11 @@ impl SegmentSurface {
                 } else {
                     l + (item_w - eff_icon) * 0.5
                 };
-                let icon_top = t + (item_h - eff_icon) * 0.5 - if matches!(item.kind, CenterItemKind::Window { .. } | CenterItemKind::AppGroup { .. }) { 1.0 } else { 0.0 };
+                let lift_icon = matches!(
+                    item.kind,
+                    CenterItemKind::Window { .. } | CenterItemKind::AppGroup { .. }
+                ) || (matches!(item.kind, CenterItemKind::System(_)) && is_active);
+                let icon_top = t + (item_h - eff_icon) * 0.5 - if lift_icon { 1.0 } else { 0.0 };
                 let icon_rect = D2D_RECT_F {
                     left: icon_left,
                     top: icon_top,
@@ -401,25 +407,46 @@ impl SegmentSurface {
                 };
 
                 match &item.kind {
-                    CenterItemKind::System(sys_kind) => match sys_kind {
-                        SystemButtonKind::Start => {
+                    CenterItemKind::System(sys_kind) => {
+                        match sys_kind {
+                            SystemButtonKind::Start => {
+                                if let Some(ab) = brush_accent.as_ref() {
+                                    draw_start_glyph(&rt, icon_rect, ab);
+                                }
+                            }
+                            SystemButtonKind::Search => {
+                                if let Some(tb) = brush_text.as_ref() {
+                                    draw_search_glyph(&rt, icon_rect, tb);
+                                }
+                            }
+                            SystemButtonKind::TaskView => {
+                                if let (Some(tb), Some(ab)) =
+                                    (brush_text.as_ref(), brush_accent.as_ref())
+                                {
+                                    draw_task_view_glyph(&rt, icon_rect, tb, ab);
+                                }
+                            }
+                        }
+                        if is_active {
+                            let pill_w = 16.0_f32.min((item_w - 6.0).max(4.0));
+                            let pill_h = 3.0;
+                            let pill_x = l + (item_w - pill_w) * 0.5;
+                            let pill_y = b - pill_h - 1.0;
+                            let indicator = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: pill_x,
+                                    top: pill_y,
+                                    right: pill_x + pill_w,
+                                    bottom: pill_y + pill_h,
+                                },
+                                radiusX: 1.5,
+                                radiusY: 1.5,
+                            };
                             if let Some(ab) = brush_accent.as_ref() {
-                                draw_start_glyph(&rt, icon_rect, ab);
+                                rt.FillRoundedRectangle(&indicator, ab);
                             }
                         }
-                        SystemButtonKind::Search => {
-                            if let Some(tb) = brush_text.as_ref() {
-                                draw_search_glyph(&rt, icon_rect, tb);
-                            }
-                        }
-                        SystemButtonKind::TaskView => {
-                            if let (Some(tb), Some(ab)) =
-                                (brush_text.as_ref(), brush_accent.as_ref())
-                            {
-                                draw_task_view_glyph(&rt, icon_rect, tb, ab);
-                            }
-                        }
-                    },
+                    }
                     CenterItemKind::PinnedApp { label, .. }
                     | CenterItemKind::Window { title: label, .. }
                     | CenterItemKind::AppGroup { label, .. } => {

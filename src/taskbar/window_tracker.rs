@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
-use crate::shyness::occlusion::is_task_view_window;
+use crate::shyness::occlusion::{is_shell_overlay_host_exe, is_task_view_window};
 use crate::win32::window_util::{
     display_name_from_path, is_window_cloaked, normalize_launch_id, process_image_path,
     read_window_app_properties, resolve_launch_command_fs, window_class_name, window_process_id,
@@ -80,6 +80,7 @@ pub struct TrackerDelta {
     pub location_only: bool,
     pub foreground_changed: bool,
     pub minimize_changed: bool,
+    pub cloak_changed: bool,
 }
 
 thread_local! {
@@ -362,6 +363,10 @@ fn inspect_taskbar_window(
         (pid, process_image_path(pid))
     };
 
+    if is_shell_overlay_host_exe(exe_path.as_deref()) {
+        return None;
+    }
+
     if raw_title.trim().is_empty() && (style & WS_CAPTION.0) == 0 && !is_app {
         return None;
     }
@@ -582,6 +587,9 @@ impl WindowTracker {
                 EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED => {
                     all_location_only = false;
                     delta.needs_occlusion_check = true;
+                    if ev.event == EVENT_OBJECT_CLOAKED {
+                        delta.cloak_changed = true;
+                    }
                     if ev.hwnd_raw != 0 && self.by_hwnd.remove(&ev.hwnd_raw).is_some() {
                         delta.windows_changed = true;
                     }
@@ -594,6 +602,9 @@ impl WindowTracker {
                 | EVENT_SYSTEM_MINIMIZEEND => {
                     all_location_only = false;
                     delta.needs_occlusion_check = true;
+                    if ev.event == EVENT_OBJECT_UNCLOAKED {
+                        delta.cloak_changed = true;
+                    }
                     if matches!(ev.event, EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND) {
                         delta.minimize_changed = true;
                     }

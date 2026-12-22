@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Variant::{VT_EMPTY, VT_NULL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, SetActiveWindow, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_ESCAPE, VK_LWIN,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{SHLoadIndirectString, ShellExecuteW};
@@ -608,6 +608,18 @@ fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
             },
         },
     }
+}
+
+/// Synthesizes a single virtual key tap (`key down` + `key up`).
+pub fn send_key_tap(vk: VIRTUAL_KEY) {
+    let inputs = [make_key_input(vk, false), make_key_input(vk, true)];
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    debug!(vk = vk.0, sent, "Sent virtual key tap");
+}
+
+/// Synthesizes a single Escape key tap (`VK_ESCAPE`) to dismiss active shell overlays.
+pub fn send_escape_key() {
+    send_key_tap(VK_ESCAPE);
 }
 
 /// Synthesizes a single Left Windows key tap (`VK_LWIN`).

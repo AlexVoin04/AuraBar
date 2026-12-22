@@ -10,7 +10,7 @@ pub use popup_menu::{show_fluent_popup_menu, PendingPopupMenu, PopupMenuCommand}
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 use windows::core::Result;
@@ -23,7 +23,8 @@ use crate::render::icons::IconCache;
 use crate::render::RenderContext;
 use crate::settings_ui::is_settings_available;
 use crate::shyness::occlusion::{
-    evaluate_monitors_occlusion, MonitorOcclusionTarget, TaskViewWindowInfo,
+    evaluate_monitors_occlusion, ActiveShellOverlay, MonitorOcclusionTarget,
+    ShellOverlayWindowInfo,
 };
 use crate::shyness::trigger::{EdgeTriggerWindow, TriggerUiEvent};
 use crate::shyness::{
@@ -31,7 +32,7 @@ use crate::shyness::{
     ShynessState, ShynessStateMachine,
 };
 use crate::start_menu::handle_start_button_click;
-use crate::taskbar::items::{build_center_items, CenterItemKind, CenterItemLayout};
+use crate::taskbar::items::{build_center_items, CenterItemKind, CenterItemLayout, SystemButtonKind};
 use crate::taskbar::jumplist::{
     launch_jump_list_target, load_app_jump_list, resolve_app_display_name,
 };
@@ -43,7 +44,8 @@ use crate::tray::{placeholder_label as tray_placeholder_label, RIGHT_SEGMENT_DEF
 use crate::win32::dpi::dip_to_px;
 use crate::win32::monitor::{enumerate_monitors, MonitorInfo, RectPx};
 use crate::win32::window_util::{
-    launch_command, normalize_launch_id, send_win_combo, toggle_or_activate_window,
+    launch_command, normalize_launch_id, send_escape_key, send_win_combo, send_win_key,
+    toggle_or_activate_window,
 };
 
 pub const STAGE1_LEFT_WIDTH_DIP: f32 = 140.0;
@@ -54,10 +56,113 @@ pub const STAGE1_RIGHT_WIDTH_DIP: f32 = RIGHT_SEGMENT_DEFAULT_WIDTH_DIP;
 /// Debounce timer ID for coalescing `EVENT_OBJECT_LOCATIONCHANGE` occlusion scans.
 pub const TIMER_OCCLUSION_DEBOUNCE: usize = 900;
 
+/// One-shot non-blocking timer ID for deferred opening when switching between shell overlays.
+pub const TIMER_SYSTEM_OVERLAY_SWITCH: usize = 901;
+
+/// Grace window accounting for Windows 11 light-dismiss triggered before `WM_LBUTTONUP`.
+pub const OVERLAY_LIGHT_DISMISS_GRACE_MS: u64 = 250;
+
+/// Delay before sending the target overlay hotkey after dismissing the previous overlay.
+pub const OVERLAY_SWITCH_DELAY_MS: u32 = 90;
+
 const TIMER_DELAY_BASE: usize = 1000;
 const TIMER_ANIM_BASE: usize = 2000;
 const TIMER_KEEP_ALIVE_BASE: usize = 3000;
 const KEEP_ALIVE_POLL_MS: u32 = 90;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DismissMethod {
+    Escape,
+    WinKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemButtonAction {
+    NoOp,
+    Dismiss(DismissMethod),
+    OpenImmediate(SystemButtonKind),
+    Switch {
+        dismiss_current: Option<DismissMethod>,
+        open_target: SystemButtonKind,
+    },
+}
+
+/// Maps an active shell overlay to its corresponding taskbar system button.
+pub fn overlay_to_system_button(overlay: ActiveShellOverlay) -> Option<SystemButtonKind> {
+    match overlay {
+        ActiveShellOverlay::None => None,
+        ActiveShellOverlay::Start { .. } => Some(SystemButtonKind::Start),
+        ActiveShellOverlay::Search { .. } => Some(SystemButtonKind::Search),
+        ActiveShellOverlay::TaskView => Some(SystemButtonKind::TaskView),
+    }
+}
+
+/// Resolves the overlay snapshot captured at `WM_LBUTTONDOWN`, falling back to a recently
+/// light-dismissed overlay if it closed within `grace`.
+pub fn resolve_overlay_on_press(
+    active_overlay: ActiveShellOverlay,
+    last_closed_overlay: Option<(ActiveShellOverlay, Instant)>,
+    now: Instant,
+    grace: Duration,
+) -> ActiveShellOverlay {
+    if active_overlay.is_active() {
+        return active_overlay;
+    }
+    if let Some((closed, closed_at)) = last_closed_overlay {
+        if closed.is_active() && now.saturating_duration_since(closed_at) <= grace {
+            return closed;
+        }
+    }
+    ActiveShellOverlay::None
+}
+
+fn dismiss_method_for_button(btn: SystemButtonKind) -> DismissMethod {
+    match btn {
+        SystemButtonKind::Start => DismissMethod::WinKey,
+        SystemButtonKind::Search | SystemButtonKind::TaskView => DismissMethod::Escape,
+    }
+}
+
+/// Pure decision matrix for clicking a system button (`Start`, `Search`, `TaskView`)
+/// with Windows 11 light-dismiss awareness.
+pub fn decide_system_button_action(
+    overlay_on_press: ActiveShellOverlay,
+    current_active: ActiveShellOverlay,
+    target: SystemButtonKind,
+) -> SystemButtonAction {
+    let on_press_kind = overlay_to_system_button(overlay_on_press);
+    let current_kind = overlay_to_system_button(current_active);
+
+    match on_press_kind {
+        Some(pressed) if pressed == target => match current_kind {
+            Some(cur) if cur == target => {
+                SystemButtonAction::Dismiss(dismiss_method_for_button(target))
+            }
+            Some(_) => SystemButtonAction::Dismiss(DismissMethod::Escape),
+            None => SystemButtonAction::NoOp,
+        },
+        Some(_) => {
+            if current_kind == Some(target) {
+                SystemButtonAction::NoOp
+            } else {
+                SystemButtonAction::Switch {
+                    dismiss_current: current_kind.map(|_| DismissMethod::Escape),
+                    open_target: target,
+                }
+            }
+        }
+        None => match current_kind {
+            Some(cur) if cur == target => {
+                SystemButtonAction::Dismiss(dismiss_method_for_button(target))
+            }
+            Some(_) => SystemButtonAction::Switch {
+                dismiss_current: Some(DismissMethod::Escape),
+                open_target: target,
+            },
+            None => SystemButtonAction::OpenImmediate(target),
+        },
+    }
+}
 
 pub fn stage1_desired_widths(is_primary: bool) -> (f32, f32, f32) {
     let center = if is_primary {
@@ -513,7 +618,11 @@ pub struct TaskbarManager {
     render_ctx: Rc<RenderContext>,
     icon_cache: Rc<RefCell<IconCache>>,
     monitors: Vec<MonitorTaskbar>,
-    active_task_view: Option<TaskViewWindowInfo>,
+    active_overlay: ActiveShellOverlay,
+    active_overlay_info: Option<ShellOverlayWindowInfo>,
+    last_closed_overlay: Option<(ActiveShellOverlay, Instant)>,
+    overlay_on_press: Option<(SystemButtonKind, ActiveShellOverlay)>,
+    pending_overlay_switch: Option<SystemButtonKind>,
     config: AuraConfig,
 }
 
@@ -528,14 +637,67 @@ impl TaskbarManager {
             render_ctx,
             icon_cache: Rc::new(RefCell::new(IconCache::new())),
             monitors: Vec::new(),
-            active_task_view: None,
+            active_overlay: ActiveShellOverlay::None,
+            active_overlay_info: None,
+            last_closed_overlay: None,
+            overlay_on_press: None,
+            pending_overlay_switch: None,
             config,
         };
         mgr.rebuild_for_monitors()?;
         Ok(mgr)
     }
 
+    fn trigger_system_button_hotkey(&self, target: SystemButtonKind) {
+        match target {
+            SystemButtonKind::Start => handle_start_button_click(&self.config.start_menu),
+            SystemButtonKind::Search => send_win_combo(VK_S),
+            SystemButtonKind::TaskView => send_win_combo(VK_TAB),
+        }
+    }
+
+    fn cancel_pending_overlay_switch(&mut self) {
+        self.pending_overlay_switch = None;
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_SYSTEM_OVERLAY_SWITCH);
+            }
+        }
+    }
+
+    fn schedule_overlay_switch(&mut self, target: SystemButtonKind) {
+        self.cancel_pending_overlay_switch();
+        self.pending_overlay_switch = Some(target);
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.coordinator_hwnd),
+                    TIMER_SYSTEM_OVERLAY_SWITCH,
+                    OVERLAY_SWITCH_DELAY_MS,
+                    None,
+                );
+            }
+        }
+        debug!(
+            ?target,
+            delay_ms = OVERLAY_SWITCH_DELAY_MS,
+            "Scheduled deferred system overlay switch"
+        );
+    }
+
+    fn sync_active_overlay_highlights(&mut self) {
+        for tb in &mut self.monitors {
+            let active_btn = if self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw) {
+                overlay_to_system_button(self.active_overlay)
+            } else {
+                None
+            };
+            tb.center.set_active_system_button(active_btn);
+        }
+    }
+
     pub fn kill_all_timers(&mut self) {
+        self.cancel_pending_overlay_switch();
         for tb in &mut self.monitors {
             tb.kill_timers(self.coordinator_hwnd);
         }
@@ -543,6 +705,7 @@ impl TaskbarManager {
 
     pub fn rebuild_for_monitors(&mut self) -> Result<()> {
         self.kill_all_timers();
+        self.overlay_on_press = None;
         self.monitors.clear();
 
         let detected = enumerate_monitors();
@@ -559,6 +722,7 @@ impl TaskbarManager {
             )?;
             self.monitors.push(tb);
         }
+        self.sync_active_overlay_highlights();
         Ok(())
     }
 
@@ -608,28 +772,37 @@ impl TaskbarManager {
             .collect();
 
         let eval = evaluate_monitors_occlusion(&targets);
-        match (&self.active_task_view, &eval.task_view) {
-            (prev, Some(tv)) if prev.as_ref().map(|p| p.hwnd_raw) != Some(tv.hwnd_raw) => {
-                debug!(
-                    hwnd = format_args!("0x{:X}", tv.hwnd_raw),
-                    class = %tv.class_name,
-                    title = %tv.title,
-                    rect = ?tv.rect,
-                    "Task View opened — keeping taskbar visible"
-                );
+        if self.active_overlay != eval.active_overlay {
+            let prev_overlay = self.active_overlay;
+            if prev_overlay.is_active() && !eval.active_overlay.is_active() {
+                self.last_closed_overlay = Some((prev_overlay, Instant::now()));
             }
-            (Some(prev), None) => {
-                debug!(
-                    hwnd = format_args!("0x{:X}", prev.hwnd_raw),
-                    class = %prev.class_name,
-                    title = %prev.title,
-                    rect = ?prev.rect,
-                    "Task View closed — resuming normal window occlusion"
-                );
-            }
-            _ => {}
+            let log_info = eval
+                .overlay_info
+                .as_ref()
+                .or(self.active_overlay_info.as_ref());
+            let process_name = log_info.map_or("", |i| i.process_name.as_str());
+            let class_name = log_info.map_or("", |i| i.class_name.as_str());
+            let hwnd_raw = log_info.map_or(0, |i| i.hwnd_raw);
+            let hmonitor = eval
+                .active_overlay
+                .hmonitor_raw()
+                .or_else(|| prev_overlay.hmonitor_raw());
+            debug!(
+                from = ?prev_overlay,
+                to = ?eval.active_overlay,
+                process = %process_name,
+                class = %class_name,
+                hwnd = format_args!("0x{:X}", hwnd_raw),
+                ?hmonitor,
+                "ActiveShellOverlay changed"
+            );
+            self.active_overlay = eval.active_overlay;
+            self.active_overlay_info = eval.overlay_info;
+            self.sync_active_overlay_highlights();
+        } else {
+            self.active_overlay_info = eval.overlay_info;
         }
-        self.active_task_view = eval.task_view;
 
         for (tb, occluder) in self.monitors.iter_mut().zip(eval.per_monitor) {
             let occluded = occluder.is_some();
@@ -654,21 +827,26 @@ impl TaskbarManager {
                 .shyness
                 .handle_event(ShynessEvent::OcclusionChanged(occluded));
             tb.execute_shyness_actions(self.coordinator_hwnd, acts);
-            if self.active_task_view.is_some() && tb.shyness.state() == ShynessState::Visible {
+            if self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw)
+                && matches!(tb.shyness.state(), ShynessState::Visible | ShynessState::Showing)
+            {
                 tb.assert_topmost();
             }
         }
     }
 
     /// Re-asserts Z-order after a foreground window switch: keeps hidden monitors' 2px
-    /// trigger windows on top and visible unoccluded bars above newly focused windows.
+    /// trigger windows on top and visible unoccluded (or overlay-held) bars above newly focused windows.
     pub fn on_foreground_changed(&self) {
         for tb in &self.monitors {
             match tb.shyness.state() {
                 ShynessState::Hidden | ShynessState::Peeking => {
                     tb.trigger.assert_topmost_if_active();
                 }
-                ShynessState::Visible if !tb.shyness.is_occluded() => {
+                ShynessState::Visible
+                    if !tb.shyness.is_occluded()
+                        || self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw) =>
+                {
                     tb.assert_topmost();
                 }
                 _ => {}
@@ -706,6 +884,18 @@ impl TaskbarManager {
 
     pub fn handle_timer(&mut self, timer_id: usize) -> bool {
         let coord = self.coordinator_hwnd;
+        if timer_id == TIMER_SYSTEM_OVERLAY_SWITCH {
+            if !coord.is_invalid() {
+                unsafe {
+                    let _ = KillTimer(Some(coord), TIMER_SYSTEM_OVERLAY_SWITCH);
+                }
+            }
+            if let Some(target) = self.pending_overlay_switch.take() {
+                debug!(?target, "Executing deferred system overlay switch hotkey");
+                self.trigger_system_button_hotkey(target);
+            }
+            return true;
+        }
         for tb in &mut self.monitors {
             if timer_id == tb.delay_timer_id {
                 unsafe {
@@ -808,12 +998,102 @@ impl TaskbarManager {
                 }
                 None
             }
+            SegmentUiEvent::LeftButtonDown {
+                hmonitor_raw,
+                item_index,
+            } => {
+                self.cancel_pending_overlay_switch();
+                let sys_btn = self
+                    .monitors
+                    .iter()
+                    .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+                    .and_then(|tb| tb.center_items.get(item_index))
+                    .and_then(|item| match item.kind {
+                        CenterItemKind::System(sys) => Some(sys),
+                        _ => None,
+                    });
+                if let Some(sys) = sys_btn {
+                    self.evaluate_occlusions();
+                    let snap = resolve_overlay_on_press(
+                        self.active_overlay,
+                        self.last_closed_overlay,
+                        Instant::now(),
+                        Duration::from_millis(OVERLAY_LIGHT_DISMISS_GRACE_MS),
+                    );
+                    debug!(
+                        target = ?sys,
+                        ?snap,
+                        active = ?self.active_overlay,
+                        "Captured overlay_on_press"
+                    );
+                    self.overlay_on_press = Some((sys, snap));
+                } else {
+                    self.overlay_on_press = None;
+                }
+                None
+            }
             SegmentUiEvent::LeftClick {
                 hmonitor_raw,
                 item_index,
                 screen_x: _,
                 screen_y: _,
             } => {
+                self.cancel_pending_overlay_switch();
+                let sys_btn = self
+                    .monitors
+                    .iter()
+                    .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+                    .and_then(|tb| tb.center_items.get(item_index))
+                    .and_then(|item| match item.kind {
+                        CenterItemKind::System(sys) => Some(sys),
+                        _ => None,
+                    });
+                if let Some(sys) = sys_btn {
+                    self.evaluate_occlusions();
+                    let pressed = self.overlay_on_press.take();
+                    let overlay_on_press = match pressed {
+                        Some((btn, snap)) if btn == sys => snap,
+                        _ => resolve_overlay_on_press(
+                            self.active_overlay,
+                            self.last_closed_overlay,
+                            Instant::now(),
+                            Duration::from_millis(OVERLAY_LIGHT_DISMISS_GRACE_MS),
+                        ),
+                    };
+                    let action = decide_system_button_action(overlay_on_press, self.active_overlay, sys);
+                    debug!(
+                        hmonitor = hmonitor_raw,
+                        target = ?sys,
+                        ?overlay_on_press,
+                        current_active = ?self.active_overlay,
+                        ?action,
+                        "System button click decision"
+                    );
+                    self.last_closed_overlay = None;
+                    match action {
+                        SystemButtonAction::NoOp => {}
+                        SystemButtonAction::Dismiss(DismissMethod::Escape) => send_escape_key(),
+                        SystemButtonAction::Dismiss(DismissMethod::WinKey) => send_win_key(),
+                        SystemButtonAction::OpenImmediate(target) => {
+                            self.trigger_system_button_hotkey(target);
+                        }
+                        SystemButtonAction::Switch {
+                            dismiss_current,
+                            open_target,
+                        } => {
+                            if let Some(method) = dismiss_current {
+                                match method {
+                                    DismissMethod::Escape => send_escape_key(),
+                                    DismissMethod::WinKey => send_win_key(),
+                                }
+                            }
+                            self.schedule_overlay_switch(open_target);
+                        }
+                    }
+                    return None;
+                }
+
+                self.overlay_on_press = None;
                 let tb = self
                     .monitors
                     .iter()
@@ -826,20 +1106,7 @@ impl TaskbarManager {
                     "Handling LeftClick on center item"
                 );
                 match &item.kind {
-                    CenterItemKind::System(sys) => {
-                        match sys {
-                            items::SystemButtonKind::Start => {
-                                handle_start_button_click(&self.config.start_menu);
-                            }
-                            items::SystemButtonKind::Search => {
-                                send_win_combo(VK_S);
-                            }
-                            items::SystemButtonKind::TaskView => {
-                                send_win_combo(VK_TAB);
-                            }
-                        }
-                        None
-                    }
+                    CenterItemKind::System(_) => None,
                     CenterItemKind::PinnedApp { exe_path, .. } => {
                         launch_command(exe_path);
                         None
@@ -909,6 +1176,8 @@ impl TaskbarManager {
                 hmonitor_raw,
                 item_index,
             } => {
+                self.cancel_pending_overlay_switch();
+                self.overlay_on_press = None;
                 let tb = self
                     .monitors
                     .iter()
@@ -947,6 +1216,8 @@ impl TaskbarManager {
                 screen_x,
                 screen_y,
             } => {
+                self.cancel_pending_overlay_switch();
+                self.overlay_on_press = None;
                 debug!(
                     hmonitor = hmonitor_raw,
                     ?kind,
@@ -1212,6 +1483,8 @@ impl TaskbarManager {
         config_path: &Path,
         windows: &[TrackedWindow],
     ) -> bool {
+        self.cancel_pending_overlay_switch();
+        self.overlay_on_press = None;
         debug!(?command, "Executing popup menu command");
         match command {
             PopupMenuCommand::ActivateWindow(hwnd_raw) => {
@@ -1308,5 +1581,178 @@ fn push_jump_list_rows(rows: &mut Vec<MenuRow>, jl: jumplist::AppJumpList) {
     }
     if added {
         rows.push(MenuRow::Separator);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_light_dismissed_within_grace_returns_noop() {
+        let closed_at = Instant::now();
+        let grace = Duration::from_millis(OVERLAY_LIGHT_DISMISS_GRACE_MS);
+        let search = ActiveShellOverlay::Search { hmonitor_raw: 1 };
+
+        let on_press = resolve_overlay_on_press(
+            ActiveShellOverlay::None,
+            Some((search, closed_at)),
+            closed_at + Duration::from_millis(120),
+            grace,
+        );
+        assert_eq!(on_press, search);
+        assert_eq!(
+            decide_system_button_action(on_press, ActiveShellOverlay::None, SystemButtonKind::Search),
+            SystemButtonAction::NoOp
+        );
+    }
+
+    #[test]
+    fn search_closed_past_grace_reopens_immediately() {
+        let closed_at = Instant::now();
+        let grace = Duration::from_millis(OVERLAY_LIGHT_DISMISS_GRACE_MS);
+        let search = ActiveShellOverlay::Search { hmonitor_raw: 1 };
+
+        let on_press = resolve_overlay_on_press(
+            ActiveShellOverlay::None,
+            Some((search, closed_at)),
+            closed_at + Duration::from_millis(OVERLAY_LIGHT_DISMISS_GRACE_MS + 1),
+            grace,
+        );
+        assert_eq!(on_press, ActiveShellOverlay::None);
+        assert_eq!(
+            decide_system_button_action(on_press, ActiveShellOverlay::None, SystemButtonKind::Search),
+            SystemButtonAction::OpenImmediate(SystemButtonKind::Search)
+        );
+    }
+
+    #[test]
+    fn still_open_overlay_reclick_dismisses() {
+        let start = ActiveShellOverlay::Start { hmonitor_raw: 1 };
+        let search = ActiveShellOverlay::Search { hmonitor_raw: 1 };
+        let task_view = ActiveShellOverlay::TaskView;
+
+        assert_eq!(
+            decide_system_button_action(search, search, SystemButtonKind::Search),
+            SystemButtonAction::Dismiss(DismissMethod::Escape)
+        );
+        assert_eq!(
+            decide_system_button_action(task_view, task_view, SystemButtonKind::TaskView),
+            SystemButtonAction::Dismiss(DismissMethod::Escape)
+        );
+        assert_eq!(
+            decide_system_button_action(start, start, SystemButtonKind::Start),
+            SystemButtonAction::Dismiss(DismissMethod::WinKey)
+        );
+    }
+
+    #[test]
+    fn start_to_task_view_and_search_switches_with_deferred_open() {
+        let start = ActiveShellOverlay::Start { hmonitor_raw: 1 };
+
+        // Still open when WM_LBUTTONUP fires.
+        assert_eq!(
+            decide_system_button_action(start, start, SystemButtonKind::TaskView),
+            SystemButtonAction::Switch {
+                dismiss_current: Some(DismissMethod::Escape),
+                open_target: SystemButtonKind::TaskView,
+            }
+        );
+        assert_eq!(
+            decide_system_button_action(start, start, SystemButtonKind::Search),
+            SystemButtonAction::Switch {
+                dismiss_current: Some(DismissMethod::Escape),
+                open_target: SystemButtonKind::Search,
+            }
+        );
+
+        // Already light-dismissed within grace window.
+        assert_eq!(
+            decide_system_button_action(start, ActiveShellOverlay::None, SystemButtonKind::TaskView),
+            SystemButtonAction::Switch {
+                dismiss_current: None,
+                open_target: SystemButtonKind::TaskView,
+            }
+        );
+        assert_eq!(
+            decide_system_button_action(start, ActiveShellOverlay::None, SystemButtonKind::Search),
+            SystemButtonAction::Switch {
+                dismiss_current: None,
+                open_target: SystemButtonKind::Search,
+            }
+        );
+    }
+
+    #[test]
+    fn search_to_task_view_and_start_switches_with_deferred_open() {
+        let search = ActiveShellOverlay::Search { hmonitor_raw: 2 };
+
+        assert_eq!(
+            decide_system_button_action(search, search, SystemButtonKind::TaskView),
+            SystemButtonAction::Switch {
+                dismiss_current: Some(DismissMethod::Escape),
+                open_target: SystemButtonKind::TaskView,
+            }
+        );
+        assert_eq!(
+            decide_system_button_action(search, search, SystemButtonKind::Start),
+            SystemButtonAction::Switch {
+                dismiss_current: Some(DismissMethod::Escape),
+                open_target: SystemButtonKind::Start,
+            }
+        );
+
+        assert_eq!(
+            decide_system_button_action(search, ActiveShellOverlay::None, SystemButtonKind::TaskView),
+            SystemButtonAction::Switch {
+                dismiss_current: None,
+                open_target: SystemButtonKind::TaskView,
+            }
+        );
+        assert_eq!(
+            decide_system_button_action(search, ActiveShellOverlay::None, SystemButtonKind::Start),
+            SystemButtonAction::Switch {
+                dismiss_current: None,
+                open_target: SystemButtonKind::Start,
+            }
+        );
+    }
+
+    #[test]
+    fn task_view_to_start_and_search_dismisses_and_defers_open() {
+        let tv = ActiveShellOverlay::TaskView;
+
+        assert_eq!(
+            decide_system_button_action(tv, tv, SystemButtonKind::Start),
+            SystemButtonAction::Switch {
+                dismiss_current: Some(DismissMethod::Escape),
+                open_target: SystemButtonKind::Start,
+            }
+        );
+        assert_eq!(
+            decide_system_button_action(tv, tv, SystemButtonKind::Search),
+            SystemButtonAction::Switch {
+                dismiss_current: Some(DismissMethod::Escape),
+                open_target: SystemButtonKind::Search,
+            }
+        );
+    }
+
+    #[test]
+    fn no_active_overlay_opens_target_immediately() {
+        for target in [
+            SystemButtonKind::Start,
+            SystemButtonKind::Search,
+            SystemButtonKind::TaskView,
+        ] {
+            assert_eq!(
+                decide_system_button_action(
+                    ActiveShellOverlay::None,
+                    ActiveShellOverlay::None,
+                    target
+                ),
+                SystemButtonAction::OpenImmediate(target)
+            );
+        }
     }
 }

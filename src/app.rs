@@ -24,6 +24,7 @@ use crate::taskbar::segment::drain_segment_events;
 use crate::taskbar::window_tracker::WindowTracker;
 use crate::taskbar::{
     show_fluent_popup_menu, PendingPopupMenu, TaskbarManager, TIMER_OCCLUSION_DEBOUNCE,
+    TIMER_SYSTEM_OVERLAY_SWITCH,
 };
 use crate::win32::failsafe::{
     clear_coordinator_hwnd, register_emergency_hotkey, rehide_native_taskbar_if_active,
@@ -166,6 +167,7 @@ impl Drop for AppCoordinator {
 
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_OCCLUSION_DEBOUNCE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_SYSTEM_OVERLAY_SWITCH);
             if IsWindow(Some(self.hwnd)).as_bool() {
                 let raw = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0)
                     as *mut RefCell<CoordinatorState>;
@@ -334,9 +336,13 @@ unsafe extern "system" fn coordinator_wnd_proc(
                             if delta.foreground_changed {
                                 state.taskbar_manager.on_foreground_changed();
                             }
-                            // Re-check shortly after minimize/restore/foreground because Windows
-                            // may fire the WinEvent before updating IsIconic / frame bounds.
-                            if delta.minimize_changed || delta.foreground_changed {
+                            // Re-check shortly after minimize/restore/foreground/cloak because
+                            // Windows may fire the WinEvent before updating IsIconic, foreground,
+                            // or frame bounds.
+                            if delta.minimize_changed
+                                || delta.foreground_changed
+                                || delta.cloak_changed
+                            {
                                 let _ = SetTimer(
                                     Some(hwnd),
                                     TIMER_OCCLUSION_DEBOUNCE,
