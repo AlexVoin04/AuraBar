@@ -248,11 +248,13 @@ if ($signature.Status -ne 'Valid') {
 Write-Host "Signature verified: Valid (Thumbprint: $($cert.Thumbprint))" -ForegroundColor Green
 
 Write-Host ""
-Write-Host "Installation complete! Launch AuraBar from a NORMAL (non-elevated) PowerShell or Run prompt:" -ForegroundColor Green
-Write-Host "  & `"$TargetExe`""
+Write-Host "Installation complete! Launch AuraBar from a NORMAL (non-elevated) PowerShell, Win+R, or Explorer:" -ForegroundColor Green
+Write-Host "  Start-Process `"$TargetExe`""
+Write-Host "  (Use Start-Process / ShellExecute, not '&', because CreateProcess rejects uiAccess=`"true`" with error 740.)"
 Write-Host ""
-Write-Host "To verify UIAccess status:"
-Write-Host "  & `"$TargetExe`" --check-env | Out-Host"
+Write-Host "To check environment / UIAccess status:"
+Write-Host "  Start-Process `"$TargetExe`" -ArgumentList '--check-env'"
+Write-Host "  (Note: the release GUI subsystem binary does not attach to a parent console; for console output, run '--check-env' on a regular debug build via 'cargo run -- --check-env'.)"
 Write-Host ""
 Write-Host "To remove the installed binary and local certificate later (as Administrator):"
 Write-Host "  & `"$PSCommandPath`" -Uninstall"
