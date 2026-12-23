@@ -15,11 +15,67 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, GetKeyboardLayoutList, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetForegroundWindow, GetWindowThreadProcessId, PostMessageW,
+    EnumChildWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindow, PostMessageW,
     INPUTLANGCHANGE_FORWARD, WM_INPUTLANGCHANGEREQUEST,
 };
 
 use crate::win32::window_util::{send_win_combo, window_class_name, window_process_id};
+
+/// Service, desktop, taskbar/tray, popup menu, and tooltip window classes whose `HKL` must never
+/// be sampled as the user's active application keyboard layout.
+const IGNORED_LAYOUT_WINDOW_CLASSES: &[&str] = &[
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "TopLevelWindowForOverflowXamlIsland",
+    "NotifyIconOverflowWindow",
+    "#32768",
+    "Xaml_WindowedPopupClass",
+    "tooltips_class32",
+    "Progman",
+    "WorkerW",
+];
+
+/// Returns `true` when `class_name` belongs to a desktop/shell/tray/popup/tooltip window or any
+/// `AuraBar*` window that must be ignored when tracking foreground keyboard layout (`HKL`).
+pub fn is_ignored_layout_window_class(class_name: &str) -> bool {
+    let trimmed = class_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AuraBar"))
+        || IGNORED_LAYOUT_WINDOW_CLASSES
+            .iter()
+            .any(|&ignored| ignored.eq_ignore_ascii_case(trimmed))
+}
+
+/// Pure selector choosing between the live foreground window and the previously recorded
+/// non-AuraBar user application window when querying keyboard layout (`HKL`).
+pub fn select_effective_layout_hwnd_raw(
+    fg_hwnd_raw: isize,
+    fg_pid: u32,
+    fg_class: &str,
+    our_pid: u32,
+    last_fg_hwnd_raw: isize,
+    last_fg_valid: bool,
+    last_fg_class: &str,
+) -> isize {
+    if fg_hwnd_raw != 0
+        && fg_pid != 0
+        && fg_pid != our_pid
+        && !is_ignored_layout_window_class(fg_class)
+    {
+        return fg_hwnd_raw;
+    }
+    if last_fg_hwnd_raw != 0
+        && last_fg_valid
+        && !is_ignored_layout_window_class(last_fg_class)
+    {
+        return last_fg_hwnd_raw;
+    }
+    0
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyboardLayoutState {
@@ -140,14 +196,34 @@ fn resolve_target_input_hwnd(hwnd: HWND) -> HWND {
 fn pick_effective_hwnd(last_fg_hwnd_raw: isize) -> HWND {
     let our_pid = unsafe { GetCurrentProcessId() };
     let fg = unsafe { GetForegroundWindow() };
-    if !fg.is_invalid() && window_process_id(fg) != our_pid {
-        return resolve_target_input_hwnd(fg);
-    }
-    if last_fg_hwnd_raw != 0 {
+    let (fg_raw, fg_pid, fg_class) = if !fg.is_invalid() {
+        (fg.0 as isize, window_process_id(fg), window_class_name(fg))
+    } else {
+        (0, 0, String::new())
+    };
+
+    let (last_valid, last_class) = if last_fg_hwnd_raw != 0 {
         let saved = HWND(last_fg_hwnd_raw as *mut _);
-        if !saved.is_invalid() {
-            return resolve_target_input_hwnd(saved);
+        if !saved.is_invalid() && unsafe { IsWindow(Some(saved)).as_bool() } {
+            (true, window_class_name(saved))
+        } else {
+            (false, String::new())
         }
+    } else {
+        (false, String::new())
+    };
+
+    let chosen_raw = select_effective_layout_hwnd_raw(
+        fg_raw,
+        fg_pid,
+        &fg_class,
+        our_pid,
+        last_fg_hwnd_raw,
+        last_valid,
+        &last_class,
+    );
+    if chosen_raw != 0 {
+        return resolve_target_input_hwnd(HWND(chosen_raw as *mut _));
     }
     HWND::default()
 }
@@ -291,5 +367,89 @@ mod tests {
         assert_eq!(capitalize_first(""), "");
         assert_eq!(capitalize_first("русский (россия)"), "Русский (россия)");
         assert_eq!(capitalize_first("english"), "English");
+    }
+
+    #[test]
+    fn ignores_service_popup_and_aurabar_classes_and_preserves_last_user_hwnd() {
+        let ignored = [
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "TopLevelWindowForOverflowXamlIsland",
+            "NotifyIconOverflowWindow",
+            "#32768",
+            "Xaml_WindowedPopupClass",
+            "tooltips_class32",
+            "Progman",
+            "WorkerW",
+            "AuraBarSegmentWindow",
+            "AuraBarCoordinatorWindow",
+            "AuraBarPopupMenuWindow",
+            "AuraBarOverflowGridWindow",
+            "AuraBarTooltipWindow",
+        ];
+        for cls in ignored {
+            assert!(
+                is_ignored_layout_window_class(cls),
+                "expected {cls} to be ignored for layout HKL sampling"
+            );
+            // When foreground momentarily jumps to a tray/popup/AuraBar window, selector MUST
+            // preserve the saved user app HWND instead of sampling the service window's HKL.
+            assert_eq!(
+                select_effective_layout_hwnd_raw(
+                    0x2222,
+                    900,
+                    cls,
+                    100,
+                    0x1111,
+                    true,
+                    "Chrome_WidgetWin_1",
+                ),
+                0x1111,
+                "foreground class {cls} must fall back to last user app HWND"
+            );
+        }
+
+        for normal in [
+            "Chrome_WidgetWin_1",
+            "Notepad",
+            "CabinetWClass",
+            "ApplicationFrameWindow",
+            "MozillaWindowClass",
+        ] {
+            assert!(
+                !is_ignored_layout_window_class(normal),
+                "normal app class {normal} must not be ignored"
+            );
+            assert_eq!(
+                select_effective_layout_hwnd_raw(
+                    0x3333,
+                    901,
+                    normal,
+                    100,
+                    0x1111,
+                    true,
+                    "Notepad",
+                ),
+                0x3333
+            );
+        }
+
+        // Own process foreground falls back to last user window; invalid saved HWND returns 0.
+        assert_eq!(
+            select_effective_layout_hwnd_raw(0x4444, 100, "CustomWnd", 100, 0x1111, true, "Notepad"),
+            0x1111
+        );
+        assert_eq!(
+            select_effective_layout_hwnd_raw(
+                0x2222,
+                900,
+                "Shell_TrayWnd",
+                100,
+                0x1111,
+                false,
+                "Notepad",
+            ),
+            0
+        );
     }
 }

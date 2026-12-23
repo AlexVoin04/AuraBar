@@ -75,7 +75,9 @@ use crate::taskbar::popup_menu::{MenuGlyph, MenuRow, MenuRowIcon};
 use crate::taskbar::segment::{SegmentUiEvent, SegmentWindow};
 use crate::taskbar::window_tracker::TrackedWindow;
 use crate::tray::items::{build_right_items, TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
-use crate::tray::layout_lang::{fallback_switch_with_win_space, request_layout_switch};
+use crate::tray::layout_lang::{
+    fallback_switch_with_win_space, request_layout_switch, KeyboardLayoutState,
+};
 use crate::tray::overflow::{
     cleanup_overflow_donors_after_rmb, compute_repositioned_popup_top, compute_tray_menu_floor_y,
     dismiss_and_hide_all_overflow_donors, dismiss_explorer_tooltips, dismiss_native_overflow,
@@ -453,6 +455,40 @@ pub fn decide_system_button_action(
             open_target: open_target.to_system_button().unwrap_or(target),
         },
     }
+}
+
+/// Pure guard deciding whether keyboard layout indicator updates (`EVENT_SYSTEM_FOREGROUND`
+/// and `TIMER_KEYBOARD_LAYOUT_POLL`) must stay frozen while a tray donor probe or external
+/// tray context menu session (including `PinnedContextMenuSession`) is active.
+pub fn should_freeze_keyboard_layout_updates(
+    overflow_donor_probe_active: bool,
+    overflow_context_menu_active: bool,
+    pinned_menu_session_active: bool,
+) -> bool {
+    overflow_donor_probe_active || overflow_context_menu_active || pinned_menu_session_active
+}
+
+/// Applies `candidate` keyboard layout state to `current` only when tray-session freeze is inactive.
+/// Returns `true` when `current` changed.
+pub fn apply_keyboard_layout_if_unfrozen(
+    current: &mut KeyboardLayoutState,
+    candidate: KeyboardLayoutState,
+    overflow_donor_probe_active: bool,
+    overflow_context_menu_active: bool,
+    pinned_menu_session_active: bool,
+) -> bool {
+    if should_freeze_keyboard_layout_updates(
+        overflow_donor_probe_active,
+        overflow_context_menu_active,
+        pinned_menu_session_active,
+    ) {
+        return false;
+    }
+    if *current == candidate {
+        return false;
+    }
+    *current = candidate;
+    true
 }
 
 pub fn stage1_desired_widths(is_primary: bool) -> (f32, f32, f32) {
@@ -1806,7 +1842,22 @@ impl TaskbarManager {
         self.icon_cache.borrow_mut().invalidate_hwnd(hwnd_raw);
     }
 
+    /// Returns `true` while keyboard layout indicator updates must remain frozen
+    /// (`overflow_donor_probe_active`, `overflow_context_menu_active`, or active
+    /// `PinnedContextMenuSession`).
+    pub fn is_keyboard_layout_frozen(&self) -> bool {
+        should_freeze_keyboard_layout_updates(
+            self.is_overflow_donor_probe_active()
+                || crate::shyness::occlusion::is_overflow_donor_probe_active(),
+            self.overflow_context_menu_active,
+            self.pinned_menu_session.is_some(),
+        )
+    }
+
     pub fn set_last_foreground_hwnd(&mut self, hwnd_raw: isize) {
+        if self.is_keyboard_layout_frozen() {
+            return;
+        }
         self.last_fg_hwnd_raw = hwnd_raw;
     }
 
@@ -2556,6 +2607,27 @@ impl TaskbarManager {
                     );
                     self.apply_rmb_dispatch_outcome(index, cursor_x, cursor_y, outcome);
                 }
+                RmbDispatchAction::ExecutePhase2MainTrayAtomic {
+                    index,
+                    cursor_x,
+                    cursor_y,
+                    donor_hwnd_raw,
+                    local_center,
+                    target_point,
+                } => {
+                    // Ensure right segment still carries WS_EX_TRANSPARENT + HWND_NOTOPMOST right
+                    // before the sub-millisecond atomic SendInput batch hits Shell_TrayWnd.
+                    self.set_right_segments_click_through(true);
+                    let outcome = self.tray.overflow.dispatch_right_click_main_tray_atomic(
+                        index,
+                        cursor_x,
+                        cursor_y,
+                        donor_hwnd_raw,
+                        local_center,
+                        target_point,
+                    );
+                    self.apply_rmb_dispatch_outcome(index, cursor_x, cursor_y, outcome);
+                }
                 RmbDispatchAction::ExecutePhase2bRightDown {
                     index,
                     cursor_x,
@@ -2870,6 +2942,9 @@ impl TaskbarManager {
     }
 
     pub fn handle_input_lang_change(&mut self, windows: &[TrackedWindow]) {
+        if self.is_keyboard_layout_frozen() {
+            return;
+        }
         if self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw) {
             self.push_tray_snapshot_and_relayout_if_needed(windows);
         }
@@ -3382,6 +3457,9 @@ impl TaskbarManager {
                 && self.monitors.iter().any(MonitorTaskbar::is_right_segment_visible);
             if !any_visible {
                 self.sync_layout_poll_timer();
+                return (true, None);
+            }
+            if self.is_keyboard_layout_frozen() {
                 return (true, None);
             }
             if self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw) {
@@ -5076,5 +5154,86 @@ mod tests {
             ),
             OverlayTriggerAction::OpenImmediate(OverlayTriggerKind::NotificationCenter)
         );
+    }
+
+    #[test]
+    fn keyboard_layout_stays_rus_and_frozen_during_tray_session_then_resumes() {
+        let rus = KeyboardLayoutState {
+            hkl_raw: 0x0419_0419,
+            short_code: "РУС".to_string(),
+            full_name: "Русский".to_string(),
+        };
+        let eng = KeyboardLayoutState {
+            hkl_raw: 0x0409_0409,
+            short_code: "ENG".to_string(),
+            full_name: "Английский".to_string(),
+        };
+
+        let mut displayed = rus.clone();
+
+        // Donor probe active (e.g. waking Shell_TrayWnd / 0x3027E): stays РУС, no ENG flicker.
+        assert!(should_freeze_keyboard_layout_updates(true, false, false));
+        assert!(!apply_keyboard_layout_if_unfrozen(
+            &mut displayed,
+            eng.clone(),
+            true,
+            false,
+            false
+        ));
+        assert_eq!(displayed.short_code, "РУС");
+
+        // Overflow / pinned context menu active (QHSafeTray.exe / OneDrive / #32768 popup): stays РУС.
+        assert!(should_freeze_keyboard_layout_updates(false, true, false));
+        assert!(!apply_keyboard_layout_if_unfrozen(
+            &mut displayed,
+            eng.clone(),
+            false,
+            true,
+            false
+        ));
+        assert_eq!(displayed.short_code, "РУС");
+
+        // PinnedContextMenuSession active: stays РУС.
+        assert!(should_freeze_keyboard_layout_updates(false, false, true));
+        assert!(!apply_keyboard_layout_if_unfrozen(
+            &mut displayed,
+            eng.clone(),
+            false,
+            false,
+            true
+        ));
+        assert_eq!(displayed.short_code, "РУС");
+
+        // Combined active tray flags: stays РУС.
+        assert!(should_freeze_keyboard_layout_updates(true, true, true));
+        assert!(!apply_keyboard_layout_if_unfrozen(
+            &mut displayed,
+            eng.clone(),
+            true,
+            true,
+            true
+        ));
+        assert_eq!(displayed.short_code, "РУС");
+
+        // Session ended and focus returned to a normal app: layout tracking resumes normally.
+        assert!(!should_freeze_keyboard_layout_updates(false, false, false));
+        assert!(apply_keyboard_layout_if_unfrozen(
+            &mut displayed,
+            eng.clone(),
+            false,
+            false,
+            false
+        ));
+        assert_eq!(displayed, eng);
+
+        // Switching back to a РУС app updates normally again.
+        assert!(apply_keyboard_layout_if_unfrozen(
+            &mut displayed,
+            rus.clone(),
+            false,
+            false,
+            false
+        ));
+        assert_eq!(displayed, rus);
     }
 }

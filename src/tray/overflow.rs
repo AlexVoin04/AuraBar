@@ -45,19 +45,22 @@ use windows::Win32::UI::Accessibility::{
     UIA_ListItemControlTypeId, UIA_NamePropertyId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, VK_APPS,
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, VK_APPS,
 };
 use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumChildWindows, FindWindowExW, FindWindowW, GetAncestor, GetDlgCtrlID,
-    GetForegroundWindow, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, IsChild,
-    IsWindow, IsWindowVisible, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
-    SendMessageTimeoutW, SetCursorPos, SetWindowPos, ShowWindow, TranslateMessage, WindowFromPoint,
-    BM_CLICK, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
-    MSG, PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_LAYERED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    DispatchMessageW, EnumChildWindows, FindWindowExW, FindWindowW, GetAncestor, GetCursorPos,
+    GetDlgCtrlID, GetForegroundWindow, GetLayeredWindowAttributes, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, IsChild, IsWindow, IsWindowVisible,
+    MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, SendMessageTimeoutW, SetCursorPos,
+    SetWindowPos, ShowWindow, TranslateMessage, WindowFromPoint, BM_CLICK, GA_ROOT, GA_ROOTOWNER,
+    GWL_EXSTYLE, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, MSG, PM_REMOVE, QS_ALLINPUT,
+    SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT,
 };
 
 use crate::render::icons::{CapturedWindowSurface, IconImage};
@@ -626,6 +629,17 @@ pub enum RmbDispatchAction {
         local_center: Option<(i32, i32)>,
         target_point: Option<(i32, i32)>,
     },
+    /// Atomic sub-millisecond Phase 2 for stationary `MainTray` (`Shell_TrayWnd`) donors:
+    /// sends `MOVE_ABS(target) -> RIGHTDOWN -> RIGHTUP -> MOVE_ABS(orig)` in a single `SendInput`
+    /// batch plus a control `SetCursorPos(orig)` and transitions directly into Phase 3 cleanup.
+    ExecutePhase2MainTrayAtomic {
+        index: usize,
+        cursor_x: i32,
+        cursor_y: i32,
+        donor_hwnd_raw: isize,
+        local_center: Option<(i32, i32)>,
+        target_point: Option<(i32, i32)>,
+    },
     ExecutePhase2bRightDown {
         index: usize,
         cursor_x: i32,
@@ -861,15 +875,29 @@ impl RmbDispatchFsm {
                 } => {
                     self.phase = RmbDispatchPhase::Idle;
                     actions.push(RmbDispatchAction::CancelStageTimer);
-                    actions.push(RmbDispatchAction::ExecutePhase2aPointerWake {
-                        index,
-                        cursor_x,
-                        cursor_y,
-                        donor_kind,
-                        donor_hwnd_raw,
-                        local_center,
-                        target_point,
-                    });
+                    match donor_kind {
+                        RmbDonorKind::Overflow => {
+                            actions.push(RmbDispatchAction::ExecutePhase2aPointerWake {
+                                index,
+                                cursor_x,
+                                cursor_y,
+                                donor_kind,
+                                donor_hwnd_raw,
+                                local_center,
+                                target_point,
+                            });
+                        }
+                        RmbDonorKind::MainTray => {
+                            actions.push(RmbDispatchAction::ExecutePhase2MainTrayAtomic {
+                                index,
+                                cursor_x,
+                                cursor_y,
+                                donor_hwnd_raw,
+                                local_center,
+                                target_point,
+                            });
+                        }
+                    }
                 }
                 RmbDispatchPhase::PointerWake {
                     index,
@@ -3163,13 +3191,45 @@ fn send_synthetic_pointer_wake_in_place() {
     send_synthetic_input_batch(&inputs);
 }
 
-/// Step 2a (MainTray): moves cursor directly onto `(target_x, target_y)` inside `Shell_TrayWnd`
-/// and sends a `+1px` / `-1px` micro-nudge to guarantee `PointerEntered` / hover before `RIGHTDOWN`.
-fn send_synthetic_pointer_wake_at(target_x: i32, target_y: i32) {
+/// Builds the 4-element atomic `SendInput` batch for a stationary `MainTray` (`Shell_TrayWnd`)
+/// right-click: `MOVE_ABS(target) -> RIGHTDOWN -> RIGHTUP -> MOVE_ABS(orig)`, all tagged with
+/// `AURABAR_SYNTHETIC_INPUT_TAG` and mapped across the full virtual desktop (`MOUSEEVENTF_VIRTUALDESK`).
+pub fn build_atomic_main_tray_rmb_inputs(
+    target: (i32, i32),
+    orig: (i32, i32),
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+) -> [INPUT; 4] {
+    let abs_move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    let (tx, ty) = screen_to_virtual_desktop_abs(target.0, target.1, vx, vy, vw, vh);
+    let (ox, oy) = screen_to_virtual_desktop_abs(orig.0, orig.1, vx, vy, vw, vh);
+    [
+        make_mouse_input(tx, ty, abs_move_flags),
+        make_mouse_input(0, 0, MOUSEEVENTF_RIGHTDOWN),
+        make_mouse_input(0, 0, MOUSEEVENTF_RIGHTUP),
+        make_mouse_input(ox, oy, abs_move_flags),
+    ]
+}
+
+/// Executes a single atomic sub-millisecond `MainTray` RMB sequence (`MOVE_ABS(target)`,
+/// `RIGHTDOWN`, `RIGHTUP`, `MOVE_ABS(orig)`) followed immediately by a control `SetCursorPos(orig)`
+/// so the cursor never visibly jumps onto `Shell_TrayWnd` or adjacent right-segment buttons.
+fn send_atomic_main_tray_rmb(target: (i32, i32), orig: (i32, i32)) {
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    let inputs = build_atomic_main_tray_rmb_inputs(target, orig, vx, vy, vw, vh);
+    send_synthetic_input_batch(&inputs);
     unsafe {
-        let _ = SetCursorPos(target_x, target_y);
+        let _ = SetCursorPos(orig.0, orig.1);
     }
-    send_synthetic_pointer_wake_in_place();
 }
 
 /// Step 2b: sends only `MOUSEEVENTF_RIGHTDOWN` tagged with `AURABAR_SYNTHETIC_INPUT_TAG`.
@@ -5312,50 +5372,102 @@ impl OverflowTrayBridge {
                     pre_inject_fg_raw,
                 }
             }
-            RmbDonorKind::MainTray => {
-                set_shell_tray_hit_testable(true);
-                let tray_hwnd = if donor_hwnd_raw != 0 {
-                    Some(HWND(donor_hwnd_raw as *mut _))
-                } else {
-                    unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()
-                }
-                .filter(|h| !h.is_invalid() && unsafe { IsWindow(Some(*h)).as_bool() });
+            RmbDonorKind::MainTray => self.dispatch_right_click_main_tray_atomic(
+                index,
+                cursor_x,
+                cursor_y,
+                donor_hwnd_raw,
+                local_center,
+                target_point,
+            ),
+        }
+    }
 
-                let Some(tray) = tray_hwnd else {
-                    set_shell_tray_hit_testable(false);
-                    sleep_shell_tray_after_overflow_wake();
-                    return RightClickDispatchOutcome::Failed;
-                };
-                let resolved_target = target_point
-                    .or_else(|| self.resolve_main_tray_target_point(&entry, tray, local_center));
-                let Some((tx, ty)) = resolved_target else {
-                    set_shell_tray_hit_testable(false);
-                    sleep_shell_tray_after_overflow_wake();
-                    return RightClickDispatchOutcome::Failed;
-                };
+    /// Atomic Phase 2 for `MainTray` (`Shell_TrayWnd`):
+    /// 1. Ensures `Shell_TrayWnd` is hit-testable (`LWA_ALPHA = 1`, no `WS_EX_TRANSPARENT`,
+    ///    `HWND_TOPMOST`) and verifies `WindowFromPoint(target)` hits `Shell_TrayWnd`/`TrayNotifyWnd`.
+    /// 2. Reads the live cursor position `orig = GetCursorPos()` right before injection so slight
+    ///    user movement during the `20ms` settle is preserved.
+    /// 3. Dispatches `[MOVE_ABS(target), RIGHTDOWN, RIGHTUP, MOVE_ABS(orig)]` in one atomic
+    ///    `SendInput` call tagged with `AURABAR_SYNTHETIC_INPUT_TAG`, plus a control `SetCursorPos(orig)`.
+    /// 4. Transitions straight to `RightUpCompleted` (immediate click-through release + Phase 3 cleanup).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_right_click_main_tray_atomic(
+        &mut self,
+        index: usize,
+        cursor_x: i32,
+        cursor_y: i32,
+        donor_hwnd_raw: isize,
+        local_center: Option<(i32, i32)>,
+        target_point: Option<(i32, i32)>,
+    ) -> RightClickDispatchOutcome {
+        let Some(entry) = self
+            .active_rmb_entry
+            .clone()
+            .or_else(|| self.fallback_entries.get(index).cloned())
+        else {
+            set_shell_tray_hit_testable(false);
+            sleep_shell_tray_after_overflow_wake();
+            return RightClickDispatchOutcome::Failed;
+        };
 
-                let probe = probe_window_from_point(tx, ty, tray);
-                debug!(
-                    donor_kind = "MainTray",
-                    name = %entry.name,
-                    target = ?(tx, ty),
-                    expected_donor = format_args!("0x{:X}", tray.0 as isize),
-                    hit_hwnd = format_args!("0x{:X}", probe.hwnd_raw),
-                    hit_root = format_args!("0x{:X}", probe.root_hwnd_raw),
-                    hit_class = %probe.class_name,
-                    hit_pid = probe.pid,
-                    matched_donor = probe.matched_donor,
-                    "Phase 2a: PointerWake WindowFromPoint check + SetCursorPos + micro-move"
-                );
-                let pre_inject_fg_raw = unsafe { GetForegroundWindow() }.0 as isize;
-                send_synthetic_pointer_wake_at(tx, ty);
-                RightClickDispatchOutcome::PointerWakeSent {
-                    donor_kind: RmbDonorKind::MainTray,
-                    donor_hwnd_raw: tray.0 as isize,
-                    restore_cursor: Some((cursor_x, cursor_y)),
-                    pre_inject_fg_raw,
-                }
-            }
+        set_shell_tray_hit_testable(true);
+        let tray_hwnd = if donor_hwnd_raw != 0 {
+            Some(HWND(donor_hwnd_raw as *mut _))
+        } else {
+            unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()
+        }
+        .filter(|h| !h.is_invalid() && unsafe { IsWindow(Some(*h)).as_bool() });
+
+        let Some(tray) = tray_hwnd else {
+            set_shell_tray_hit_testable(false);
+            sleep_shell_tray_after_overflow_wake();
+            return RightClickDispatchOutcome::Failed;
+        };
+        let resolved_target = target_point
+            .or_else(|| self.resolve_main_tray_target_point(&entry, tray, local_center));
+        let Some((tx, ty)) = resolved_target else {
+            set_shell_tray_hit_testable(false);
+            sleep_shell_tray_after_overflow_wake();
+            return RightClickDispatchOutcome::Failed;
+        };
+
+        let mut probe = probe_window_from_point(tx, ty, tray);
+        if !probe.matched_donor {
+            set_shell_tray_hit_testable(true);
+            probe = probe_window_from_point(tx, ty, tray);
+        }
+
+        let mut orig_pt = POINT {
+            x: cursor_x,
+            y: cursor_y,
+        };
+        let _ = unsafe { GetCursorPos(&mut orig_pt) };
+        let orig = (orig_pt.x, orig_pt.y);
+
+        let pre_inject_fg_raw = unsafe { GetForegroundWindow() }.0 as isize;
+        send_atomic_main_tray_rmb((tx, ty), orig);
+
+        debug!(
+            donor_kind = "MainTray",
+            name = %entry.name,
+            target = ?(tx, ty),
+            orig_cursor = ?orig,
+            expected_donor = format_args!("0x{:X}", tray.0 as isize),
+            hit_hwnd = format_args!("0x{:X}", probe.hwnd_raw),
+            hit_root = format_args!("0x{:X}", probe.root_hwnd_raw),
+            hit_class = %probe.class_name,
+            hit_pid = probe.pid,
+            matched_donor = probe.matched_donor,
+            cleanup_delay_ms = OVERFLOW_DONOR_CLEANUP_DELAY_MS,
+            guard_timeout_ms = OVERFLOW_MENU_GUARD_TIMEOUT_MS,
+            "Phase 2 (MainTray atomic): sent 4-event SendInput batch + SetCursorPos(orig); entering Phase 3"
+        );
+
+        RightClickDispatchOutcome::RightUpCompleted {
+            donor_kind: RmbDonorKind::MainTray,
+            restore_cursor: None,
+            pre_inject_fg_raw,
         }
     }
 
@@ -6684,7 +6796,8 @@ mod tests {
         assert!(acts.contains(&RmbDispatchAction::ResetStuckContextMenu));
         assert!(!fsm.is_active());
 
-        // Early cleanup path: Win32MenuPopupStart during CleanupDelay cancels both timers immediately (even at +10ms) and cleans up with send_inactive = false.
+        // MainTray atomic Phase 2 path: AlignSettle -> ExecutePhase2MainTrayAtomic (skipping 2a/2b/2c timers)
+        // -> RightUpCompleted -> early Win32MenuPopupStart cleanup with send_inactive = false.
         let _ = fsm.handle_event(RmbDispatchEvent::DonorAlignedForSettle {
             index: 2,
             cursor_x: 1500,
@@ -6694,32 +6807,29 @@ mod tests {
             local_center: Some((1400, 24)),
             target_point: Some((1400, 1056)),
         });
-        let _ = fsm.handle_event(RmbDispatchEvent::StageTimerFired);
-        let _ = fsm.handle_event(RmbDispatchEvent::PointerWakeCompleted {
+        let main_tray_acts = fsm.handle_event(RmbDispatchEvent::StageTimerFired);
+        assert!(main_tray_acts.contains(&RmbDispatchAction::CancelStageTimer));
+        assert!(main_tray_acts.contains(&RmbDispatchAction::ExecutePhase2MainTrayAtomic {
             index: 2,
             cursor_x: 1500,
             cursor_y: 950,
-            donor_kind: RmbDonorKind::MainTray,
             donor_hwnd_raw: 0x30452,
-            restore_cursor: Some((1500, 950)),
-            pre_inject_fg_raw: 0x200,
-        });
-        let _ = fsm.handle_event(RmbDispatchEvent::StageTimerFired);
-        let _ = fsm.handle_event(RmbDispatchEvent::RightDownCompleted {
-            index: 2,
-            cursor_x: 1500,
-            cursor_y: 950,
+            local_center: Some((1400, 24)),
+            target_point: Some((1400, 1056)),
+        }));
+        assert!(
+            !main_tray_acts
+                .iter()
+                .any(|a| matches!(a, RmbDispatchAction::ExecutePhase2aPointerWake { .. }))
+        );
+        let right_up_acts = fsm.handle_event(RmbDispatchEvent::RightUpCompleted {
             donor_kind: RmbDonorKind::MainTray,
-            donor_hwnd_raw: 0x30452,
-            restore_cursor: Some((1500, 950)),
-            pre_inject_fg_raw: 0x200,
-        });
-        let _ = fsm.handle_event(RmbDispatchEvent::StageTimerFired);
-        let _ = fsm.handle_event(RmbDispatchEvent::RightUpCompleted {
-            donor_kind: RmbDonorKind::MainTray,
-            restore_cursor: Some((1500, 950)),
+            restore_cursor: None,
             now_ms: 3000,
         });
+        assert!(right_up_acts.contains(&RmbDispatchAction::ReleaseClickThrough));
+        assert!(right_up_acts.contains(&RmbDispatchAction::ArmCleanupTimer { delay_ms: 350 }));
+        assert!(right_up_acts.contains(&RmbDispatchAction::ArmMenuGuardTimer { delay_ms: 1200 }));
         let acts = fsm.handle_event(RmbDispatchEvent::MenuPopupStarted {
             signal: ExternalMenuSignal::Win32MenuPopupStart,
             now_ms: 3010,
@@ -6728,7 +6838,7 @@ mod tests {
         assert!(acts.contains(&RmbDispatchAction::CancelMenuGuardTimer));
         assert!(acts.contains(&RmbDispatchAction::CleanupDonor {
             donor_kind: RmbDonorKind::MainTray,
-            restore_cursor: Some((1500, 950)),
+            restore_cursor: None,
             send_inactive: false,
         }));
         assert!(!fsm.is_active());
@@ -7064,5 +7174,81 @@ mod tests {
             compute_repositioned_popup_top(overlapping_menu, floor_y, RectPx::default()),
             None
         );
+    }
+
+    #[test]
+    fn atomic_main_tray_rmb_batch_and_virtual_desktop_coords() {
+        // Virtual desktop spanning DISPLAY2 [-1920..0) on the left and primary DISPLAY1 [0..1920).
+        let (vx, vy, vw, vh) = (-1920, 0, 3840, 1080);
+        let abs_move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+
+        // Verify exact pixel round-trip across DISPLAY2 (negative X) and DISPLAY1 (positive X).
+        for (px, py) in [
+            (-1920, 0),
+            (-960, 540),
+            (-260, 1052),
+            (-1, 1079),
+            (0, 0),
+            (1660, 1052),
+            (1725, 1056),
+            (1919, 1079),
+        ] {
+            let (ax, ay) = screen_to_virtual_desktop_abs(px, py, vx, vy, vw, vh);
+            assert!((0..=65535).contains(&ax));
+            assert!((0..=65535).contains(&ay));
+            let decoded_x = vx + (((ax as i64) * (vw as i64)) >> 16) as i32;
+            let decoded_y = vy + (((ay as i64) * (vh as i64)) >> 16) as i32;
+            assert_eq!((decoded_x, decoded_y), (px, py));
+        }
+
+        // Case 1: Primary DISPLAY1 pinned icon click (orig = 1660,1052 -> Shell_TrayWnd target = 1725,1056).
+        let target_d1 = (1725, 1056);
+        let orig_d1 = (1660, 1052);
+        let batch_d1 = build_atomic_main_tray_rmb_inputs(target_d1, orig_d1, vx, vy, vw, vh);
+        assert_eq!(batch_d1.len(), 4);
+
+        let exp_target = screen_to_virtual_desktop_abs(target_d1.0, target_d1.1, vx, vy, vw, vh);
+        let exp_orig_d1 = screen_to_virtual_desktop_abs(orig_d1.0, orig_d1.1, vx, vy, vw, vh);
+        unsafe {
+            for inp in &batch_d1 {
+                assert_eq!(inp.r#type, INPUT_MOUSE);
+                assert_eq!(inp.Anonymous.mi.dwExtraInfo, AURABAR_SYNTHETIC_INPUT_TAG);
+            }
+            assert_eq!(batch_d1[0].Anonymous.mi.dwFlags, abs_move_flags);
+            assert_eq!(
+                (batch_d1[0].Anonymous.mi.dx, batch_d1[0].Anonymous.mi.dy),
+                exp_target
+            );
+            assert_eq!(batch_d1[1].Anonymous.mi.dwFlags, MOUSEEVENTF_RIGHTDOWN);
+            assert_eq!((batch_d1[1].Anonymous.mi.dx, batch_d1[1].Anonymous.mi.dy), (0, 0));
+            assert_eq!(batch_d1[2].Anonymous.mi.dwFlags, MOUSEEVENTF_RIGHTUP);
+            assert_eq!((batch_d1[2].Anonymous.mi.dx, batch_d1[2].Anonymous.mi.dy), (0, 0));
+            assert_eq!(batch_d1[3].Anonymous.mi.dwFlags, abs_move_flags);
+            assert_eq!(
+                (batch_d1[3].Anonymous.mi.dx, batch_d1[3].Anonymous.mi.dy),
+                exp_orig_d1
+            );
+        }
+
+        // Case 2: Cursor originates on negative-X DISPLAY2 (-260, 1052) targeting primary Shell_TrayWnd.
+        let orig_d2 = (-260, 1052);
+        let batch_d2 = build_atomic_main_tray_rmb_inputs(target_d1, orig_d2, vx, vy, vw, vh);
+        let exp_orig_d2 = screen_to_virtual_desktop_abs(orig_d2.0, orig_d2.1, vx, vy, vw, vh);
+        assert!(exp_orig_d2.0 < 32768);
+        assert!(exp_target.0 > 32768);
+        unsafe {
+            assert_eq!(batch_d2[0].Anonymous.mi.dwFlags, abs_move_flags);
+            assert_eq!(
+                (batch_d2[0].Anonymous.mi.dx, batch_d2[0].Anonymous.mi.dy),
+                exp_target
+            );
+            assert_eq!(batch_d2[1].Anonymous.mi.dwFlags, MOUSEEVENTF_RIGHTDOWN);
+            assert_eq!(batch_d2[2].Anonymous.mi.dwFlags, MOUSEEVENTF_RIGHTUP);
+            assert_eq!(batch_d2[3].Anonymous.mi.dwFlags, abs_move_flags);
+            assert_eq!(
+                (batch_d2[3].Anonymous.mi.dx, batch_d2[3].Anonymous.mi.dy),
+                exp_orig_d2
+            );
+        }
     }
 }

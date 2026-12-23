@@ -571,6 +571,30 @@ impl SegmentWindow {
         }
     }
 
+    /// Clears any highlighted item hover/pressed state without disturbing segment-level mouse tracking.
+    pub fn clear_item_hover(&self) {
+        if self.hwnd.is_invalid() || !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            return;
+        }
+        let changed = unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    let had_hover = state.hovered_idx.take().is_some();
+                    let had_press = state.pressed_idx.take().is_some();
+                    had_hover || had_press
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.invalidate();
+        }
+    }
+
     /// Temporarily toggles `WS_EX_TRANSPARENT` on this segment (and lowers to `HWND_NOTOPMOST`
     /// while enabled) so Phases 1–2 `MainTray` RMB clicks pass cleanly to `Shell_TrayWnd` even
     /// under `uiAccess="true"` / `ZBID_UIACCESS`, without hiding the segment.
@@ -578,17 +602,21 @@ impl SegmentWindow {
         if enabled {
             self.lowered_notopmost.set(true);
         }
-        if self.click_through == enabled {
-            return;
-        }
+        let state_changed = self.click_through != enabled;
         self.click_through = enabled;
         if !self.visible || self.hwnd.is_invalid() || !unsafe { IsWindow(Some(self.hwnd)).as_bool() }
         {
             return;
         }
+        if enabled || state_changed {
+            self.clear_item_hover();
+        }
         unsafe {
             let cur_ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             let next_ex = apply_click_through_ex_style(cur_ex, enabled);
+            if !state_changed && next_ex == cur_ex {
+                return;
+            }
             if next_ex != cur_ex {
                 let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next_ex);
             }
@@ -780,6 +808,9 @@ unsafe extern "system" fn segment_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            if unsafe { GetMessageExtraInfo().0 as usize } == AURABAR_SYNTHETIC_INPUT_TAG {
+                return LRESULT(0);
+            }
             let (cx, cy) = client_coords_from_lparam(lparam);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
             let (emit_enter, emit_hover, needs_repaint) = match ptr.as_ref() {

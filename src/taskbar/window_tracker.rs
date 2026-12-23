@@ -526,6 +526,31 @@ pub struct WindowTracker {
     next_seq: u64,
 }
 
+/// Pure filter deciding whether a foreground window may update `last_non_aurabar_fg_hwnd_raw`.
+/// Rejects AuraBar's own process, native taskbar/tray hosts, popup menus (`#32768`,
+/// `Xaml_WindowedPopupClass`), tooltips (`tooltips_class32`), desktop (`Progman`/`WorkerW`),
+/// `AuraBar*` classes, and Windows shell overlay hosts.
+pub fn should_record_last_non_aurabar_foreground(
+    hwnd_raw: isize,
+    pid: u32,
+    our_pid: u32,
+    class_name: &str,
+    exe_path: Option<&str>,
+) -> bool {
+    if hwnd_raw == 0 || pid == 0 || pid == our_pid {
+        return false;
+    }
+    if crate::win32::failsafe::is_native_taskbar_class(class_name)
+        || crate::tray::layout_lang::is_ignored_layout_window_class(class_name)
+    {
+        return false;
+    }
+    if is_shell_overlay_host_exe(exe_path) {
+        return false;
+    }
+    true
+}
+
 impl WindowTracker {
     pub fn new(coordinator_hwnd: HWND) -> Self {
         let hooks = WinEventHooks::install(coordinator_hwnd);
@@ -543,20 +568,27 @@ impl WindowTracker {
     }
 
     fn update_last_non_aurabar_foreground(&mut self) {
+        if crate::shyness::occlusion::is_overflow_donor_probe_active() {
+            return;
+        }
         let fg = unsafe { GetForegroundWindow() };
         if fg.is_invalid() {
             return;
         }
         let pid = window_process_id(fg);
-        if pid == 0 || pid == self.our_pid {
-            return;
-        }
         let cls = window_class_name(fg);
-        if crate::win32::failsafe::is_native_taskbar_class(&cls) {
-            return;
-        }
-        let exe = process_image_path(pid);
-        if is_shell_overlay_host_exe(exe.as_deref()) {
+        let exe = if pid != 0 && pid != self.our_pid {
+            process_image_path(pid)
+        } else {
+            None
+        };
+        if !should_record_last_non_aurabar_foreground(
+            fg.0 as isize,
+            pid,
+            self.our_pid,
+            &cls,
+            exe.as_deref(),
+        ) {
             return;
         }
         self.last_non_aurabar_fg_hwnd_raw = fg.0 as isize;
@@ -829,5 +861,60 @@ mod tests {
             "class:notepad"
         );
         assert_eq!(normalize_app_id(Some("   "), "", 99), "hwnd:99");
+    }
+
+    #[test]
+    fn last_non_aurabar_foreground_filter_rejects_tray_popups_and_aurabar() {
+        let our_pid = 4242;
+        for cls in [
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "TopLevelWindowForOverflowXamlIsland",
+            "NotifyIconOverflowWindow",
+            "#32768",
+            "Xaml_WindowedPopupClass",
+            "tooltips_class32",
+            "Progman",
+            "WorkerW",
+            "AuraBarSegmentWindow",
+            "AuraBarPopupMenuWindow",
+            "AuraBarOverflowGridWindow",
+        ] {
+            assert!(
+                !should_record_last_non_aurabar_foreground(
+                    0x5000,
+                    1234,
+                    our_pid,
+                    cls,
+                    Some("C:\\Windows\\explorer.exe"),
+                ),
+                "class {cls} must never overwrite last_non_aurabar_foreground"
+            );
+        }
+
+        // Own PID and null HWND are rejected.
+        assert!(!should_record_last_non_aurabar_foreground(
+            0x5001,
+            our_pid,
+            our_pid,
+            "Notepad",
+            Some("C:\\Program Files\\AuraBar\\aurabar.exe"),
+        ));
+        assert!(!should_record_last_non_aurabar_foreground(
+            0,
+            1234,
+            our_pid,
+            "Notepad",
+            Some("C:\\Windows\\System32\\notepad.exe"),
+        ));
+
+        // Normal user app foreground updates last_non_aurabar_foreground.
+        assert!(should_record_last_non_aurabar_foreground(
+            0x6001,
+            5555,
+            our_pid,
+            "Notepad",
+            Some("C:\\Windows\\System32\\notepad.exe"),
+        ));
     }
 }
