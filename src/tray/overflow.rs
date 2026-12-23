@@ -372,21 +372,73 @@ pub struct OverflowScanResult {
 pub const OVERFLOW_RMB_HYDRATE_RETRY_DELAY_MS: u32 = 30;
 /// Maximum hydration poll attempts (`6 × 30ms = 180ms`) before falling back on cached geometry.
 pub const OVERFLOW_RMB_HYDRATE_MAX_ATTEMPTS: u8 = 6;
-/// Non-blocking settle pause (`30ms`) after `SetWindowPos` so XAML `InputSite` updates
+/// Non-blocking settle pause (`20ms`) after `SetWindowPos` so XAML `InputSite` updates
 /// hit-test geometry before Phase 2a pointer wake.
-pub const OVERFLOW_RMB_SETTLE_DELAY_MS: u32 = 30;
-/// Non-blocking pause (`25ms`) after Phase 2a pointer micro-move (`PointerEntered` / hover)
+pub const OVERFLOW_RMB_SETTLE_DELAY_MS: u32 = 20;
+/// Non-blocking pause (`15ms`) after Phase 2a pointer micro-move (`PointerEntered` / hover)
 /// before Phase 2b `MOUSEEVENTF_RIGHTDOWN`.
-pub const OVERFLOW_RMB_POINTER_WAKE_DELAY_MS: u32 = 25;
-/// Non-blocking pause (`25ms`) between Phase 2b `MOUSEEVENTF_RIGHTDOWN` and Phase 2c
+pub const OVERFLOW_RMB_POINTER_WAKE_DELAY_MS: u32 = 15;
+/// Non-blocking pause (`20ms`) between Phase 2b `MOUSEEVENTF_RIGHTDOWN` and Phase 2c
 /// `MOUSEEVENTF_RIGHTUP` so XAML/CEF/Electron/Qt handlers see a real button press duration.
-pub const OVERFLOW_RMB_RIGHT_HOLD_DELAY_MS: u32 = 25;
+pub const OVERFLOW_RMB_RIGHT_HOLD_DELAY_MS: u32 = 20;
+/// Minimum elapsed time (`120ms` after `RIGHTUP`) required before a non-Win32 visible foreign
+/// popup/foreground window may trigger early Phase 3 donor cleanup.
+pub const OVERFLOW_EARLY_CLEANUP_MIN_POPUP_MS: u64 = 120;
 /// Delayed donor cleanup interval (`350ms` after `RIGHTUP`) so slower CEF/Electron/Qt apps
 /// (e.g. Lesta Game Center, Antigravity, Opera) finish opening their menu before the donor hides.
 pub const OVERFLOW_DONOR_CLEANUP_DELAY_MS: u32 = 350;
 /// Failsafe guard timeout (`1200ms` measured strictly from Phase 2c `RIGHTUP`) to auto-reset a
 /// stuck `overflow_context_menu_active` flag and release `ShynessStateMachine` lock if no menu opens.
 pub const OVERFLOW_MENU_GUARD_TIMEOUT_MS: u32 = 1200;
+
+/// Signal indicating an external context menu appeared after Phase 2c `MOUSEEVENTF_RIGHTUP`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalMenuSignal {
+    /// Real Win32 `EVENT_SYSTEM_MENUPOPUPSTART` — safe for immediate early donor cleanup.
+    Win32MenuPopupStart,
+    /// Non-Win32 custom popup/foreground window (Qt/CEF/Electron/360) — may trigger early
+    /// donor cleanup ONLY after `OVERFLOW_EARLY_CLEANUP_MIN_POPUP_MS` (`120ms`) since `RIGHTUP`,
+    /// and ONLY when it is a real visible foreign app window (not `0x0`, not `explorer.exe`,
+    /// not `AuraBar`).
+    ForeignPopupWindow {
+        hwnd_raw: isize,
+        is_visible: bool,
+        is_explorer: bool,
+        is_aurabar: bool,
+    },
+}
+
+impl ExternalMenuSignal {
+    /// Returns `true` when this signal represents a genuine non-Win32 visible foreign app popup.
+    pub fn is_valid_foreign_popup(self) -> bool {
+        matches!(
+            self,
+            Self::ForeignPopupWindow {
+                hwnd_raw,
+                is_visible: true,
+                is_explorer: false,
+                is_aurabar: false,
+            } if hwnd_raw != 0
+        )
+    }
+}
+
+/// Pure guard deciding whether Phase 3 donor cleanup may run early before the `350ms` timer:
+/// 1. `EVENT_SYSTEM_MENUPOPUPSTART` (`Win32MenuPopupStart`) -> ALWAYS allowed immediately.
+/// 2. Non-Win32 foreign popup/window -> ONLY allowed after `>= 120ms` since `RIGHTUP` AND when
+///    the window is non-null, visible, not `explorer.exe`, and not `AuraBar`.
+pub fn should_trigger_early_donor_cleanup(
+    signal: ExternalMenuSignal,
+    elapsed_since_right_up_ms: u64,
+) -> bool {
+    match signal {
+        ExternalMenuSignal::Win32MenuPopupStart => true,
+        ExternalMenuSignal::ForeignPopupWindow { .. } => {
+            signal.is_valid_foreign_popup()
+                && elapsed_since_right_up_ms >= OVERFLOW_EARLY_CLEANUP_MIN_POPUP_MS
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RmbDonorKind {
@@ -441,11 +493,13 @@ pub enum RmbDispatchPhase {
         menu_started_early: bool,
     },
     /// Phase 2c completed (`MOUSEEVENTF_RIGHTUP` sent, click-through released); waiting up to
-    /// `350ms` before hiding/restoring donor (cancelled early on `MenuPopupStarted`).
+    /// `350ms` before hiding/restoring donor (cancelled early on `Win32MenuPopupStart`, or after
+    /// `120ms` on a verified visible non-explorer/non-AuraBar foreign popup).
     CleanupDelay {
         donor_kind: RmbDonorKind,
         restore_cursor: Option<(i32, i32)>,
         right_up_at_ms: u64,
+        foreign_menu_observed: bool,
     },
     /// Phase 3b: donor cleanup completed; still waiting up to `1200ms` (from `RIGHTUP`) before
     /// auto-resetting `overflow_context_menu_active`.
@@ -498,7 +552,10 @@ pub enum RmbDispatchEvent {
         now_ms: u64,
     },
     StageTimerFired,
-    MenuPopupStarted,
+    MenuPopupStarted {
+        signal: ExternalMenuSignal,
+        now_ms: u64,
+    },
     CleanupTimerFired {
         now_ms: u64,
     },
@@ -844,6 +901,7 @@ impl RmbDispatchFsm {
                         donor_kind,
                         restore_cursor,
                         right_up_at_ms: now_ms,
+                        foreign_menu_observed: false,
                     };
                     actions.push(RmbDispatchAction::ArmCleanupTimer {
                         delay_ms: OVERFLOW_DONOR_CLEANUP_DELAY_MS,
@@ -865,32 +923,48 @@ impl RmbDispatchFsm {
                     delay_ms: OVERFLOW_MENU_GUARD_TIMEOUT_MS,
                 });
             }
-            RmbDispatchEvent::MenuPopupStarted => match self.phase {
+            RmbDispatchEvent::MenuPopupStarted { signal, now_ms } => match self.phase {
                 RmbDispatchPhase::RightDown {
                     ref mut menu_started_early,
                     ..
                 } => {
-                    // Still finish sending RIGHTUP so the button isn't stuck down, then clean up early.
-                    *menu_started_early = true;
+                    // Only a real Win32 MENUPOPUPSTART arriving during RightDown qualifies for
+                    // immediate cleanup once RIGHTUP finishes; ignore transient foreground/show noise.
+                    if signal == ExternalMenuSignal::Win32MenuPopupStart {
+                        *menu_started_early = true;
+                    }
                 }
                 RmbDispatchPhase::CleanupDelay {
                     donor_kind,
                     restore_cursor,
-                    ..
+                    right_up_at_ms,
+                    ref mut foreign_menu_observed,
                 } => {
-                    self.phase = RmbDispatchPhase::Idle;
-                    actions.push(RmbDispatchAction::CancelCleanupTimer);
-                    actions.push(RmbDispatchAction::CancelMenuGuardTimer);
-                    // Menu already opened: MUST NOT send WA_INACTIVE to the donor.
-                    actions.push(RmbDispatchAction::CleanupDonor {
-                        donor_kind,
-                        restore_cursor,
-                        send_inactive: false,
-                    });
+                    let elapsed = now_ms.saturating_sub(right_up_at_ms);
+                    if should_trigger_early_donor_cleanup(signal, elapsed) {
+                        self.phase = RmbDispatchPhase::Idle;
+                        actions.push(RmbDispatchAction::CancelCleanupTimer);
+                        actions.push(RmbDispatchAction::CancelMenuGuardTimer);
+                        // Menu already opened: MUST NOT send WA_INACTIVE to the donor.
+                        actions.push(RmbDispatchAction::CleanupDonor {
+                            donor_kind,
+                            restore_cursor,
+                            send_inactive: false,
+                        });
+                    } else if signal.is_valid_foreign_popup() {
+                        // Valid custom popup appeared before 120ms: keep waiting for the 350ms
+                        // donor timer, but remember the menu opened so we clean up cleanly with
+                        // send_inactive = false and disarm the 1200ms guard when it fires.
+                        *foreign_menu_observed = true;
+                    }
                 }
                 RmbDispatchPhase::AwaitingMenuGuard { .. } => {
-                    self.phase = RmbDispatchPhase::Idle;
-                    actions.push(RmbDispatchAction::CancelMenuGuardTimer);
+                    if signal == ExternalMenuSignal::Win32MenuPopupStart
+                        || signal.is_valid_foreign_popup()
+                    {
+                        self.phase = RmbDispatchPhase::Idle;
+                        actions.push(RmbDispatchAction::CancelMenuGuardTimer);
+                    }
                 }
                 // Ignore spurious events arriving before RIGHTDOWN.
                 RmbDispatchPhase::Idle
@@ -903,6 +977,7 @@ impl RmbDispatchFsm {
                     donor_kind,
                     restore_cursor,
                     right_up_at_ms,
+                    foreign_menu_observed,
                 } = self.phase
                 {
                     let elapsed = now_ms.saturating_sub(right_up_at_ms);
@@ -910,6 +985,15 @@ impl RmbDispatchFsm {
                         let remaining = (OVERFLOW_DONOR_CLEANUP_DELAY_MS as u64 - elapsed) as u32;
                         actions.push(RmbDispatchAction::ArmCleanupTimer {
                             delay_ms: remaining.max(1),
+                        });
+                    } else if foreign_menu_observed {
+                        self.phase = RmbDispatchPhase::Idle;
+                        actions.push(RmbDispatchAction::CancelCleanupTimer);
+                        actions.push(RmbDispatchAction::CancelMenuGuardTimer);
+                        actions.push(RmbDispatchAction::CleanupDonor {
+                            donor_kind,
+                            restore_cursor,
+                            send_inactive: false,
                         });
                     } else {
                         self.phase = RmbDispatchPhase::AwaitingMenuGuard { right_up_at_ms };
@@ -942,6 +1026,7 @@ impl RmbDispatchFsm {
                     donor_kind,
                     restore_cursor,
                     right_up_at_ms,
+                    foreign_menu_observed,
                 } => {
                     let elapsed = now_ms.saturating_sub(right_up_at_ms);
                     if elapsed < OVERFLOW_MENU_GUARD_TIMEOUT_MS as u64 {
@@ -956,9 +1041,11 @@ impl RmbDispatchFsm {
                         actions.push(RmbDispatchAction::CleanupDonor {
                             donor_kind,
                             restore_cursor,
-                            send_inactive: true,
+                            send_inactive: !foreign_menu_observed,
                         });
-                        actions.push(RmbDispatchAction::ResetStuckContextMenu);
+                        if !foreign_menu_observed {
+                            actions.push(RmbDispatchAction::ResetStuckContextMenu);
+                        }
                     }
                 }
                 _ => {
@@ -6104,9 +6191,10 @@ mod tests {
     fn rmb_dispatch_fsm_multistep_phases_early_cleanup_and_guard_from_right_up() {
         assert_eq!(OVERFLOW_RMB_HYDRATE_RETRY_DELAY_MS, 30);
         assert_eq!(OVERFLOW_RMB_HYDRATE_MAX_ATTEMPTS, 6);
-        assert_eq!(OVERFLOW_RMB_SETTLE_DELAY_MS, 30);
-        assert_eq!(OVERFLOW_RMB_POINTER_WAKE_DELAY_MS, 25);
-        assert_eq!(OVERFLOW_RMB_RIGHT_HOLD_DELAY_MS, 25);
+        assert_eq!(OVERFLOW_RMB_SETTLE_DELAY_MS, 20);
+        assert_eq!(OVERFLOW_RMB_POINTER_WAKE_DELAY_MS, 15);
+        assert_eq!(OVERFLOW_RMB_RIGHT_HOLD_DELAY_MS, 20);
+        assert_eq!(OVERFLOW_EARLY_CLEANUP_MIN_POPUP_MS, 120);
         assert_eq!(OVERFLOW_DONOR_CLEANUP_DELAY_MS, 350);
         assert_eq!(OVERFLOW_MENU_GUARD_TIMEOUT_MS, 1200);
 
@@ -6128,7 +6216,12 @@ mod tests {
         assert!(fsm.is_click_through_phase());
 
         // Spurious menu event during Phase 1a MUST be ignored.
-        assert!(fsm.handle_event(RmbDispatchEvent::MenuPopupStarted).is_empty());
+        assert!(fsm
+            .handle_event(RmbDispatchEvent::MenuPopupStarted {
+                signal: ExternalMenuSignal::Win32MenuPopupStart,
+                now_ms: 1005,
+            })
+            .is_empty());
 
         // Poll hydration tick #1 (not final).
         let acts = fsm.handle_event(RmbDispatchEvent::StageTimerFired);
@@ -6139,7 +6232,7 @@ mod tests {
             is_final_attempt: false,
         }));
 
-        // Phase 1b: Hydrated live BoundingRectangle found & aligned -> 30ms AlignSettle.
+        // Phase 1b: Hydrated live BoundingRectangle found & aligned -> 20ms AlignSettle.
         let acts = fsm.handle_event(RmbDispatchEvent::DonorAlignedForSettle {
             index: 1,
             cursor_x: 1612,
@@ -6153,7 +6246,12 @@ mod tests {
             delay_ms: OVERFLOW_RMB_SETTLE_DELAY_MS,
         }));
         assert!(fsm.is_click_through_phase());
-        assert!(fsm.handle_event(RmbDispatchEvent::MenuPopupStarted).is_empty());
+        assert!(fsm
+            .handle_event(RmbDispatchEvent::MenuPopupStarted {
+                signal: ExternalMenuSignal::Win32MenuPopupStart,
+                now_ms: 1050,
+            })
+            .is_empty());
 
         // Phase 2a: Settle timer fires -> PointerWake (WindowFromPoint + micro-move).
         let acts = fsm.handle_event(RmbDispatchEvent::StageTimerFired);
@@ -6167,7 +6265,7 @@ mod tests {
             target_point: Some((1612, 956)),
         }));
 
-        // PointerWake completed -> waits 25ms before Phase 2b RightDown.
+        // PointerWake completed -> waits 15ms before Phase 2b RightDown.
         let acts = fsm.handle_event(RmbDispatchEvent::PointerWakeCompleted {
             index: 1,
             cursor_x: 1612,
@@ -6181,7 +6279,12 @@ mod tests {
             delay_ms: OVERFLOW_RMB_POINTER_WAKE_DELAY_MS,
         }));
         assert!(fsm.is_click_through_phase());
-        assert!(fsm.handle_event(RmbDispatchEvent::MenuPopupStarted).is_empty());
+        assert!(fsm
+            .handle_event(RmbDispatchEvent::MenuPopupStarted {
+                signal: ExternalMenuSignal::Win32MenuPopupStart,
+                now_ms: 1080,
+            })
+            .is_empty());
 
         // Phase 2b: PointerWake timer fires -> RightDown.
         let acts = fsm.handle_event(RmbDispatchEvent::StageTimerFired);
@@ -6195,7 +6298,7 @@ mod tests {
             pre_inject_fg_raw: 0x100,
         }));
 
-        // RightDown completed -> waits 25ms before Phase 2c RightUp.
+        // RightDown completed -> waits 20ms before Phase 2c RightUp.
         let acts = fsm.handle_event(RmbDispatchEvent::RightDownCompleted {
             index: 1,
             cursor_x: 1612,
@@ -6270,7 +6373,7 @@ mod tests {
         assert!(acts.contains(&RmbDispatchAction::ResetStuckContextMenu));
         assert!(!fsm.is_active());
 
-        // Early cleanup path: MenuPopupStarted during CleanupDelay cancels both timers and cleans up with send_inactive = false.
+        // Early cleanup path: Win32MenuPopupStart during CleanupDelay cancels both timers immediately (even at +10ms) and cleans up with send_inactive = false.
         let _ = fsm.handle_event(RmbDispatchEvent::DonorAlignedForSettle {
             index: 2,
             cursor_x: 1500,
@@ -6306,7 +6409,10 @@ mod tests {
             restore_cursor: Some((1500, 950)),
             now_ms: 3000,
         });
-        let acts = fsm.handle_event(RmbDispatchEvent::MenuPopupStarted);
+        let acts = fsm.handle_event(RmbDispatchEvent::MenuPopupStarted {
+            signal: ExternalMenuSignal::Win32MenuPopupStart,
+            now_ms: 3010,
+        });
         assert!(acts.contains(&RmbDispatchAction::CancelCleanupTimer));
         assert!(acts.contains(&RmbDispatchAction::CancelMenuGuardTimer));
         assert!(acts.contains(&RmbDispatchAction::CleanupDonor {
@@ -6329,6 +6435,146 @@ mod tests {
         let abort_acts = fsm.handle_event(RmbDispatchEvent::Abort);
         assert!(abort_acts.contains(&RmbDispatchAction::ReleaseStuckRightButton));
         assert!(abort_acts.contains(&RmbDispatchAction::ReleaseClickThrough));
+        assert!(!fsm.is_active());
+    }
+
+    #[test]
+    fn phase3_early_cleanup_ignores_null_explorer_aurabar_and_sub_120ms_foreign_windows() {
+        // 1. Real Win32 MENUPOPUPSTART triggers early cleanup immediately (even at 0ms / 10ms).
+        assert!(should_trigger_early_donor_cleanup(
+            ExternalMenuSignal::Win32MenuPopupStart,
+            0
+        ));
+        assert!(should_trigger_early_donor_cleanup(
+            ExternalMenuSignal::Win32MenuPopupStart,
+            10
+        ));
+
+        // 2. Null HWND (fg_hwnd == 0), invisible hidden message window, explorer.exe, and AuraBar
+        //    MUST NEVER trigger early cleanup regardless of elapsed time.
+        for elapsed in [10u64, 16, 120, 300] {
+            assert!(!should_trigger_early_donor_cleanup(
+                ExternalMenuSignal::ForeignPopupWindow {
+                    hwnd_raw: 0,
+                    is_visible: true,
+                    is_explorer: false,
+                    is_aurabar: false,
+                },
+                elapsed
+            ));
+            assert!(!should_trigger_early_donor_cleanup(
+                ExternalMenuSignal::ForeignPopupWindow {
+                    hwnd_raw: 0x3027E,
+                    is_visible: true,
+                    is_explorer: true,
+                    is_aurabar: false,
+                },
+                elapsed
+            ));
+            assert!(!should_trigger_early_donor_cleanup(
+                ExternalMenuSignal::ForeignPopupWindow {
+                    hwnd_raw: 0x69F051E,
+                    is_visible: true,
+                    is_explorer: false,
+                    is_aurabar: true,
+                },
+                elapsed
+            ));
+            assert!(!should_trigger_early_donor_cleanup(
+                ExternalMenuSignal::ForeignPopupWindow {
+                    hwnd_raw: 0x7777,
+                    is_visible: false,
+                    is_explorer: false,
+                    is_aurabar: false,
+                },
+                elapsed
+            ));
+        }
+
+        // 3. Valid visible foreign popup window (e.g. Qt/CEF/360) is BLOCKED in the first 119ms
+        //    after RIGHTUP and ALLOWED at >= 120ms.
+        let valid_foreign = ExternalMenuSignal::ForeignPopupWindow {
+            hwnd_raw: 0xABCD,
+            is_visible: true,
+            is_explorer: false,
+            is_aurabar: false,
+        };
+        assert!(!should_trigger_early_donor_cleanup(valid_foreign, 10));
+        assert!(!should_trigger_early_donor_cleanup(valid_foreign, 16));
+        assert!(!should_trigger_early_donor_cleanup(valid_foreign, 119));
+        assert!(should_trigger_early_donor_cleanup(valid_foreign, 120));
+        assert!(should_trigger_early_donor_cleanup(valid_foreign, 200));
+
+        // 4. End-to-end FSM check: fg_hwnd=0 and explorer.exe at +10ms/+16ms DO NOT hide donor,
+        //    and a valid foreign popup at +40ms waits until either >=120ms or the 350ms timer
+        //    (cleaning up cleanly with send_inactive=false without triggering the 1200ms guard).
+        let mut fsm = RmbDispatchFsm::new();
+        let _ = fsm.handle_event(RmbDispatchEvent::RightUpCompleted {
+            donor_kind: RmbDonorKind::Overflow,
+            restore_cursor: None,
+            now_ms: 1000,
+        });
+        assert!(fsm
+            .handle_event(RmbDispatchEvent::MenuPopupStarted {
+                signal: ExternalMenuSignal::ForeignPopupWindow {
+                    hwnd_raw: 0,
+                    is_visible: true,
+                    is_explorer: false,
+                    is_aurabar: false,
+                },
+                now_ms: 1010,
+            })
+            .is_empty());
+        assert!(fsm
+            .handle_event(RmbDispatchEvent::MenuPopupStarted {
+                signal: ExternalMenuSignal::ForeignPopupWindow {
+                    hwnd_raw: 0x3027E,
+                    is_visible: true,
+                    is_explorer: true,
+                    is_aurabar: false,
+                },
+                now_ms: 1016,
+            })
+            .is_empty());
+        assert!(fsm.is_donor_busy());
+
+        // Valid foreign popup at +40ms does NOT hide donor early, but records menu observation.
+        assert!(fsm
+            .handle_event(RmbDispatchEvent::MenuPopupStarted {
+                signal: valid_foreign,
+                now_ms: 1040,
+            })
+            .is_empty());
+        assert!(fsm.is_donor_busy());
+
+        // When 350ms timer fires at t=1350ms, donor cleans up with send_inactive=false & guard cancelled.
+        let acts = fsm.handle_event(RmbDispatchEvent::CleanupTimerFired { now_ms: 1350 });
+        assert!(acts.contains(&RmbDispatchAction::CancelCleanupTimer));
+        assert!(acts.contains(&RmbDispatchAction::CancelMenuGuardTimer));
+        assert!(acts.contains(&RmbDispatchAction::CleanupDonor {
+            donor_kind: RmbDonorKind::Overflow,
+            restore_cursor: None,
+            send_inactive: false,
+        }));
+        assert!(!fsm.is_active());
+
+        // Valid foreign popup arriving at +125ms triggers immediate early cleanup with send_inactive=false.
+        let _ = fsm.handle_event(RmbDispatchEvent::RightUpCompleted {
+            donor_kind: RmbDonorKind::Overflow,
+            restore_cursor: None,
+            now_ms: 2000,
+        });
+        let acts = fsm.handle_event(RmbDispatchEvent::MenuPopupStarted {
+            signal: valid_foreign,
+            now_ms: 2125,
+        });
+        assert!(acts.contains(&RmbDispatchAction::CancelCleanupTimer));
+        assert!(acts.contains(&RmbDispatchAction::CancelMenuGuardTimer));
+        assert!(acts.contains(&RmbDispatchAction::CleanupDonor {
+            donor_kind: RmbDonorKind::Overflow,
+            restore_cursor: None,
+            send_inactive: false,
+        }));
         assert!(!fsm.is_active());
     }
 

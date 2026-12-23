@@ -52,8 +52,9 @@ use crate::render::RenderContext;
 use crate::settings_ui::is_settings_available;
 use crate::shyness::occlusion::{
     evaluate_monitors_occlusion_with_hints_and_pending, find_shell_overlay_window,
-    reposition_shell_overlay_window_aligned, ActiveShellOverlay, MonitorOcclusionTarget,
-    OcclusionEvaluation, OverlayHorizontalAlign, ShellOverlayKind, ShellOverlayWindowInfo,
+    reposition_shell_overlay_window_aligned, set_overflow_donor_probe_active, ActiveShellOverlay,
+    MonitorOcclusionTarget, OcclusionEvaluation, OverlayHorizontalAlign, ShellOverlayKind,
+    ShellOverlayWindowInfo,
 };
 use crate::shyness::trigger::{EdgeTriggerWindow, TriggerUiEvent};
 use crate::shyness::{
@@ -76,9 +77,9 @@ use crate::tray::overflow::{
     dismiss_explorer_tooltips, dismiss_native_overflow, is_native_overflow_visible,
     log_tray_donor_states, prepare_all_overflow_donors_invisibly, probe_overflow_window_status,
     restore_all_overflow_donors_visible_for_native, send_synthetic_right_up,
-    should_invoke_chevron_to_open, should_retry_partial_overflow_hydration, PendingOverflowAnchor,
-    RightClickDispatchOutcome, RmbDispatchAction, RmbDispatchEvent, RmbDispatchFsm,
-    RmbDispatchPhase, RmbDonorKind, SnapshotCommitDecision, TrayIconSource,
+    should_invoke_chevron_to_open, should_retry_partial_overflow_hydration, ExternalMenuSignal,
+    PendingOverflowAnchor, RightClickDispatchOutcome, RmbDispatchAction, RmbDispatchEvent,
+    RmbDispatchFsm, RmbDispatchPhase, RmbDonorKind, SnapshotCommitDecision, TrayIconSource,
     OVERFLOW_RMB_HYDRATE_MAX_ATTEMPTS, OVERFLOW_RMB_HYDRATE_RETRY_DELAY_MS,
 };
 use crate::tray::overflow_popup::{
@@ -1285,6 +1286,37 @@ impl TaskbarManager {
         self.rmb_epoch.elapsed().as_millis() as u64
     }
 
+    /// Returns `true` while AuraBar is internally waking `0x3027E` (`TopLevelWindowForOverflowXamlIsland`)
+    /// to collect icons (`AwaitPopulation`) or dispatch RMB Phases 1–3 (`is_donor_busy`).
+    pub fn is_overflow_donor_probe_active(&self) -> bool {
+        matches!(
+            self.pending_overflow,
+            Some(PendingOverflowState {
+                phase: PendingOverflowPhase::AwaitPopulation { .. },
+                ..
+            })
+        ) || self.rmb_fsm.is_donor_busy()
+            || is_overflow_donor_active()
+    }
+
+    fn sync_overflow_donor_probe_flag(&self) {
+        set_overflow_donor_probe_active(self.is_overflow_donor_probe_active());
+    }
+
+    /// Lightweight re-suppression of `0x3027E` during internal probing without running `EnumWindows`.
+    pub fn maintain_overflow_donor_suppression_if_probing(&self) {
+        if matches!(
+            self.pending_overflow,
+            Some(PendingOverflowState {
+                phase: PendingOverflowPhase::AwaitPopulation { .. },
+                ..
+            })
+        ) || self.rmb_fsm.is_preparing_overflow_donor()
+        {
+            prepare_all_overflow_donors_invisibly(self.rmb_fsm.is_preparing_overflow_donor());
+        }
+    }
+
     fn sync_overflow_wake_guard(&mut self) {
         let should_guard = (is_shell_tray_wake_active()
             || is_shell_tray_hit_test_active()
@@ -1590,6 +1622,7 @@ impl TaskbarManager {
         self.native_overflow_lowering_active = false;
         self.overflow_was_open_on_press = false;
         self.overflow_wake_guard_active = false;
+        set_overflow_donor_probe_active(false);
         for tb in &mut self.monitors {
             tb.kill_timers(self.coordinator_hwnd);
         }
@@ -1950,6 +1983,7 @@ impl TaskbarManager {
             }
         }
         self.sync_overflow_wake_guard();
+        self.sync_overflow_donor_probe_flag();
     }
 
     fn apply_rmb_dispatch_outcome(
@@ -2090,6 +2124,7 @@ impl TaskbarManager {
             }
         }
         self.sync_overflow_wake_guard();
+        self.sync_overflow_donor_probe_flag();
     }
 
     /// Starts the non-blocking multi-step targeted right-click on a cached overflow icon entry.
@@ -2097,6 +2132,7 @@ impl TaskbarManager {
         self.cancel_tooltip();
         self.finish_overflow_donor_cleanup();
         self.rmb_started_at = Some(Instant::now());
+        set_overflow_donor_probe_active(true);
         // Keep the overflow grid visible with temporary WS_EX_TRANSPARENT + HWND_NOTOPMOST
         // during Phases 1-2; for MainTray also add WS_EX_TRANSPARENT + HWND_NOTOPMOST on the
         // right segment so Shell_TrayWnd receives hits cleanly (including under uiAccess).
@@ -2112,13 +2148,15 @@ impl TaskbarManager {
         self.apply_rmb_dispatch_outcome(index, cursor_x, cursor_y, outcome);
     }
 
-    /// Called when an external context menu genuinely opened (`EVENT_SYSTEM_MENUPOPUPSTART` or
-    /// verified new external popup/foreground after Phase 2c `RIGHTUP`): cancels the `350ms`
-    /// cleanup timer early with `send_inactive = false` and disarms the `1200ms` menu guard.
-    pub fn on_overflow_external_menu_started(&mut self) {
+    /// Called when an external context menu opened (`EVENT_SYSTEM_MENUPOPUPSTART` or a verified
+    /// visible foreign popup/foreground after Phase 2c `RIGHTUP`): forwards the typed signal to
+    /// `RmbDispatchFsm` so Win32 menus trigger immediate early cleanup while custom popups respect
+    /// the `120ms` Phase 3 guard.
+    pub fn on_overflow_external_menu_started(&mut self, signal: ExternalMenuSignal) {
+        let now_ms = self.rmb_now_ms();
         let actions = self
             .rmb_fsm
-            .handle_event(RmbDispatchEvent::MenuPopupStarted);
+            .handle_event(RmbDispatchEvent::MenuPopupStarted { signal, now_ms });
         self.execute_rmb_actions(actions);
     }
 
@@ -2141,6 +2179,7 @@ impl TaskbarManager {
             log_tray_donor_states("rmb_after_defensive");
         }
         self.sync_overflow_wake_guard();
+        self.sync_overflow_donor_probe_flag();
     }
 
     pub fn mark_fallback_overflow_closed(&mut self, hmonitor_raw: isize) {
@@ -2606,6 +2645,7 @@ impl TaskbarManager {
                 },
             });
             self.arm_overflow_verify_timer(OVERFLOW_POPULATE_RETRY_DELAY_MS);
+            self.sync_overflow_donor_probe_flag();
             return None;
         }
 
@@ -2615,6 +2655,7 @@ impl TaskbarManager {
         self.pending_overflow = None;
         self.extra_locked_hmonitor_raw = None;
         self.sync_overflow_wake_guard();
+        self.sync_overflow_donor_probe_flag();
         debug!(
             overflow_count = scan.overflow_count,
             main_tray_count = scan.main_tray_count,
@@ -3276,6 +3317,7 @@ impl TaskbarManager {
                                 return None;
                             }
 
+                            set_overflow_donor_probe_active(true);
                             let _ = wake_shell_tray_invisibly();
                             prepare_all_overflow_donors_invisibly(false);
                             let ov_status = probe_overflow_window_status();
@@ -3303,6 +3345,7 @@ impl TaskbarManager {
                                 });
                                 self.arm_overflow_verify_timer(OVERFLOW_POPULATE_RETRY_DELAY_MS);
                                 self.sync_overflow_wake_guard();
+                                self.sync_overflow_donor_probe_flag();
                                 return None;
                             }
                             // Chevron unreachable: try immediate scan with zero retry if overflow absent.
@@ -3937,6 +3980,7 @@ impl Drop for TaskbarManager {
         self.finish_overflow_donor_cleanup();
         dismiss_and_hide_all_overflow_donors();
         sleep_shell_tray_after_overflow_wake();
+        set_overflow_donor_probe_active(false);
     }
 }
 

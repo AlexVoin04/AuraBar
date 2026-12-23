@@ -319,8 +319,10 @@ unsafe fn present_popup_outside_borrow(
                             .taskbar_manager
                             .set_overflow_context_menu_active(active);
                     }
-                    OverflowGridAction::ExternalMenuStarted => {
-                        state.taskbar_manager.on_overflow_external_menu_started();
+                    OverflowGridAction::ExternalMenuStarted(signal) => {
+                        state
+                            .taskbar_manager
+                            .on_overflow_external_menu_started(signal);
                     }
                 }
             }
@@ -639,7 +641,22 @@ unsafe extern "system" fn coordinator_wnd_proc(
                             .taskbar_manager
                             .sync_launcher_visibility_from_query(queried);
                     }
-                    if delta.needs_occlusion_check {
+                    if state.taskbar_manager.is_overflow_donor_probe_active() {
+                        state
+                            .taskbar_manager
+                            .maintain_overflow_donor_suppression_if_probing();
+                        // Suppress immediate EnumWindows occlusion storms while AuraBar internally
+                        // wakes/moves/hides 0x3027E during icon collection or RMB Phases 1-3.
+                        if delta.needs_occlusion_check && !state.occlusion_debounce_armed {
+                            let _ = SetTimer(
+                                Some(hwnd),
+                                TIMER_OCCLUSION_DEBOUNCE,
+                                OCCLUSION_DEBOUNCE_MS,
+                                None,
+                            );
+                            state.occlusion_debounce_armed = true;
+                        }
+                    } else if delta.needs_occlusion_check {
                         if delta.location_only {
                             if !state.occlusion_debounce_armed {
                                 let _ = SetTimer(
@@ -743,16 +760,26 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         if timer_id == TIMER_OCCLUSION_DEBOUNCE {
                             let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION_DEBOUNCE);
                             state.occlusion_debounce_armed = false;
-                            if let Some(cached) = state
-                                .app_visibility
-                                .as_ref()
-                                .and_then(AppVisibilityMonitor::cached_launcher_visible)
-                            {
-                                state
-                                    .taskbar_manager
-                                    .sync_launcher_visibility_from_query(Some(cached));
+                            if state.taskbar_manager.is_overflow_donor_probe_active() {
+                                let _ = SetTimer(
+                                    Some(hwnd),
+                                    TIMER_OCCLUSION_DEBOUNCE,
+                                    OCCLUSION_DEBOUNCE_MS,
+                                    None,
+                                );
+                                state.occlusion_debounce_armed = true;
+                            } else {
+                                if let Some(cached) = state
+                                    .app_visibility
+                                    .as_ref()
+                                    .and_then(AppVisibilityMonitor::cached_launcher_visible)
+                                {
+                                    state
+                                        .taskbar_manager
+                                        .sync_launcher_visibility_from_query(Some(cached));
+                                }
+                                state.taskbar_manager.evaluate_occlusions();
                             }
-                            state.taskbar_manager.evaluate_occlusions();
                             None
                         } else if timer_id == TIMER_WORK_AREA_REAPPLY {
                             let _ = KillTimer(Some(hwnd), TIMER_WORK_AREA_REAPPLY);
