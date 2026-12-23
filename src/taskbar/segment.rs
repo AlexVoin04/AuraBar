@@ -18,11 +18,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetMessageExtraInfo,
     GetWindowLongPtrW, IsWindow, LoadCursorW, PostMessageW, RegisterClassExW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_CAPTURECHANGED,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::config::{AppearanceConfig, SizePreset};
@@ -154,11 +155,22 @@ struct SegmentState {
     mouse_tracking: bool,
 }
 
+/// Pure helper toggling only `WS_EX_TRANSPARENT` on a segment's extended window style
+/// (never touches `WS_EX_LAYERED`, preserving DWM Acrylic rendering).
+pub fn apply_click_through_ex_style(cur_ex: isize, enabled: bool) -> isize {
+    if enabled {
+        cur_ex | (WS_EX_TRANSPARENT.0 as isize)
+    } else {
+        cur_ex & !(WS_EX_TRANSPARENT.0 as isize)
+    }
+}
+
 /// Independent floating Win32 HWND representing one AuraBar segment pill.
 pub struct SegmentWindow {
     hwnd: HWND,
     rect: RectPx,
     visible: bool,
+    click_through: bool,
 }
 
 impl SegmentWindow {
@@ -235,6 +247,7 @@ impl SegmentWindow {
             hwnd,
             rect,
             visible: true,
+            click_through: false,
         };
         window.invalidate();
         window.show();
@@ -535,6 +548,48 @@ impl SegmentWindow {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
+        }
+    }
+
+    /// Temporarily toggles `WS_EX_TRANSPARENT` on this segment (and lowers to `HWND_NOTOPMOST`
+    /// while enabled) so Phases 1–2 `MainTray` RMB clicks pass cleanly to `Shell_TrayWnd` even
+    /// under `uiAccess="true"` / `ZBID_UIACCESS`, without hiding the segment.
+    pub fn set_click_through(&mut self, enabled: bool) {
+        if self.click_through == enabled {
+            return;
+        }
+        self.click_through = enabled;
+        if !self.visible || self.hwnd.is_invalid() || !unsafe { IsWindow(Some(self.hwnd)).as_bool() }
+        {
+            return;
+        }
+        unsafe {
+            let cur_ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let next_ex = apply_click_through_ex_style(cur_ex, enabled);
+            if next_ex != cur_ex {
+                let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next_ex);
+            }
+            if enabled {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            } else {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                );
+            }
         }
     }
 
@@ -1045,5 +1100,21 @@ unsafe extern "system" fn segment_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_click_through_toggles_only_ws_ex_transparent() {
+        let base = (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0) as isize;
+        let enabled = apply_click_through_ex_style(base, true);
+        assert_ne!((enabled as u32) & WS_EX_TRANSPARENT.0, 0);
+        assert_eq!(enabled & !(WS_EX_TRANSPARENT.0 as isize), base);
+        let disabled = apply_click_through_ex_style(enabled, false);
+        assert_eq!((disabled as u32) & WS_EX_TRANSPARENT.0, 0);
+        assert_eq!(disabled, base);
     }
 }

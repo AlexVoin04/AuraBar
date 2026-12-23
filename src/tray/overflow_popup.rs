@@ -35,7 +35,7 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+    TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
@@ -45,13 +45,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND,
     EVENT_SYSTEM_MENUPOPUPSTART, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, MSG, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN,
-    WM_NCRBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    HWND_TOPMOST, IDC_ARROW, MSG, OBJID_WINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_TIMER, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::config::{AppearanceConfig, BackdropMode, ColorRgba};
@@ -63,7 +62,8 @@ use crate::win32::dpi::{dip_to_px, dpi_to_scale, px_to_dip};
 use crate::win32::dwm::apply_segment_backdrop;
 use crate::win32::monitor::RectPx;
 use crate::win32::window_util::{
-    force_foreground_window, is_window_cloaked, window_class_name, window_process_id,
+    force_foreground_window, is_window_cloaked, send_escape_key, window_class_name,
+    window_process_id,
 };
 use crate::win32::AURABAR_SYNTHETIC_INPUT_TAG;
 
@@ -83,7 +83,11 @@ const TIMER_OVERFLOW_TOOLTIP: usize = 1;
 const OVERFLOW_TOOLTIP_DELAY_MS: u32 = 280;
 const TIMER_CONTEXT_MENU_WATCHDOG: usize = 2;
 const CONTEXT_MENU_WATCHDOG_MS: u32 = 120;
-pub const AWAITING_MENU_TIMEOUT_MS: u64 = 800;
+const TIMER_CONTEXT_MENU_SWITCH: usize = 3;
+/// Non-blocking delay (`50ms`) after sending `VK_ESCAPE` to close an open context menu
+/// before starting Phase 1 for a newly right-clicked tile so two menus never overlap.
+pub const CONTEXT_MENU_SWITCH_DELAY_MS: u32 = 50;
+pub const AWAITING_MENU_TIMEOUT_MS: u64 = 1200;
 const MENU_OPEN_MIN_GRACE_MS: u64 = 200;
 const WM_APP_CTX_MENU_EVENT: u32 = WM_APP + 20;
 const WM_APP_OVERFLOW_GRID_UPDATE: u32 = WM_APP + 21;
@@ -98,10 +102,57 @@ pub enum OverflowGridAction {
         cursor_x: i32,
         cursor_y: i32,
     },
+    AbortPendingRmb,
     ContextMenuModeChanged {
         active: bool,
     },
     ExternalMenuStarted,
+}
+
+/// Pure presentation state of `AuraBarOverflowPopupWindow` and monitor segments across
+/// context-menu phases: the grid stays **visible** (never `SW_HIDE`), uses `WS_EX_TRANSPARENT`
+/// only during Phases 1–2, stays `HWND_NOTOPMOST` until the menu closes, and restores
+/// `HWND_TOPMOST` on segments once the menu ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridWindowPresentation {
+    pub visible: bool,
+    pub click_through: bool,
+    pub grid_topmost: bool,
+    pub segments_topmost: bool,
+}
+
+/// Pure helper computing the grid & segment window state for a given context-menu phase and
+/// whether Phases 1–2 RMB injection (before `MOUSEEVENTF_RIGHTUP`) is currently in progress.
+pub fn compute_grid_window_presentation(
+    phase: ContextMenuPhase,
+    in_rmb_phases_1_2: bool,
+) -> GridWindowPresentation {
+    match phase {
+        ContextMenuPhase::Idle => GridWindowPresentation {
+            visible: true,
+            click_through: false,
+            grid_topmost: true,
+            segments_topmost: true,
+        },
+        ContextMenuPhase::AwaitingMenu { .. }
+        | ContextMenuPhase::MenuOpen { .. }
+        | ContextMenuPhase::SwitchingMenu { .. } => GridWindowPresentation {
+            visible: true,
+            click_through: in_rmb_phases_1_2,
+            grid_topmost: false,
+            segments_topmost: false,
+        },
+    }
+}
+
+/// Pure helper toggling only `WS_EX_TRANSPARENT` on the grid window's extended style
+/// without touching `WS_EX_LAYERED` (so DWM Acrylic stays intact and zero-flicker).
+pub fn apply_grid_click_through_ex_style(cur_ex: isize, enabled: bool) -> isize {
+    if enabled {
+        cur_ex | (WS_EX_TRANSPARENT.0 as isize)
+    } else {
+        cur_ex & !(WS_EX_TRANSPARENT.0 as isize)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -121,6 +172,13 @@ pub enum ContextMenuPhase {
         menu_rect: Option<RectPx>,
         submenu_rect: Option<RectPx>,
     },
+    /// User right-clicked another tile while a context menu was active: sent `VK_ESCAPE` to
+    /// dismiss the old menu and waiting `CONTEXT_MENU_SWITCH_DELAY_MS` (~50ms) before starting
+    /// Phase 1 for `next_tile_idx`.
+    SwitchingMenu {
+        next_tile_idx: usize,
+        entered_at_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +187,10 @@ pub enum ContextMenuEvent {
         tile_idx: usize,
         now_ms: u64,
     },
+    SwitchDelayTimerFired {
+        now_ms: u64,
+    },
+    EmptyGridAreaLeftClick,
     Win32MenuPopupStart {
         menu_hwnd_raw: isize,
         menu_rect: Option<RectPx>,
@@ -136,6 +198,7 @@ pub enum ContextMenuEvent {
     },
     Win32MenuPopupEnd {
         cursor_in_grid: bool,
+        cursor_on_tile: bool,
         cursor_in_menu: bool,
         escape_or_enter_pressed: bool,
         now_ms: u64,
@@ -147,6 +210,7 @@ pub enum ContextMenuEvent {
         is_popup_or_menu_like: bool,
         window_rect: Option<RectPx>,
         cursor_in_grid: bool,
+        cursor_on_tile: bool,
         cursor_in_menu: bool,
         escape_or_enter_pressed: bool,
         now_ms: u64,
@@ -154,6 +218,7 @@ pub enum ContextMenuEvent {
     TrackedPopupClosed {
         hwnd_raw: isize,
         cursor_in_grid: bool,
+        cursor_on_tile: bool,
         cursor_in_menu: bool,
         escape_or_enter_pressed: bool,
         now_ms: u64,
@@ -172,6 +237,7 @@ pub enum ContextMenuEvent {
         tracked_menu_still_visible: bool,
         foreground_is_our_grid: bool,
         cursor_in_grid: bool,
+        cursor_on_tile: bool,
         cursor_in_menu: bool,
         escape_or_enter_pressed: bool,
     },
@@ -181,7 +247,10 @@ pub enum ContextMenuEvent {
 pub enum ContextMenuAction {
     None,
     EnterContextMenuMode,
+    SwitchContextMenu { next_tile_idx: usize },
+    CompleteMenuSwitch { tile_idx: usize },
     ResumeGridOpen,
+    DismissMenuAndCloseGrid,
     CloseGrid,
 }
 
@@ -214,8 +283,8 @@ impl OverflowContextMenuFsm {
         }
     }
 
-    /// Resets the `AwaitingMenu` entry timestamp once Phase 2 `SendInput` has actually executed,
-    /// so the 800ms menu timeout is measured strictly from injection rather than Phase 1 prep.
+    /// Resets the `AwaitingMenu` entry timestamp once Phase 2c `RIGHTUP` has actually executed,
+    /// so the `1200ms` menu timeout is measured strictly from `RIGHTUP` rather than Phase 1 prep.
     pub fn reset_awaiting_timer(&mut self, now_ms: u64) {
         if let ContextMenuPhase::AwaitingMenu { tile_idx, .. } = self.phase {
             self.phase = ContextMenuPhase::AwaitingMenu {
@@ -244,11 +313,12 @@ impl OverflowContextMenuFsm {
     fn finish_menu_action(
         &mut self,
         cursor_in_grid: bool,
+        cursor_on_tile: bool,
         cursor_in_menu: bool,
         escape_or_enter_pressed: bool,
     ) -> ContextMenuAction {
         self.phase = ContextMenuPhase::Idle;
-        if !escape_or_enter_pressed && cursor_in_grid && !cursor_in_menu {
+        if !escape_or_enter_pressed && cursor_in_grid && cursor_on_tile && !cursor_in_menu {
             ContextMenuAction::ResumeGridOpen
         } else {
             ContextMenuAction::CloseGrid
@@ -270,13 +340,47 @@ impl OverflowContextMenuFsm {
                 | ContextMenuEvent::ClickedOutsideOwnWindow => ContextMenuAction::CloseGrid,
                 _ => ContextMenuAction::None,
             },
+            ContextMenuPhase::SwitchingMenu {
+                next_tile_idx,
+                entered_at_ms: _,
+            } => match event {
+                ContextMenuEvent::SwitchDelayTimerFired { now_ms } => {
+                    self.phase = ContextMenuPhase::AwaitingMenu {
+                        tile_idx: next_tile_idx,
+                        entered_at_ms: now_ms,
+                    };
+                    ContextMenuAction::CompleteMenuSwitch {
+                        tile_idx: next_tile_idx,
+                    }
+                }
+                ContextMenuEvent::RightClickTile {
+                    tile_idx: newer_idx,
+                    now_ms,
+                } => {
+                    self.phase = ContextMenuPhase::SwitchingMenu {
+                        next_tile_idx: newer_idx,
+                        entered_at_ms: now_ms,
+                    };
+                    ContextMenuAction::SwitchContextMenu {
+                        next_tile_idx: newer_idx,
+                    }
+                }
+                ContextMenuEvent::EscapePressed
+                | ContextMenuEvent::ClickedOutsideOwnWindow
+                | ContextMenuEvent::EmptyGridAreaLeftClick => {
+                    self.phase = ContextMenuPhase::Idle;
+                    ContextMenuAction::CloseGrid
+                }
+                // Ignore old menu's closing / focus / watchdog events during the 50ms switch window.
+                _ => ContextMenuAction::None,
+            },
             ContextMenuPhase::AwaitingMenu {
                 tile_idx,
                 entered_at_ms,
             } => match event {
-                ContextMenuEvent::WindowDeactivated | ContextMenuEvent::WindowActivated => {
-                    ContextMenuAction::None
-                }
+                ContextMenuEvent::WindowDeactivated
+                | ContextMenuEvent::WindowActivated
+                | ContextMenuEvent::SwitchDelayTimerFired { .. } => ContextMenuAction::None,
                 ContextMenuEvent::Win32MenuPopupStart {
                     menu_hwnd_raw,
                     menu_rect,
@@ -317,11 +421,13 @@ impl OverflowContextMenuFsm {
                 }
                 ContextMenuEvent::Win32MenuPopupEnd {
                     cursor_in_grid,
+                    cursor_on_tile,
                     cursor_in_menu,
                     escape_or_enter_pressed,
                     ..
                 } => self.finish_menu_action(
                     cursor_in_grid,
+                    cursor_on_tile,
                     cursor_in_menu,
                     escape_or_enter_pressed,
                 ),
@@ -339,11 +445,13 @@ impl OverflowContextMenuFsm {
                     tile_idx: new_idx,
                     now_ms,
                 } => {
-                    self.phase = ContextMenuPhase::AwaitingMenu {
-                        tile_idx: new_idx,
+                    self.phase = ContextMenuPhase::SwitchingMenu {
+                        next_tile_idx: new_idx,
                         entered_at_ms: now_ms,
                     };
-                    ContextMenuAction::EnterContextMenuMode
+                    ContextMenuAction::SwitchContextMenu {
+                        next_tile_idx: new_idx,
+                    }
                 }
                 ContextMenuEvent::WatchdogTick {
                     now_ms,
@@ -365,7 +473,12 @@ impl OverflowContextMenuFsm {
                     }
                     ContextMenuAction::None
                 }
-                ContextMenuEvent::EscapePressed | ContextMenuEvent::ClickedOutsideOwnWindow => {
+                ContextMenuEvent::EmptyGridAreaLeftClick
+                | ContextMenuEvent::ClickedOutsideOwnWindow => {
+                    self.phase = ContextMenuPhase::Idle;
+                    ContextMenuAction::DismissMenuAndCloseGrid
+                }
+                ContextMenuEvent::EscapePressed => {
                     self.phase = ContextMenuPhase::Idle;
                     ContextMenuAction::CloseGrid
                 }
@@ -380,9 +493,9 @@ impl OverflowContextMenuFsm {
                 menu_rect,
                 submenu_rect,
             } => match event {
-                ContextMenuEvent::WindowDeactivated | ContextMenuEvent::WindowActivated => {
-                    ContextMenuAction::None
-                }
+                ContextMenuEvent::WindowDeactivated
+                | ContextMenuEvent::WindowActivated
+                | ContextMenuEvent::SwitchDelayTimerFired { .. } => ContextMenuAction::None,
                 ContextMenuEvent::Win32MenuPopupStart {
                     menu_hwnd_raw: new_hwnd,
                     menu_rect: new_rect,
@@ -411,6 +524,7 @@ impl OverflowContextMenuFsm {
                 }
                 ContextMenuEvent::Win32MenuPopupEnd {
                     cursor_in_grid,
+                    cursor_on_tile,
                     cursor_in_menu,
                     escape_or_enter_pressed,
                     ..
@@ -430,6 +544,7 @@ impl OverflowContextMenuFsm {
                     }
                     self.finish_menu_action(
                         cursor_in_grid,
+                        cursor_on_tile,
                         cursor_in_menu,
                         escape_or_enter_pressed,
                     )
@@ -437,6 +552,7 @@ impl OverflowContextMenuFsm {
                 ContextMenuEvent::TrackedPopupClosed {
                     hwnd_raw,
                     cursor_in_grid,
+                    cursor_on_tile,
                     cursor_in_menu,
                     escape_or_enter_pressed,
                     ..
@@ -444,6 +560,7 @@ impl OverflowContextMenuFsm {
                     if !saw_win32_menu_start && hwnd_raw != 0 && hwnd_raw == menu_hwnd_raw {
                         self.finish_menu_action(
                             cursor_in_grid,
+                            cursor_on_tile,
                             cursor_in_menu,
                             escape_or_enter_pressed,
                         )
@@ -458,6 +575,7 @@ impl OverflowContextMenuFsm {
                     is_popup_or_menu_like,
                     window_rect,
                     cursor_in_grid,
+                    cursor_on_tile,
                     cursor_in_menu,
                     escape_or_enter_pressed,
                     now_ms,
@@ -494,6 +612,7 @@ impl OverflowContextMenuFsm {
                         if is_our_grid
                             && !escape_or_enter_pressed
                             && cursor_in_grid
+                            && cursor_on_tile
                             && !cursor_in_menu
                         {
                             return ContextMenuAction::ResumeGridOpen;
@@ -506,6 +625,7 @@ impl OverflowContextMenuFsm {
                     now_ms,
                     tracked_menu_still_visible,
                     cursor_in_grid,
+                    cursor_on_tile,
                     cursor_in_menu,
                     escape_or_enter_pressed,
                     ..
@@ -519,6 +639,7 @@ impl OverflowContextMenuFsm {
                     {
                         return self.finish_menu_action(
                             cursor_in_grid,
+                            cursor_on_tile,
                             cursor_in_menu,
                             escape_or_enter_pressed,
                         );
@@ -529,11 +650,13 @@ impl OverflowContextMenuFsm {
                     tile_idx: new_idx,
                     now_ms,
                 } => {
-                    self.phase = ContextMenuPhase::AwaitingMenu {
-                        tile_idx: new_idx,
+                    self.phase = ContextMenuPhase::SwitchingMenu {
+                        next_tile_idx: new_idx,
                         entered_at_ms: now_ms,
                     };
-                    ContextMenuAction::EnterContextMenuMode
+                    ContextMenuAction::SwitchContextMenu {
+                        next_tile_idx: new_idx,
+                    }
                 }
                 ContextMenuEvent::GridTileMouseDown {
                     is_right_button, ..
@@ -545,7 +668,12 @@ impl OverflowContextMenuFsm {
                         ContextMenuAction::ResumeGridOpen
                     }
                 }
-                ContextMenuEvent::EscapePressed | ContextMenuEvent::ClickedOutsideOwnWindow => {
+                ContextMenuEvent::EmptyGridAreaLeftClick
+                | ContextMenuEvent::ClickedOutsideOwnWindow => {
+                    self.phase = ContextMenuPhase::Idle;
+                    ContextMenuAction::DismissMenuAndCloseGrid
+                }
+                ContextMenuEvent::EscapePressed => {
                     self.phase = ContextMenuPhase::Idle;
                     ContextMenuAction::CloseGrid
                 }
@@ -586,8 +714,73 @@ pub fn is_overflow_grid_open() -> bool {
     ACTIVE_OVERFLOW_GRID_HWND.with(Cell::get) != 0
 }
 
-/// Notifies an open (hidden) AuraBar overflow grid popup that Phase 2 RMB injection just ran,
-/// passing the foreground HWND captured immediately prior to `SendInput` so pre-existing
+unsafe fn apply_grid_click_through_and_zorder(hwnd: HWND, click_through: bool, topmost: bool) {
+    if hwnd.is_invalid() || !IsWindow(Some(hwnd)).as_bool() {
+        return;
+    }
+    let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    let next_ex = apply_grid_click_through_ex_style(cur_ex, click_through);
+    if next_ex != cur_ex {
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+    }
+    let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let _ = SetWindowPos(
+        hwnd,
+        Some(insert_after),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    );
+}
+
+/// Synchronously toggles `WS_EX_TRANSPARENT` on the active visible AuraBar overflow grid popup.
+///
+/// - `enabled = true`: adds `WS_EX_TRANSPARENT` + `HWND_NOTOPMOST` during Phases 1–2 so synthetic
+///   clicks pass cleanly through to the donor without hiding (`SW_HIDE`) the grid.
+/// - `enabled = false`: clears `WS_EX_TRANSPARENT` immediately after `MOUSEEVENTF_RIGHTUP`,
+///   preserving `HWND_NOTOPMOST` while the external context menu remains open.
+pub fn set_active_overflow_grid_click_through(enabled: bool) {
+    let raw = ACTIVE_OVERFLOW_GRID_HWND.with(Cell::get);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut _);
+    if !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        unsafe {
+            let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next_ex = apply_grid_click_through_ex_style(cur_ex, enabled);
+            if next_ex != cur_ex {
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+            }
+            if enabled {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            } else {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+}
+
+/// Notifies an open visible AuraBar overflow grid popup that Phase 2c `RIGHTUP` just ran,
+/// passing the foreground HWND captured immediately prior to injection so pre-existing
 /// background windows are never mistaken for a newly opened context menu.
 pub fn notify_overflow_grid_rmb_injected(pre_inject_fg_raw: isize) {
     let raw = ACTIVE_OVERFLOW_GRID_HWND.with(Cell::get);
@@ -1116,6 +1309,8 @@ struct OverflowPopupState {
     context_menu_fsm: OverflowContextMenuFsm,
     ctx_menu_hooks: Option<CtxMenuWinEventHooks>,
     ctx_menu_watchdog_armed: bool,
+    ctx_menu_switch_armed: bool,
+    pending_switch_rmb: Option<(usize, usize, i32, i32)>,
     pre_grid_fg_raw: isize,
     pre_inject_fg_raw: isize,
     rmb_injected: bool,
@@ -1149,7 +1344,33 @@ impl OverflowPopupState {
             }
             self.ctx_menu_watchdog_armed = false;
         }
+        if self.ctx_menu_switch_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_CONTEXT_MENU_SWITCH);
+            }
+            self.ctx_menu_switch_armed = false;
+        }
+        self.pending_switch_rmb = None;
         self.ctx_menu_hooks.take();
+    }
+
+    fn hit_test_screen_point_tile(&self, sx: i32, sy: i32) -> (bool, Option<usize>) {
+        if !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            return (false, None);
+        }
+        let Some(b) = read_rect_if_nonempty(self.hwnd) else {
+            return (false, None);
+        };
+        if sx < b.left || sx >= b.right || sy < b.top || sy >= b.bottom {
+            return (false, None);
+        }
+        let scale = dpi_to_scale(self.dpi);
+        let tile = hit_test_overflow_grid_tile(
+            &self.layout,
+            px_to_dip(sx - b.left, scale),
+            px_to_dip(sy - b.top, scale),
+        );
+        (true, tile)
     }
 
     fn cancel_tooltip(&mut self) {
@@ -1524,6 +1745,7 @@ impl Drop for OverflowPopupGuard {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_TOOLTIP);
             let _ = KillTimer(Some(self.hwnd), TIMER_CONTEXT_MENU_WATCHDOG);
+            let _ = KillTimer(Some(self.hwnd), TIMER_CONTEXT_MENU_SWITCH);
             if IsWindow(Some(self.hwnd)).as_bool() {
                 let raw = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0)
                     as *mut RefCell<OverflowPopupState>;
@@ -1544,7 +1766,9 @@ impl Drop for OverflowPopupGuard {
 
 enum DeferredGridEffect {
     EnterContextMenu,
+    BeginMenuSwitch,
     ResumeGridOpen,
+    DismissMenuAndCloseGrid,
     CloseGrid,
     Notify(OverflowGridAction),
 }
@@ -1559,7 +1783,7 @@ unsafe fn apply_deferred_grid_effects(
             DeferredGridEffect::EnterContextMenu => {
                 debug!(
                     hwnd = format_args!("0x{:X}", hwnd.0 as isize),
-                    "Entering overflow grid context_menu_active mode (hiding grid SW_HIDE before RMB)"
+                    "Entering overflow grid context_menu_active mode (visible, WS_EX_TRANSPARENT + HWND_NOTOPMOST for Phases 1-2)"
                 );
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.cancel_tooltip();
@@ -1579,19 +1803,33 @@ unsafe fn apply_deferred_grid_effects(
                     }
                 }
                 reset_escape_and_enter_latches();
-                // Strictly hide the AuraBar overflow grid BEFORE Phase 1/2 RMB dispatch so
-                // neither regular nor ZBID_UIACCESS hit-testing can intercept SendInput.
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_NOTOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                // Keep the AuraBar grid VISIBLE (never SW_HIDE!) behind the context menu:
+                // temporarily add WS_EX_TRANSPARENT for Phases 1-2 and drop to HWND_NOTOPMOST
+                // so the donor and any WS_EX_TOPMOST context menu sit above it (even under uiAccess).
+                apply_grid_click_through_and_zorder(hwnd, true, false);
                 emit_grid_action(OverflowGridAction::ContextMenuModeChanged { active: true });
+            }
+            DeferredGridEffect::BeginMenuSwitch => {
+                debug!(
+                    hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+                    delay_ms = CONTEXT_MENU_SWITCH_DELAY_MS,
+                    "Switching RMB to another tile: dismissing current menu via VK_ESCAPE and arming 50ms switch timer"
+                );
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.cancel_tooltip();
+                    st.rmb_injected = false;
+                    st.pre_inject_fg_raw = 0;
+                    let _ = SetTimer(
+                        Some(hwnd),
+                        TIMER_CONTEXT_MENU_SWITCH,
+                        CONTEXT_MENU_SWITCH_DELAY_MS,
+                        None,
+                    );
+                    st.ctx_menu_switch_armed = true;
+                }
+                // Abort any previous pending RMB donor timers before dismissing the old menu.
+                emit_grid_action(OverflowGridAction::AbortPendingRmb);
+                send_escape_key();
             }
             DeferredGridEffect::ResumeGridOpen => {
                 debug!(
@@ -1608,25 +1846,32 @@ unsafe fn apply_deferred_grid_effects(
                 if !IsWindowVisible(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_SHOW);
                 }
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                apply_grid_click_through_and_zorder(hwnd, false, true);
                 force_foreground_window(hwnd);
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.ready_for_deactivate = true;
                 }
+            }
+            DeferredGridEffect::DismissMenuAndCloseGrid => {
+                debug!(
+                    hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+                    "Dismissing open context menu via VK_ESCAPE and closing overflow grid"
+                );
+                send_escape_key();
+                apply_grid_click_through_and_zorder(hwnd, false, false);
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.stop_context_menu_tracking();
+                    st.cancel_tooltip();
+                    st.done = true;
+                }
+                emit_grid_action(OverflowGridAction::ContextMenuModeChanged { active: false });
             }
             DeferredGridEffect::CloseGrid => {
                 debug!(
                     hwnd = format_args!("0x{:X}", hwnd.0 as isize),
                     "Closing overflow grid"
                 );
+                apply_grid_click_through_and_zorder(hwnd, false, false);
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.stop_context_menu_tracking();
                     st.cancel_tooltip();
@@ -1647,8 +1892,17 @@ fn push_fsm_action(effects: &mut Vec<DeferredGridEffect>, action: ContextMenuAct
         ContextMenuAction::EnterContextMenuMode => {
             effects.push(DeferredGridEffect::EnterContextMenu);
         }
+        ContextMenuAction::SwitchContextMenu { .. } => {
+            effects.push(DeferredGridEffect::BeginMenuSwitch);
+        }
+        ContextMenuAction::CompleteMenuSwitch { .. } => {
+            effects.push(DeferredGridEffect::EnterContextMenu);
+        }
         ContextMenuAction::ResumeGridOpen => {
             effects.push(DeferredGridEffect::ResumeGridOpen);
+        }
+        ContextMenuAction::DismissMenuAndCloseGrid => {
+            effects.push(DeferredGridEffect::DismissMenuAndCloseGrid);
         }
         ContextMenuAction::CloseGrid => {
             effects.push(DeferredGridEffect::CloseGrid);
@@ -1777,14 +2031,11 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                             && GetForegroundWindow() == hwnd;
                         let mut pt = POINT::default();
                         let has_cursor = GetCursorPos(&mut pt).is_ok();
-                        let cursor_in_grid = IsWindowVisible(hwnd).as_bool()
-                            && has_cursor
-                            && read_rect_if_nonempty(hwnd).is_some_and(|b| {
-                                pt.x >= b.left
-                                    && pt.x < b.right
-                                    && pt.y >= b.top
-                                    && pt.y < b.bottom
-                            });
+                        let (cursor_in_grid, cursor_tile_idx) = if has_cursor {
+                            st.hit_test_screen_point_tile(pt.x, pt.y)
+                        } else {
+                            (false, None)
+                        };
                         let cursor_in_menu =
                             has_cursor && st.context_menu_fsm.is_point_in_tracked_menu(pt.x, pt.y);
                         let escape_or_enter_pressed = poll_escape_or_enter_latched();
@@ -1793,9 +2044,46 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                             tracked_menu_still_visible: tracked_visible,
                             foreground_is_our_grid: fg_is_our_grid,
                             cursor_in_grid,
+                            cursor_on_tile: cursor_tile_idx.is_some(),
                             cursor_in_menu,
                             escape_or_enter_pressed,
                         });
+                        push_fsm_action(&mut effects, act);
+                    }
+                }
+                if !effects.is_empty() {
+                    apply_deferred_grid_effects(hwnd, cell, effects);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_CONTEXT_MENU_SWITCH => {
+            let _ = KillTimer(Some(hwnd), TIMER_CONTEXT_MENU_SWITCH);
+            let ptr =
+                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverflowPopupState>;
+            let mut effects = Vec::new();
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.ctx_menu_switch_armed = false;
+                    let now_ms = st.now_ms();
+                    let act = st
+                        .context_menu_fsm
+                        .handle_event(ContextMenuEvent::SwitchDelayTimerFired { now_ms });
+                    if let ContextMenuAction::CompleteMenuSwitch { tile_idx } = act {
+                        if let Some((saved_tile, item_index, cx, cy)) = st.pending_switch_rmb.take()
+                        {
+                            if saved_tile == tile_idx {
+                                effects.push(DeferredGridEffect::EnterContextMenu);
+                                effects.push(DeferredGridEffect::Notify(
+                                    OverflowGridAction::RightClick {
+                                        index: item_index,
+                                        cursor_x: cx,
+                                        cursor_y: cy,
+                                    },
+                                ));
+                            }
+                        }
+                    } else {
                         push_fsm_action(&mut effects, act);
                     }
                 }
@@ -1890,17 +2178,17 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                             let now_ms = st.now_ms();
                             let mut pt = POINT::default();
                             let has_cursor = GetCursorPos(&mut pt).is_ok();
-                            let cursor_in_grid = IsWindowVisible(hwnd).as_bool()
-                                && has_cursor
-                                && read_rect_if_nonempty(hwnd).is_some_and(|b| {
-                                    pt.x >= b.left
-                                        && pt.x < b.right
-                                        && pt.y >= b.top
-                                        && pt.y < b.bottom
-                                });
+                            let (cursor_in_grid, cursor_tile_idx) = if has_cursor {
+                                st.hit_test_screen_point_tile(pt.x, pt.y)
+                            } else {
+                                (false, None)
+                            };
+                            let cursor_on_tile = cursor_tile_idx.is_some();
                             let cursor_in_menu = has_cursor
                                 && st.context_menu_fsm.is_point_in_tracked_menu(pt.x, pt.y);
                             let escape_or_enter_pressed = poll_escape_or_enter_latched();
+                            let rbutton_physically_down =
+                                (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
 
                             match ev.event {
                                 EVENT_SYSTEM_MENUPOPUPSTART => {
@@ -1926,13 +2214,36 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                                 EVENT_SYSTEM_MENUPOPUPEND => {
                                     debug!(
                                         cursor_in_grid,
+                                        cursor_on_tile,
                                         cursor_in_menu,
                                         escape_or_enter_pressed,
+                                        rbutton_physically_down,
                                         "EVENT_SYSTEM_MENUPOPUPEND observed"
                                     );
+                                    if rbutton_physically_down
+                                        && !cursor_in_menu
+                                        && !escape_or_enter_pressed
+                                    {
+                                        if let Some(tile_idx) = cursor_tile_idx {
+                                            if let Some(item) = st.items.get(tile_idx) {
+                                                let item_index = item.index;
+                                                st.pending_switch_rmb =
+                                                    Some((tile_idx, item_index, pt.x, pt.y));
+                                                let act = st.context_menu_fsm.handle_event(
+                                                    ContextMenuEvent::RightClickTile {
+                                                        tile_idx,
+                                                        now_ms,
+                                                    },
+                                                );
+                                                push_fsm_action(&mut effects, act);
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     let act = st.context_menu_fsm.handle_event(
                                         ContextMenuEvent::Win32MenuPopupEnd {
                                             cursor_in_grid,
+                                            cursor_on_tile,
                                             cursor_in_menu,
                                             escape_or_enter_pressed,
                                             now_ms,
@@ -1976,6 +2287,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                                             is_popup_or_menu_like,
                                             window_rect,
                                             cursor_in_grid,
+                                            cursor_on_tile,
                                             cursor_in_menu,
                                             escape_or_enter_pressed,
                                             now_ms,
@@ -2019,6 +2331,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                                             is_popup_or_menu_like: true,
                                             window_rect,
                                             cursor_in_grid,
+                                            cursor_on_tile,
                                             cursor_in_menu,
                                             escape_or_enter_pressed,
                                             now_ms,
@@ -2036,6 +2349,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                                         ContextMenuEvent::TrackedPopupClosed {
                                             hwnd_raw: ev.hwnd_raw,
                                             cursor_in_grid,
+                                            cursor_on_tile,
                                             cursor_in_menu,
                                             escape_or_enter_pressed,
                                             now_ms,
@@ -2105,6 +2419,11 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                             );
                             push_fsm_action(&mut effects, act);
                         }
+                    } else if st.context_menu_fsm.is_active() {
+                        let act = st
+                            .context_menu_fsm
+                            .handle_event(ContextMenuEvent::EmptyGridAreaLeftClick);
+                        push_fsm_action(&mut effects, act);
                     }
                     let changed = hit != st.pressed_idx || hit != st.selected_idx;
                     st.pressed_idx = hit;
@@ -2236,14 +2555,29 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                                         now_ms,
                                     },
                                 );
-                                push_fsm_action(&mut effects, act);
-                                effects.push(DeferredGridEffect::Notify(
-                                    OverflowGridAction::RightClick {
-                                        index: item_index,
-                                        cursor_x: cursor.x,
-                                        cursor_y: cursor.y,
-                                    },
-                                ));
+                                match act {
+                                    ContextMenuAction::EnterContextMenuMode => {
+                                        st.pending_switch_rmb = None;
+                                        effects.push(DeferredGridEffect::EnterContextMenu);
+                                        effects.push(DeferredGridEffect::Notify(
+                                            OverflowGridAction::RightClick {
+                                                index: item_index,
+                                                cursor_x: cursor.x,
+                                                cursor_y: cursor.y,
+                                            },
+                                        ));
+                                    }
+                                    ContextMenuAction::SwitchContextMenu { .. } => {
+                                        // Dismiss old menu via VK_ESCAPE and wait ~50ms before
+                                        // starting Phase 1 for the new tile so two menus never overlap.
+                                        st.pending_switch_rmb =
+                                            Some((h, item_index, cursor.x, cursor.y));
+                                        effects.push(DeferredGridEffect::BeginMenuSwitch);
+                                    }
+                                    other => {
+                                        push_fsm_action(&mut effects, other);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2499,6 +2833,8 @@ where
         context_menu_fsm: OverflowContextMenuFsm::new(),
         ctx_menu_hooks: None,
         ctx_menu_watchdog_armed: false,
+        ctx_menu_switch_armed: false,
+        pending_switch_rmb: None,
         pre_grid_fg_raw,
         pre_inject_fg_raw: 0,
         rmb_injected: false,
@@ -2780,6 +3116,7 @@ mod tests {
         assert_eq!(
             fsm.handle_event(ContextMenuEvent::Win32MenuPopupEnd {
                 cursor_in_grid: false,
+                cursor_on_tile: false,
                 cursor_in_menu: false,
                 escape_or_enter_pressed: false,
                 now_ms: 210,
@@ -2792,6 +3129,7 @@ mod tests {
         assert_eq!(
             fsm.handle_event(ContextMenuEvent::Win32MenuPopupEnd {
                 cursor_in_grid: false,
+                cursor_on_tile: false,
                 cursor_in_menu: false,
                 escape_or_enter_pressed: false,
                 now_ms: 250,
@@ -2819,6 +3157,7 @@ mod tests {
         assert_eq!(
             fsm.handle_event(ContextMenuEvent::Win32MenuPopupEnd {
                 cursor_in_grid: true,
+                cursor_on_tile: true,
                 cursor_in_menu: true,
                 escape_or_enter_pressed: false,
                 now_ms: 400,
@@ -2837,12 +3176,41 @@ mod tests {
         assert_eq!(
             fsm.handle_event(ContextMenuEvent::Win32MenuPopupEnd {
                 cursor_in_grid: true,
+                cursor_on_tile: true,
                 cursor_in_menu: false,
                 escape_or_enter_pressed: true,
                 now_ms: 560,
             }),
             ContextMenuAction::CloseGrid
         );
+
+        // Clicking empty grid area (padding/gap) while menu is open dismisses menu & closes grid.
+        assert_eq!(
+            fsm.handle_event(ContextMenuEvent::RightClickTile {
+                tile_idx: 1,
+                now_ms: 600,
+            }),
+            ContextMenuAction::EnterContextMenuMode
+        );
+        assert_eq!(
+            fsm.handle_event(ContextMenuEvent::EmptyGridAreaLeftClick),
+            ContextMenuAction::DismissMenuAndCloseGrid
+        );
+        assert!(!fsm.is_active());
+
+        // Clicking outside own window (e.g. re-clicking `^` button) while menu is open dismisses menu & closes grid.
+        assert_eq!(
+            fsm.handle_event(ContextMenuEvent::RightClickTile {
+                tile_idx: 1,
+                now_ms: 650,
+            }),
+            ContextMenuAction::EnterContextMenuMode
+        );
+        assert_eq!(
+            fsm.handle_event(ContextMenuEvent::ClickedOutsideOwnWindow),
+            ContextMenuAction::DismissMenuAndCloseGrid
+        );
+        assert!(!fsm.is_active());
 
         // Electron/XAML popup (no MENUPOPUPSTART/END) closes on TrackedPopupClosed and WatchdogTick.
         assert_eq!(
@@ -2860,6 +3228,7 @@ mod tests {
                 is_popup_or_menu_like: true,
                 window_rect: Some(RectPx::new(500, 500, 700, 700)),
                 cursor_in_grid: false,
+                cursor_on_tile: false,
                 cursor_in_menu: false,
                 escape_or_enter_pressed: false,
                 now_ms: 740,
@@ -2870,6 +3239,7 @@ mod tests {
             fsm.handle_event(ContextMenuEvent::TrackedPopupClosed {
                 hwnd_raw: 0x4444,
                 cursor_in_grid: false,
+                cursor_on_tile: false,
                 cursor_in_menu: false,
                 escape_or_enter_pressed: false,
                 now_ms: 820,
@@ -2881,8 +3251,9 @@ mod tests {
     #[test]
     fn context_menu_fsm_resumes_grid_on_click_back_inside_grid_and_timeout_recovery() {
         let mut fsm = OverflowContextMenuFsm::new();
+        assert_eq!(AWAITING_MENU_TIMEOUT_MS, 1200);
 
-        // After menu ends with cursor back on grid (not in menu, no Esc/Enter), resume grid open.
+        // After menu ends with cursor back on a grid tile (not in menu, no Esc/Enter), resume grid open.
         assert_eq!(
             fsm.handle_event(ContextMenuEvent::RightClickTile {
                 tile_idx: 0,
@@ -2901,6 +3272,7 @@ mod tests {
         assert_eq!(
             fsm.handle_event(ContextMenuEvent::Win32MenuPopupEnd {
                 cursor_in_grid: true,
+                cursor_on_tile: true,
                 cursor_in_menu: false,
                 escape_or_enter_pressed: false,
                 now_ms: 150,
@@ -2908,6 +3280,25 @@ mod tests {
             ContextMenuAction::ResumeGridOpen
         );
         assert!(!fsm.is_active());
+
+        // Menu ending with cursor on empty grid padding (cursor_on_tile == false) closes grid.
+        assert_eq!(
+            fsm.handle_event(ContextMenuEvent::RightClickTile {
+                tile_idx: 0,
+                now_ms: 160,
+            }),
+            ContextMenuAction::EnterContextMenuMode
+        );
+        assert_eq!(
+            fsm.handle_event(ContextMenuEvent::Win32MenuPopupEnd {
+                cursor_in_grid: true,
+                cursor_on_tile: false,
+                cursor_in_menu: false,
+                escape_or_enter_pressed: false,
+                now_ms: 190,
+            }),
+            ContextMenuAction::CloseGrid
+        );
 
         // Left-clicking another tile while menu is open resumes normal grid interaction.
         assert_eq!(
@@ -2940,6 +3331,7 @@ mod tests {
                 tracked_menu_still_visible: false,
                 foreground_is_our_grid: false,
                 cursor_in_grid: true,
+                cursor_on_tile: true,
                 cursor_in_menu: false,
                 escape_or_enter_pressed: false,
             }),
@@ -2959,10 +3351,157 @@ mod tests {
                 tracked_menu_still_visible: false,
                 foreground_is_our_grid: false,
                 cursor_in_grid: false,
+                cursor_on_tile: false,
                 cursor_in_menu: false,
                 escape_or_enter_pressed: false,
             }),
             ContextMenuAction::CloseGrid
         );
+    }
+
+    #[test]
+    fn grid_window_presentation_stays_visible_uses_transparent_only_in_phases_1_2_and_restores_topmost() {
+        let base_ex = (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize;
+        let during_p1_p2_ex = apply_grid_click_through_ex_style(base_ex, true);
+        assert_ne!((during_p1_p2_ex as u32) & WS_EX_TRANSPARENT.0, 0);
+        let after_right_up_ex = apply_grid_click_through_ex_style(during_p1_p2_ex, false);
+        assert_eq!((after_right_up_ex as u32) & WS_EX_TRANSPARENT.0, 0);
+        assert_eq!(after_right_up_ex, base_ex);
+
+        // Idle: visible, no WS_EX_TRANSPARENT, grid and segments are HWND_TOPMOST.
+        let idle = compute_grid_window_presentation(ContextMenuPhase::Idle, false);
+        assert!(idle.visible);
+        assert!(!idle.click_through);
+        assert!(idle.grid_topmost);
+        assert!(idle.segments_topmost);
+
+        // Phases 1-2 (AwaitingMenu before RIGHTUP): STILL visible (never SW_HIDE!),
+        // temporary WS_EX_TRANSPARENT enabled, grid & segments dropped to HWND_NOTOPMOST.
+        let p1_p2 = compute_grid_window_presentation(
+            ContextMenuPhase::AwaitingMenu {
+                tile_idx: 1,
+                entered_at_ms: 100,
+            },
+            true,
+        );
+        assert!(p1_p2.visible);
+        assert!(p1_p2.click_through);
+        assert!(!p1_p2.grid_topmost);
+        assert!(!p1_p2.segments_topmost);
+
+        // Immediately after RIGHTUP (MenuOpen): STILL visible, WS_EX_TRANSPARENT REMOVED,
+        // grid & segments stay HWND_NOTOPMOST until menu closes.
+        let menu_open = compute_grid_window_presentation(
+            ContextMenuPhase::MenuOpen {
+                tile_idx: 1,
+                entered_at_ms: 200,
+                saw_win32_menu_start: true,
+                win32_menu_depth: 1,
+                menu_hwnd_raw: 0x7777,
+                menu_rect: None,
+                submenu_rect: None,
+            },
+            false,
+        );
+        assert!(menu_open.visible);
+        assert!(!menu_open.click_through);
+        assert!(!menu_open.grid_topmost);
+        assert!(!menu_open.segments_topmost);
+
+        // After menu closes -> Idle restores HWND_TOPMOST on segments.
+        let after_close = compute_grid_window_presentation(ContextMenuPhase::Idle, false);
+        assert!(after_close.segments_topmost);
+        assert!(!after_close.click_through);
+    }
+
+    #[test]
+    fn context_menu_fsm_switches_rmb_between_tiles_via_50ms_delay_without_overlapping_menus() {
+        assert_eq!(CONTEXT_MENU_SWITCH_DELAY_MS, 50);
+        let mut fsm = OverflowContextMenuFsm::new();
+
+        // 1. RMB on tile 0 opens menu A.
+        assert_eq!(
+            fsm.handle_event(ContextMenuEvent::RightClickTile {
+                tile_idx: 0,
+                now_ms: 100,
+            }),
+            ContextMenuAction::EnterContextMenuMode
+        );
+        assert_eq!(
+            fsm.handle_event(ContextMenuEvent::Win32MenuPopupStart {
+                menu_hwnd_raw: 0xAAA1,
+                menu_rect: Some(RectPx::new(200, 200, 340, 340)),
+                now_ms: 150,
+            }),
+            ContextMenuAction::None
+        );
+
+        // 2. Without closing menu A, user RMBs tile 2 -> enters SwitchingMenu (sends VK_ESCAPE, arms 50ms timer).
+        assert_eq!(
+            fsm.handle_event(ContextMenuEvent::RightClickTile {
+                tile_idx: 2,
+                now_ms: 300,
+            }),
+            ContextMenuAction::SwitchContextMenu { next_tile_idx: 2 }
+        );
+        assert!(matches!(
+            fsm.phase(),
+            ContextMenuPhase::SwitchingMenu { next_tile_idx: 2, .. }
+        ));
+        assert!(fsm.is_active());
+
+        // 3. Old menu A closes during the 50ms window -> MUST NOT close the grid!
+        assert_eq!(
+            fsm.handle_event(ContextMenuEvent::Win32MenuPopupEnd {
+                cursor_in_grid: true,
+                cursor_on_tile: true,
+                cursor_in_menu: false,
+                escape_or_enter_pressed: true,
+                now_ms: 315,
+            }),
+            ContextMenuAction::None
+        );
+        assert_eq!(
+            fsm.handle_event(ContextMenuEvent::WindowDeactivated),
+            ContextMenuAction::None
+        );
+        assert!(matches!(
+            fsm.phase(),
+            ContextMenuPhase::SwitchingMenu { next_tile_idx: 2, .. }
+        ));
+
+        // 4. 50ms timer fires -> transitions to AwaitingMenu for tile 2 and launches Phase 1 cleanly.
+        assert_eq!(
+            fsm.handle_event(ContextMenuEvent::SwitchDelayTimerFired { now_ms: 350 }),
+            ContextMenuAction::CompleteMenuSwitch { tile_idx: 2 }
+        );
+        assert!(matches!(
+            fsm.phase(),
+            ContextMenuPhase::AwaitingMenu {
+                tile_idx: 2,
+                entered_at_ms: 350
+            }
+        ));
+
+        // 5. Menu B opens for tile 2 and later closes -> grid closes cleanly.
+        assert_eq!(
+            fsm.handle_event(ContextMenuEvent::Win32MenuPopupStart {
+                menu_hwnd_raw: 0xBBB2,
+                menu_rect: Some(RectPx::new(250, 200, 390, 340)),
+                now_ms: 420,
+            }),
+            ContextMenuAction::None
+        );
+        assert_eq!(
+            fsm.handle_event(ContextMenuEvent::Win32MenuPopupEnd {
+                cursor_in_grid: false,
+                cursor_on_tile: false,
+                cursor_in_menu: false,
+                escape_or_enter_pressed: false,
+                now_ms: 600,
+            }),
+            ContextMenuAction::CloseGrid
+        );
+        assert!(!fsm.is_active());
     }
 }

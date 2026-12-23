@@ -45,19 +45,18 @@ use windows::Win32::UI::Accessibility::{
     UIA_ListItemControlTypeId, UIA_NamePropertyId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, VK_APPS,
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEINPUT, VK_APPS,
 };
 use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumChildWindows, FindWindowExW, FindWindowW, GetAncestor, GetDlgCtrlID,
-    GetForegroundWindow, GetLayeredWindowAttributes, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, IsChild, IsWindow, IsWindowVisible, MsgWaitForMultipleObjects, PeekMessageW,
-    PostMessageW, SendMessageTimeoutW, SetWindowPos, ShowWindow, TranslateMessage, WindowFromPoint,
+    GetForegroundWindow, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, IsChild,
+    IsWindow, IsWindowVisible, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
+    SendMessageTimeoutW, SetCursorPos, SetWindowPos, ShowWindow, TranslateMessage, WindowFromPoint,
     BM_CLICK, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
-    MSG, PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-    WA_INACTIVE, WM_ACTIVATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_LAYERED,
+    MSG, PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_LAYERED,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
@@ -368,19 +367,26 @@ pub struct OverflowScanResult {
     pub decision: SnapshotCommitDecision,
 }
 
-/// Non-blocking polling interval while waiting for Explorer to open the overflow donor island.
-pub const OVERFLOW_RMB_OPEN_RETRY_DELAY_MS: u32 = 20;
-/// Maximum open-retry ticks before falling back on cached donor geometry / `VK_APPS`.
-pub const OVERFLOW_RMB_OPEN_MAX_ATTEMPTS: u8 = 4;
-/// Non-blocking settle pause (`~30-40ms`) after `SetWindowPos` so XAML `InputSite` updates
-/// hit-test geometry and hidden AuraBar windows leave the cursor point before `SendInput`.
-pub const OVERFLOW_RMB_SETTLE_DELAY_MS: u32 = 35;
-/// Delayed donor cleanup interval (`>= 150ms`) so `explorer.exe` finishes routing
-/// `WM_CONTEXTMENU`/`NIN_CONTEXTMENU` before the donor is restored and hidden.
-pub const OVERFLOW_DONOR_CLEANUP_DELAY_MS: u32 = 160;
-/// Failsafe guard timeout (`~800ms`) after Phase 2 injection to automatically clear a stuck
-/// `overflow_context_menu_active` flag and release `ShynessStateMachine` lock if no menu opens.
-pub const OVERFLOW_MENU_GUARD_TIMEOUT_MS: u32 = 800;
+/// Non-blocking polling interval (`30ms`) while waiting for XAML overflow island hydration
+/// (visible non-zero `RECT` + live target `NotifyItemIcon` with non-zero `BoundingRectangle`).
+pub const OVERFLOW_RMB_HYDRATE_RETRY_DELAY_MS: u32 = 30;
+/// Maximum hydration poll attempts (`6 × 30ms = 180ms`) before falling back on cached geometry.
+pub const OVERFLOW_RMB_HYDRATE_MAX_ATTEMPTS: u8 = 6;
+/// Non-blocking settle pause (`30ms`) after `SetWindowPos` so XAML `InputSite` updates
+/// hit-test geometry before Phase 2a pointer wake.
+pub const OVERFLOW_RMB_SETTLE_DELAY_MS: u32 = 30;
+/// Non-blocking pause (`25ms`) after Phase 2a pointer micro-move (`PointerEntered` / hover)
+/// before Phase 2b `MOUSEEVENTF_RIGHTDOWN`.
+pub const OVERFLOW_RMB_POINTER_WAKE_DELAY_MS: u32 = 25;
+/// Non-blocking pause (`25ms`) between Phase 2b `MOUSEEVENTF_RIGHTDOWN` and Phase 2c
+/// `MOUSEEVENTF_RIGHTUP` so XAML/CEF/Electron/Qt handlers see a real button press duration.
+pub const OVERFLOW_RMB_RIGHT_HOLD_DELAY_MS: u32 = 25;
+/// Delayed donor cleanup interval (`350ms` after `RIGHTUP`) so slower CEF/Electron/Qt apps
+/// (e.g. Lesta Game Center, Antigravity, Opera) finish opening their menu before the donor hides.
+pub const OVERFLOW_DONOR_CLEANUP_DELAY_MS: u32 = 350;
+/// Failsafe guard timeout (`1200ms` measured strictly from Phase 2c `RIGHTUP`) to auto-reset a
+/// stuck `overflow_context_menu_active` flag and release `ShynessStateMachine` lock if no menu opens.
+pub const OVERFLOW_MENU_GUARD_TIMEOUT_MS: u32 = 1200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RmbDonorKind {
@@ -392,55 +398,98 @@ pub enum RmbDonorKind {
 pub enum RmbDispatchPhase {
     #[default]
     Idle,
-    /// Phase 1a: chevron invoked, waiting for `TopLevelWindowForOverflowXamlIsland` to appear.
-    Phase1AwaitingOpen {
+    /// Phase 1a: chevron invoked, polling `TopLevelWindowForOverflowXamlIsland` visibility and
+    /// live UIA target `NotifyItemIcon` hydration every `30ms` (up to 6 attempts = `180ms`).
+    HydrateWait {
         index: usize,
         cursor_x: i32,
         cursor_y: i32,
         attempts_left: u8,
     },
     /// Phase 1b: donor prepared (`LWA_ALPHA = 1`, no `WS_EX_TRANSPARENT`, `HWND_TOPMOST`) and
-    /// aligned; waiting `OVERFLOW_RMB_SETTLE_DELAY_MS` (~35ms) before Phase 2 `SendInput`.
-    Phase1Settling {
+    /// aligned from live `BoundingRectangle`; waiting `30ms` settle before Phase 2a pointer wake.
+    AlignSettle {
         index: usize,
         cursor_x: i32,
         cursor_y: i32,
         donor_kind: RmbDonorKind,
         donor_hwnd_raw: isize,
         local_center: Option<(i32, i32)>,
+        target_point: Option<(i32, i32)>,
     },
-    /// Phase 2 completed (`SendInput` sent); waiting up to `OVERFLOW_DONOR_CLEANUP_DELAY_MS`
-    /// (`160ms`) before hiding/restoring the donor (cancelled early only on `MenuPopupStarted`).
-    Phase2InjectedAwaitingCleanup {
+    /// Phase 2a completed (`WindowFromPoint` verified + `MOUSEEVENTF_MOVE` micro-nudge sent);
+    /// waiting `25ms` before Phase 2b `MOUSEEVENTF_RIGHTDOWN`.
+    PointerWake {
+        index: usize,
+        cursor_x: i32,
+        cursor_y: i32,
+        donor_kind: RmbDonorKind,
+        donor_hwnd_raw: isize,
+        restore_cursor: Option<(i32, i32)>,
+        pre_inject_fg_raw: isize,
+    },
+    /// Phase 2b completed (`MOUSEEVENTF_RIGHTDOWN` sent); waiting `25ms` before Phase 2c
+    /// `MOUSEEVENTF_RIGHTUP`.
+    RightDown {
+        index: usize,
+        cursor_x: i32,
+        cursor_y: i32,
+        donor_kind: RmbDonorKind,
+        donor_hwnd_raw: isize,
+        restore_cursor: Option<(i32, i32)>,
+        pre_inject_fg_raw: isize,
+        menu_started_early: bool,
+    },
+    /// Phase 2c completed (`MOUSEEVENTF_RIGHTUP` sent, click-through released); waiting up to
+    /// `350ms` before hiding/restoring donor (cancelled early on `MenuPopupStarted`).
+    CleanupDelay {
         donor_kind: RmbDonorKind,
         restore_cursor: Option<(i32, i32)>,
-        injected_at_ms: u64,
+        right_up_at_ms: u64,
     },
-    /// Phase 3 donor cleanup completed; still waiting up to `OVERFLOW_MENU_GUARD_TIMEOUT_MS`
-    /// (`800ms`) from Phase 2 injection before auto-resetting `overflow_context_menu_active`.
-    Phase3AwaitingMenuGuard {
-        injected_at_ms: u64,
+    /// Phase 3b: donor cleanup completed; still waiting up to `1200ms` (from `RIGHTUP`) before
+    /// auto-resetting `overflow_context_menu_active`.
+    AwaitingMenuGuard {
+        right_up_at_ms: u64,
     },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RmbDispatchEvent {
-    BeginAwaitingOpen {
+    BeginHydrateWait {
         index: usize,
         cursor_x: i32,
         cursor_y: i32,
         max_attempts: u8,
     },
-    DonorPreparedForSettle {
+    DonorAlignedForSettle {
         index: usize,
         cursor_x: i32,
         cursor_y: i32,
         donor_kind: RmbDonorKind,
         donor_hwnd_raw: isize,
         local_center: Option<(i32, i32)>,
+        target_point: Option<(i32, i32)>,
     },
-    StageTimerFired,
-    InjectionCompleted {
+    PointerWakeCompleted {
+        index: usize,
+        cursor_x: i32,
+        cursor_y: i32,
+        donor_kind: RmbDonorKind,
+        donor_hwnd_raw: isize,
+        restore_cursor: Option<(i32, i32)>,
+        pre_inject_fg_raw: isize,
+    },
+    RightDownCompleted {
+        index: usize,
+        cursor_x: i32,
+        cursor_y: i32,
+        donor_kind: RmbDonorKind,
+        donor_hwnd_raw: isize,
+        restore_cursor: Option<(i32, i32)>,
+        pre_inject_fg_raw: isize,
+    },
+    RightUpCompleted {
         donor_kind: RmbDonorKind,
         restore_cursor: Option<(i32, i32)>,
         now_ms: u64,
@@ -448,6 +497,7 @@ pub enum RmbDispatchEvent {
     ImmediatePostCompleted {
         now_ms: u64,
     },
+    StageTimerFired,
     MenuPopupStarted,
     CleanupTimerFired {
         now_ms: u64,
@@ -464,20 +514,44 @@ pub enum RmbDispatchAction {
         delay_ms: u32,
     },
     CancelStageTimer,
-    RetryOpenOverflowDonor {
+    PollHydration {
         index: usize,
         cursor_x: i32,
         cursor_y: i32,
         is_final_attempt: bool,
     },
-    ExecutePhase2Inject {
+    ExecutePhase2aPointerWake {
         index: usize,
         cursor_x: i32,
         cursor_y: i32,
         donor_kind: RmbDonorKind,
         donor_hwnd_raw: isize,
         local_center: Option<(i32, i32)>,
+        target_point: Option<(i32, i32)>,
     },
+    ExecutePhase2bRightDown {
+        index: usize,
+        cursor_x: i32,
+        cursor_y: i32,
+        donor_kind: RmbDonorKind,
+        donor_hwnd_raw: isize,
+        restore_cursor: Option<(i32, i32)>,
+        pre_inject_fg_raw: isize,
+    },
+    ExecutePhase2cRightUp {
+        index: usize,
+        cursor_x: i32,
+        cursor_y: i32,
+        donor_kind: RmbDonorKind,
+        donor_hwnd_raw: isize,
+        restore_cursor: Option<(i32, i32)>,
+        pre_inject_fg_raw: isize,
+    },
+    /// Immediately clears temporary `WS_EX_TRANSPARENT` on the overflow grid (and right segment)
+    /// once Phases 1–2 finish (`RIGHTUP`, classic post, or `Abort`), leaving `HWND_NOTOPMOST`.
+    ReleaseClickThrough,
+    /// Releases a held right mouse button if `Abort` arrives between `RIGHTDOWN` and `RIGHTUP`.
+    ReleaseStuckRightButton,
     ArmCleanupTimer {
         delay_ms: u32,
     },
@@ -494,20 +568,20 @@ pub enum RmbDispatchAction {
     ResetStuckContextMenu,
 }
 
-/// Pure, non-blocking 3-phase state machine governing tray icon RMB forwarding:
-/// 1. Phase 1: prepare donor (`LWA_ALPHA = 1`, align/topmost) and settle (`~35ms`).
-/// 2. Phase 2: verify `WindowFromPoint` and inject `SendInput` (`RIGHTDOWN` + `RIGHTUP`).
-/// 3. Phase 3: deferred cleanup (`>= 160ms`, cancelled early only on `MenuPopupStarted` with
-///    `send_inactive = false`) plus an `800ms` failsafe guard resetting stuck context-menu locks.
+/// Pure, non-blocking multi-step state machine governing tray icon RMB forwarding:
+/// `HydrateWait (30ms × ≤6)` -> `AlignSettle (30ms)` -> `PointerWake (25ms)` -> `RightDown (25ms)`
+/// -> `RightUp` -> `CleanupDelay (350ms, early on MenuPopupStarted)` -> `AwaitingMenuGuard (1200ms from RightUp)`.
 #[derive(Debug, Default)]
 pub struct RmbDispatchFsm {
     phase: RmbDispatchPhase,
+    pending_menu_started_early: bool,
 }
 
 impl RmbDispatchFsm {
     pub fn new() -> Self {
         Self {
             phase: RmbDispatchPhase::Idle,
+            pending_menu_started_early: false,
         }
     }
 
@@ -519,11 +593,23 @@ impl RmbDispatchFsm {
         !matches!(self.phase, RmbDispatchPhase::Idle)
     }
 
+    /// Returns `true` during Phases 1–2 (before `MOUSEEVENTF_RIGHTUP`) while `WS_EX_TRANSPARENT`
+    /// click-through is required on AuraBar's visible grid (and right segment for `MainTray`).
+    pub fn is_click_through_phase(&self) -> bool {
+        matches!(
+            self.phase,
+            RmbDispatchPhase::HydrateWait { .. }
+                | RmbDispatchPhase::AlignSettle { .. }
+                | RmbDispatchPhase::PointerWake { .. }
+                | RmbDispatchPhase::RightDown { .. }
+        )
+    }
+
     pub fn is_preparing_overflow_donor(&self) -> bool {
         matches!(
             self.phase,
-            RmbDispatchPhase::Phase1AwaitingOpen { .. }
-                | RmbDispatchPhase::Phase1Settling {
+            RmbDispatchPhase::HydrateWait { .. }
+                | RmbDispatchPhase::AlignSettle {
                     donor_kind: RmbDonorKind::Overflow,
                     ..
                 }
@@ -533,30 +619,32 @@ impl RmbDispatchFsm {
     pub fn is_donor_busy(&self) -> bool {
         matches!(
             self.phase,
-            RmbDispatchPhase::Phase1AwaitingOpen { .. }
-                | RmbDispatchPhase::Phase1Settling { .. }
-                | RmbDispatchPhase::Phase2InjectedAwaitingCleanup { .. }
+            RmbDispatchPhase::HydrateWait { .. }
+                | RmbDispatchPhase::AlignSettle { .. }
+                | RmbDispatchPhase::PointerWake { .. }
+                | RmbDispatchPhase::RightDown { .. }
+                | RmbDispatchPhase::CleanupDelay { .. }
         )
     }
 
     pub fn is_awaiting_menu(&self) -> bool {
         matches!(
             self.phase,
-            RmbDispatchPhase::Phase2InjectedAwaitingCleanup { .. }
-                | RmbDispatchPhase::Phase3AwaitingMenuGuard { .. }
+            RmbDispatchPhase::CleanupDelay { .. } | RmbDispatchPhase::AwaitingMenuGuard { .. }
         )
     }
 
     pub fn handle_event(&mut self, event: RmbDispatchEvent) -> Vec<RmbDispatchAction> {
         let mut actions = Vec::new();
         match event {
-            RmbDispatchEvent::BeginAwaitingOpen {
+            RmbDispatchEvent::BeginHydrateWait {
                 index,
                 cursor_x,
                 cursor_y,
                 max_attempts,
             } => {
-                self.phase = RmbDispatchPhase::Phase1AwaitingOpen {
+                self.pending_menu_started_early = false;
+                self.phase = RmbDispatchPhase::HydrateWait {
                     index,
                     cursor_x,
                     cursor_y,
@@ -565,24 +653,27 @@ impl RmbDispatchFsm {
                 actions.push(RmbDispatchAction::CancelCleanupTimer);
                 actions.push(RmbDispatchAction::CancelMenuGuardTimer);
                 actions.push(RmbDispatchAction::ArmStageTimer {
-                    delay_ms: OVERFLOW_RMB_OPEN_RETRY_DELAY_MS,
+                    delay_ms: OVERFLOW_RMB_HYDRATE_RETRY_DELAY_MS,
                 });
             }
-            RmbDispatchEvent::DonorPreparedForSettle {
+            RmbDispatchEvent::DonorAlignedForSettle {
                 index,
                 cursor_x,
                 cursor_y,
                 donor_kind,
                 donor_hwnd_raw,
                 local_center,
+                target_point,
             } => {
-                self.phase = RmbDispatchPhase::Phase1Settling {
+                self.pending_menu_started_early = false;
+                self.phase = RmbDispatchPhase::AlignSettle {
                     index,
                     cursor_x,
                     cursor_y,
                     donor_kind,
                     donor_hwnd_raw,
                     local_center,
+                    target_point,
                 };
                 actions.push(RmbDispatchAction::CancelCleanupTimer);
                 actions.push(RmbDispatchAction::CancelMenuGuardTimer);
@@ -590,8 +681,54 @@ impl RmbDispatchFsm {
                     delay_ms: OVERFLOW_RMB_SETTLE_DELAY_MS,
                 });
             }
+            RmbDispatchEvent::PointerWakeCompleted {
+                index,
+                cursor_x,
+                cursor_y,
+                donor_kind,
+                donor_hwnd_raw,
+                restore_cursor,
+                pre_inject_fg_raw,
+            } => {
+                self.pending_menu_started_early = false;
+                self.phase = RmbDispatchPhase::PointerWake {
+                    index,
+                    cursor_x,
+                    cursor_y,
+                    donor_kind,
+                    donor_hwnd_raw,
+                    restore_cursor,
+                    pre_inject_fg_raw,
+                };
+                actions.push(RmbDispatchAction::ArmStageTimer {
+                    delay_ms: OVERFLOW_RMB_POINTER_WAKE_DELAY_MS,
+                });
+            }
+            RmbDispatchEvent::RightDownCompleted {
+                index,
+                cursor_x,
+                cursor_y,
+                donor_kind,
+                donor_hwnd_raw,
+                restore_cursor,
+                pre_inject_fg_raw,
+            } => {
+                self.phase = RmbDispatchPhase::RightDown {
+                    index,
+                    cursor_x,
+                    cursor_y,
+                    donor_kind,
+                    donor_hwnd_raw,
+                    restore_cursor,
+                    pre_inject_fg_raw,
+                    menu_started_early: false,
+                };
+                actions.push(RmbDispatchAction::ArmStageTimer {
+                    delay_ms: OVERFLOW_RMB_RIGHT_HOLD_DELAY_MS,
+                });
+            }
             RmbDispatchEvent::StageTimerFired => match self.phase {
-                RmbDispatchPhase::Phase1AwaitingOpen {
+                RmbDispatchPhase::HydrateWait {
                     index,
                     cursor_x,
                     cursor_y,
@@ -601,7 +738,7 @@ impl RmbDispatchFsm {
                     if is_final {
                         self.phase = RmbDispatchPhase::Idle;
                     } else {
-                        self.phase = RmbDispatchPhase::Phase1AwaitingOpen {
+                        self.phase = RmbDispatchPhase::HydrateWait {
                             index,
                             cursor_x,
                             cursor_y,
@@ -609,66 +746,134 @@ impl RmbDispatchFsm {
                         };
                     }
                     actions.push(RmbDispatchAction::CancelStageTimer);
-                    actions.push(RmbDispatchAction::RetryOpenOverflowDonor {
+                    actions.push(RmbDispatchAction::PollHydration {
                         index,
                         cursor_x,
                         cursor_y,
                         is_final_attempt: is_final,
                     });
                 }
-                RmbDispatchPhase::Phase1Settling {
+                RmbDispatchPhase::AlignSettle {
                     index,
                     cursor_x,
                     cursor_y,
                     donor_kind,
                     donor_hwnd_raw,
                     local_center,
+                    target_point,
                 } => {
                     self.phase = RmbDispatchPhase::Idle;
                     actions.push(RmbDispatchAction::CancelStageTimer);
-                    actions.push(RmbDispatchAction::ExecutePhase2Inject {
+                    actions.push(RmbDispatchAction::ExecutePhase2aPointerWake {
                         index,
                         cursor_x,
                         cursor_y,
                         donor_kind,
                         donor_hwnd_raw,
                         local_center,
+                        target_point,
+                    });
+                }
+                RmbDispatchPhase::PointerWake {
+                    index,
+                    cursor_x,
+                    cursor_y,
+                    donor_kind,
+                    donor_hwnd_raw,
+                    restore_cursor,
+                    pre_inject_fg_raw,
+                } => {
+                    self.phase = RmbDispatchPhase::Idle;
+                    actions.push(RmbDispatchAction::CancelStageTimer);
+                    actions.push(RmbDispatchAction::ExecutePhase2bRightDown {
+                        index,
+                        cursor_x,
+                        cursor_y,
+                        donor_kind,
+                        donor_hwnd_raw,
+                        restore_cursor,
+                        pre_inject_fg_raw,
+                    });
+                }
+                RmbDispatchPhase::RightDown {
+                    index,
+                    cursor_x,
+                    cursor_y,
+                    donor_kind,
+                    donor_hwnd_raw,
+                    restore_cursor,
+                    pre_inject_fg_raw,
+                    menu_started_early,
+                } => {
+                    self.pending_menu_started_early = menu_started_early;
+                    self.phase = RmbDispatchPhase::Idle;
+                    actions.push(RmbDispatchAction::CancelStageTimer);
+                    actions.push(RmbDispatchAction::ExecutePhase2cRightUp {
+                        index,
+                        cursor_x,
+                        cursor_y,
+                        donor_kind,
+                        donor_hwnd_raw,
+                        restore_cursor,
+                        pre_inject_fg_raw,
                     });
                 }
                 _ => {
                     actions.push(RmbDispatchAction::CancelStageTimer);
                 }
             },
-            RmbDispatchEvent::InjectionCompleted {
+            RmbDispatchEvent::RightUpCompleted {
                 donor_kind,
                 restore_cursor,
                 now_ms,
             } => {
-                self.phase = RmbDispatchPhase::Phase2InjectedAwaitingCleanup {
-                    donor_kind,
-                    restore_cursor,
-                    injected_at_ms: now_ms,
-                };
+                let opened_early = std::mem::take(&mut self.pending_menu_started_early);
                 actions.push(RmbDispatchAction::CancelStageTimer);
-                actions.push(RmbDispatchAction::ArmCleanupTimer {
-                    delay_ms: OVERFLOW_DONOR_CLEANUP_DELAY_MS,
-                });
-                actions.push(RmbDispatchAction::ArmMenuGuardTimer {
-                    delay_ms: OVERFLOW_MENU_GUARD_TIMEOUT_MS,
-                });
+                actions.push(RmbDispatchAction::ReleaseClickThrough);
+                if opened_early {
+                    self.phase = RmbDispatchPhase::Idle;
+                    actions.push(RmbDispatchAction::CancelCleanupTimer);
+                    actions.push(RmbDispatchAction::CancelMenuGuardTimer);
+                    actions.push(RmbDispatchAction::CleanupDonor {
+                        donor_kind,
+                        restore_cursor,
+                        send_inactive: false,
+                    });
+                } else {
+                    self.phase = RmbDispatchPhase::CleanupDelay {
+                        donor_kind,
+                        restore_cursor,
+                        right_up_at_ms: now_ms,
+                    };
+                    actions.push(RmbDispatchAction::ArmCleanupTimer {
+                        delay_ms: OVERFLOW_DONOR_CLEANUP_DELAY_MS,
+                    });
+                    actions.push(RmbDispatchAction::ArmMenuGuardTimer {
+                        delay_ms: OVERFLOW_MENU_GUARD_TIMEOUT_MS,
+                    });
+                }
             }
             RmbDispatchEvent::ImmediatePostCompleted { now_ms } => {
-                self.phase = RmbDispatchPhase::Phase3AwaitingMenuGuard {
-                    injected_at_ms: now_ms,
+                self.pending_menu_started_early = false;
+                self.phase = RmbDispatchPhase::AwaitingMenuGuard {
+                    right_up_at_ms: now_ms,
                 };
                 actions.push(RmbDispatchAction::CancelStageTimer);
                 actions.push(RmbDispatchAction::CancelCleanupTimer);
+                actions.push(RmbDispatchAction::ReleaseClickThrough);
                 actions.push(RmbDispatchAction::ArmMenuGuardTimer {
                     delay_ms: OVERFLOW_MENU_GUARD_TIMEOUT_MS,
                 });
             }
             RmbDispatchEvent::MenuPopupStarted => match self.phase {
-                RmbDispatchPhase::Phase2InjectedAwaitingCleanup {
+                RmbDispatchPhase::RightDown {
+                    ref mut menu_started_early,
+                    ..
+                } => {
+                    // Still finish sending RIGHTUP so the button isn't stuck down, then clean up early.
+                    *menu_started_early = true;
+                }
+                RmbDispatchPhase::CleanupDelay {
                     donor_kind,
                     restore_cursor,
                     ..
@@ -683,30 +888,31 @@ impl RmbDispatchFsm {
                         send_inactive: false,
                     });
                 }
-                RmbDispatchPhase::Phase3AwaitingMenuGuard { .. } => {
+                RmbDispatchPhase::AwaitingMenuGuard { .. } => {
                     self.phase = RmbDispatchPhase::Idle;
                     actions.push(RmbDispatchAction::CancelMenuGuardTimer);
                 }
-                // Ignore spurious events arriving during Phase 1 before Phase 2 injection.
+                // Ignore spurious events arriving before RIGHTDOWN.
                 RmbDispatchPhase::Idle
-                | RmbDispatchPhase::Phase1AwaitingOpen { .. }
-                | RmbDispatchPhase::Phase1Settling { .. } => {}
+                | RmbDispatchPhase::HydrateWait { .. }
+                | RmbDispatchPhase::AlignSettle { .. }
+                | RmbDispatchPhase::PointerWake { .. } => {}
             },
             RmbDispatchEvent::CleanupTimerFired { now_ms } => {
-                if let RmbDispatchPhase::Phase2InjectedAwaitingCleanup {
+                if let RmbDispatchPhase::CleanupDelay {
                     donor_kind,
                     restore_cursor,
-                    injected_at_ms,
+                    right_up_at_ms,
                 } = self.phase
                 {
-                    let elapsed = now_ms.saturating_sub(injected_at_ms);
+                    let elapsed = now_ms.saturating_sub(right_up_at_ms);
                     if elapsed < OVERFLOW_DONOR_CLEANUP_DELAY_MS as u64 {
                         let remaining = (OVERFLOW_DONOR_CLEANUP_DELAY_MS as u64 - elapsed) as u32;
                         actions.push(RmbDispatchAction::ArmCleanupTimer {
                             delay_ms: remaining.max(1),
                         });
                     } else {
-                        self.phase = RmbDispatchPhase::Phase3AwaitingMenuGuard { injected_at_ms };
+                        self.phase = RmbDispatchPhase::AwaitingMenuGuard { right_up_at_ms };
                         actions.push(RmbDispatchAction::CancelCleanupTimer);
                         actions.push(RmbDispatchAction::CleanupDonor {
                             donor_kind,
@@ -719,8 +925,8 @@ impl RmbDispatchFsm {
                 }
             }
             RmbDispatchEvent::MenuGuardTimerFired { now_ms } => match self.phase {
-                RmbDispatchPhase::Phase3AwaitingMenuGuard { injected_at_ms } => {
-                    let elapsed = now_ms.saturating_sub(injected_at_ms);
+                RmbDispatchPhase::AwaitingMenuGuard { right_up_at_ms } => {
+                    let elapsed = now_ms.saturating_sub(right_up_at_ms);
                     if elapsed < OVERFLOW_MENU_GUARD_TIMEOUT_MS as u64 {
                         let remaining = (OVERFLOW_MENU_GUARD_TIMEOUT_MS as u64 - elapsed) as u32;
                         actions.push(RmbDispatchAction::ArmMenuGuardTimer {
@@ -732,12 +938,12 @@ impl RmbDispatchFsm {
                         actions.push(RmbDispatchAction::ResetStuckContextMenu);
                     }
                 }
-                RmbDispatchPhase::Phase2InjectedAwaitingCleanup {
+                RmbDispatchPhase::CleanupDelay {
                     donor_kind,
                     restore_cursor,
-                    injected_at_ms,
+                    right_up_at_ms,
                 } => {
-                    let elapsed = now_ms.saturating_sub(injected_at_ms);
+                    let elapsed = now_ms.saturating_sub(right_up_at_ms);
                     if elapsed < OVERFLOW_MENU_GUARD_TIMEOUT_MS as u64 {
                         let remaining = (OVERFLOW_MENU_GUARD_TIMEOUT_MS as u64 - elapsed) as u32;
                         actions.push(RmbDispatchAction::ArmMenuGuardTimer {
@@ -760,26 +966,36 @@ impl RmbDispatchFsm {
                 }
             },
             RmbDispatchEvent::Abort => {
+                let release_stuck_btn = matches!(self.phase, RmbDispatchPhase::RightDown { .. });
                 let pending_cleanup = match self.phase {
-                    RmbDispatchPhase::Phase1Settling { donor_kind, .. } => {
-                        Some((donor_kind, None))
+                    RmbDispatchPhase::HydrateWait { .. } => Some((RmbDonorKind::Overflow, None)),
+                    RmbDispatchPhase::AlignSettle { donor_kind, .. } => Some((donor_kind, None)),
+                    RmbDispatchPhase::PointerWake {
+                        donor_kind,
+                        restore_cursor,
+                        ..
                     }
-                    RmbDispatchPhase::Phase1AwaitingOpen { .. } => {
-                        Some((RmbDonorKind::Overflow, None))
+                    | RmbDispatchPhase::RightDown {
+                        donor_kind,
+                        restore_cursor,
+                        ..
                     }
-                    RmbDispatchPhase::Phase2InjectedAwaitingCleanup {
+                    | RmbDispatchPhase::CleanupDelay {
                         donor_kind,
                         restore_cursor,
                         ..
                     } => Some((donor_kind, restore_cursor)),
-                    RmbDispatchPhase::Idle | RmbDispatchPhase::Phase3AwaitingMenuGuard { .. } => {
-                        None
-                    }
+                    RmbDispatchPhase::Idle | RmbDispatchPhase::AwaitingMenuGuard { .. } => None,
                 };
+                self.pending_menu_started_early = false;
                 self.phase = RmbDispatchPhase::Idle;
                 actions.push(RmbDispatchAction::CancelStageTimer);
                 actions.push(RmbDispatchAction::CancelCleanupTimer);
                 actions.push(RmbDispatchAction::CancelMenuGuardTimer);
+                if release_stuck_btn {
+                    actions.push(RmbDispatchAction::ReleaseStuckRightButton);
+                }
+                actions.push(RmbDispatchAction::ReleaseClickThrough);
                 if let Some((donor_kind, restore_cursor)) = pending_cleanup {
                     actions.push(RmbDispatchAction::CleanupDonor {
                         donor_kind,
@@ -797,25 +1013,153 @@ impl RmbDispatchFsm {
 pub enum RightClickDispatchOutcome {
     /// Completed immediately (classic `ToolbarWindow32` `PostMessage`); no donor cleanup needed.
     CompletedNoCleanupNeeded,
-    /// Phase 1a: overflow donor was closed and `ChevronIconView` was invoked once; wait on
-    /// `TIMER_OVERFLOW_RMB_STAGE` (`20ms`, up to 4 attempts) for the donor window to open.
-    AwaitingOverflowDonorOpen,
+    /// Phase 1a: waiting on `TIMER_OVERFLOW_RMB_STAGE` (`30ms`, up to 6 attempts = `180ms`) for
+    /// XAML island visibility + live UIA target `NotifyItemIcon` hydration.
+    AwaitingHydration,
     /// Phase 1b: donor window (`Overflow` or `MainTray`) is prepared (`LWA_ALPHA = 1`, no
-    /// `WS_EX_TRANSPARENT`, `HWND_TOPMOST`) and aligned; wait `~35ms` settle timer before Phase 2.
-    PreparedAwaitingSettle {
+    /// `WS_EX_TRANSPARENT`, `HWND_TOPMOST`) and aligned from live bounds; wait `30ms` settle.
+    AlignedAwaitingSettle {
         donor_kind: RmbDonorKind,
         donor_hwnd_raw: isize,
         local_center: Option<(i32, i32)>,
+        target_point: Option<(i32, i32)>,
     },
-    /// Phase 2: `WindowFromPoint` verified and `SendInput` executed; arm `160ms` cleanup timer
-    /// and `800ms` menu guard timer.
-    InjectedNeedsDonorCleanup {
+    /// Phase 2a: `WindowFromPoint` verified and pointer micro-move sent; wait `25ms` before `RIGHTDOWN`.
+    PointerWakeSent {
+        donor_kind: RmbDonorKind,
+        donor_hwnd_raw: isize,
+        restore_cursor: Option<(i32, i32)>,
+        pre_inject_fg_raw: isize,
+    },
+    /// Phase 2b: `MOUSEEVENTF_RIGHTDOWN` sent; wait `25ms` before `RIGHTUP`.
+    RightDownSent {
+        donor_kind: RmbDonorKind,
+        donor_hwnd_raw: isize,
+        restore_cursor: Option<(i32, i32)>,
+        pre_inject_fg_raw: isize,
+    },
+    /// Phase 2c: `MOUSEEVENTF_RIGHTUP` sent (or fallback `VK_APPS` sent); release click-through
+    /// immediately and arm `350ms` cleanup timer + `1200ms` menu guard timer from `RIGHTUP`.
+    RightUpCompleted {
         donor_kind: RmbDonorKind,
         restore_cursor: Option<(i32, i32)>,
         pre_inject_fg_raw: isize,
     },
     /// Entry missing or failed.
     Failed,
+}
+
+/// Live UIA candidate read from an open overflow XAML island during Phase 1 hydration polling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveOverflowIconCandidate {
+    pub label: String,
+    pub automation_id: String,
+    pub is_unnamed: bool,
+    pub rect: RectPx,
+    pub local_center: Option<(i32, i32)>,
+}
+
+/// Pure matcher resolving a target `OverflowIconEntry`'s live `local_center` from hydrated UIA
+/// buttons inside `TopLevelWindowForOverflowXamlIsland` / `NotifyIconOverflowWindow`.
+///
+/// Rejects unhydrated candidates whose `BoundingRectangle` is zero or outside `ov_rect`.
+#[allow(clippy::too_many_arguments)]
+pub fn match_live_overflow_candidate(
+    candidates: &[LiveOverflowIconCandidate],
+    ov_rect: RectPx,
+    target_name: &str,
+    target_aid: &str,
+    target_is_unnamed: bool,
+    target_source_ordinal: usize,
+    target_unnamed_ordinal: Option<usize>,
+    cached_local_center: Option<(i32, i32)>,
+) -> Option<(i32, i32)> {
+    let valid_local = |c: &LiveOverflowIconCandidate| -> Option<(i32, i32)> {
+        if c.rect.width() <= 0 || c.rect.height() <= 0 {
+            return None;
+        }
+        let (lx, ly) = c.local_center.or_else(|| compute_icon_local_center(ov_rect, c.rect))?;
+        if lx > 0 && ly > 0 && lx < ov_rect.width() && ly < ov_rect.height() {
+            Some((lx, ly))
+        } else {
+            None
+        }
+    };
+
+    if !target_is_unnamed {
+        let target_trimmed = target_name.trim();
+        if !target_trimmed.is_empty() {
+            if let Some(lc) = candidates
+                .iter()
+                .find(|c| !c.is_unnamed && c.label.trim().eq_ignore_ascii_case(target_trimmed))
+                .and_then(valid_local)
+            {
+                return Some(lc);
+            }
+        }
+        if !is_generic_tray_aid(target_aid) {
+            let aid_trimmed = target_aid.trim();
+            if let Some(lc) = candidates
+                .iter()
+                .find(|c| {
+                    !is_generic_tray_aid(&c.automation_id)
+                        && c.automation_id.trim().eq_ignore_ascii_case(aid_trimmed)
+                })
+                .and_then(valid_local)
+            {
+                return Some(lc);
+            }
+        }
+        let target_primary = primary_app_name(target_trimmed);
+        if !target_primary.is_empty() {
+            if let Some(lc) = candidates
+                .iter()
+                .find(|c| {
+                    !c.is_unnamed
+                        && primary_app_name(&c.label).eq_ignore_ascii_case(&target_primary)
+                })
+                .and_then(valid_local)
+            {
+                return Some(lc);
+            }
+        }
+        return None;
+    }
+
+    // Unnamed target (e.g. Antigravity / AmneziaVPN): match by exact window ordinal first,
+    // then unnamed-only ordinal, then nearest unnamed candidate to cached local_center.
+    if let Some(cand) = candidates.get(target_source_ordinal) {
+        if cand.is_unnamed {
+            if let Some(lc) = valid_local(cand) {
+                return Some(lc);
+            }
+        }
+    }
+    if let Some(u_ord) = target_unnamed_ordinal {
+        if let Some(lc) = candidates
+            .iter()
+            .filter(|c| c.is_unnamed)
+            .nth(u_ord)
+            .and_then(valid_local)
+        {
+            return Some(lc);
+        }
+    }
+    if let Some((cx, cy)) = cached_local_center {
+        if let Some((_, lc)) = candidates
+            .iter()
+            .filter(|c| c.is_unnamed)
+            .filter_map(|c| {
+                let lc = valid_local(c)?;
+                let dist = (lc.0 - cx).abs() + (lc.1 - cy).abs();
+                Some((dist, lc))
+            })
+            .min_by_key(|(d, _)| *d)
+        {
+            return Some(lc);
+        }
+    }
+    candidates.get(target_source_ordinal).and_then(valid_local)
 }
 
 #[derive(Debug, Clone)]
@@ -902,6 +1246,8 @@ pub struct OverflowIconEntry {
     pub source_ctx: TrayScanContext,
     pub source: TrayIconSource,
     pub source_index: usize,
+    pub source_ordinal: usize,
+    pub unnamed_ordinal: Option<usize>,
     pub local_center: Option<(i32, i32)>,
     pub screen_center: Option<(i32, i32)>,
     pub source_win_size: (i32, i32),
@@ -2679,33 +3025,34 @@ fn make_mouse_input(dx: i32, dy: i32, flags: windows::Win32::UI::Input::Keyboard
     }
 }
 
-fn send_synthetic_right_click_in_place() {
+/// Step 2a (Overflow): micro-nudge the pointer `+1px` / `-1px` in place so XAML `InputSite`
+/// fires `PointerEntered` / hover on the aligned `NotifyItemIcon` without displacing the cursor.
+fn send_synthetic_pointer_wake_in_place() {
     let inputs = [
-        make_mouse_input(0, 0, MOUSEEVENTF_RIGHTDOWN),
-        make_mouse_input(0, 0, MOUSEEVENTF_RIGHTUP),
+        make_mouse_input(1, 0, MOUSEEVENTF_MOVE),
+        make_mouse_input(-1, 0, MOUSEEVENTF_MOVE),
     ];
     send_synthetic_input_batch(&inputs);
 }
 
-fn send_atomic_right_click_and_restore_cursor(
-    target_x: i32,
-    target_y: i32,
-    restore_x: i32,
-    restore_y: i32,
-) {
-    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
-    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
-    let (tx_abs, ty_abs) = screen_to_virtual_desktop_abs(target_x, target_y, vx, vy, vw, vh);
-    let (rx_abs, ry_abs) = screen_to_virtual_desktop_abs(restore_x, restore_y, vx, vy, vw, vh);
-    let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    let inputs = [
-        make_mouse_input(tx_abs, ty_abs, move_flags),
-        make_mouse_input(0, 0, MOUSEEVENTF_RIGHTDOWN),
-        make_mouse_input(0, 0, MOUSEEVENTF_RIGHTUP),
-        make_mouse_input(rx_abs, ry_abs, move_flags),
-    ];
+/// Step 2a (MainTray): moves cursor directly onto `(target_x, target_y)` inside `Shell_TrayWnd`
+/// and sends a `+1px` / `-1px` micro-nudge to guarantee `PointerEntered` / hover before `RIGHTDOWN`.
+fn send_synthetic_pointer_wake_at(target_x: i32, target_y: i32) {
+    unsafe {
+        let _ = SetCursorPos(target_x, target_y);
+    }
+    send_synthetic_pointer_wake_in_place();
+}
+
+/// Step 2b: sends only `MOUSEEVENTF_RIGHTDOWN` tagged with `AURABAR_SYNTHETIC_INPUT_TAG`.
+fn send_synthetic_right_down() {
+    let inputs = [make_mouse_input(0, 0, MOUSEEVENTF_RIGHTDOWN)];
+    send_synthetic_input_batch(&inputs);
+}
+
+/// Step 2c (and abort failsafe): sends only `MOUSEEVENTF_RIGHTUP` tagged with `AURABAR_SYNTHETIC_INPUT_TAG`.
+pub fn send_synthetic_right_up() {
+    let inputs = [make_mouse_input(0, 0, MOUSEEVENTF_RIGHTUP)];
     send_synthetic_input_batch(&inputs);
 }
 
@@ -3679,6 +4026,7 @@ impl OverflowTrayBridge {
         };
         let source_win_size = (win_rect.width().max(0), win_rect.height().max(0));
         let mut captured_surface: Option<Option<CapturedWindowSurface>> = None;
+        let mut window_unnamed_ordinal = 0usize;
 
         let len = unsafe { all.Length() }.unwrap_or(0).min(MAX_UIA_DESCENDANTS);
         for idx in 0..len {
@@ -3738,6 +4086,13 @@ impl OverflowTrayBridge {
                 };
 
             let is_unnamed = name.trim().is_empty();
+            let this_unnamed_ordinal = if is_unnamed {
+                let ord = window_unnamed_ordinal;
+                window_unnamed_ordinal += 1;
+                Some(ord)
+            } else {
+                None
+            };
             let unique_key = if is_unnamed {
                 *unnamed_counter += 1;
                 let (placeholder, key) = make_unnamed_tray_icon_identity(
@@ -3864,6 +4219,8 @@ impl OverflowTrayBridge {
                 source_ctx: ctx,
                 source,
                 source_index: out.len(),
+                source_ordinal: out.len() - before,
+                unnamed_ordinal: this_unnamed_ordinal,
                 local_center,
                 screen_center,
                 source_win_size,
@@ -3904,7 +4261,13 @@ impl OverflowTrayBridge {
                     let fallback_local = existing.local_center;
                     let fallback_screen = existing.screen_center;
                     let fallback_win_size = existing.source_win_size;
+                    let fallback_source_ordinal = existing.source_ordinal;
+                    let fallback_unnamed_ordinal = existing.unnamed_ordinal;
                     *existing = new_entry;
+                    existing.source_ordinal = fallback_source_ordinal;
+                    if existing.unnamed_ordinal.is_none() {
+                        existing.unnamed_ordinal = fallback_unnamed_ordinal;
+                    }
                     if existing.icon_snapshot.is_none() {
                         existing.icon_snapshot = fallback_snap;
                         existing.snapshot_cache_key = fallback_key;
@@ -4193,68 +4556,130 @@ impl OverflowTrayBridge {
         &self.fallback_entries
     }
 
-    fn resolve_overflow_local_center(
-        &self,
+    pub fn entry_source(&self, index: usize) -> Option<TrayIconSource> {
+        self.fallback_entries.get(index).map(|e| e.source)
+    }
+
+    /// Queries the live UIA tree inside `ov_hwnd` (`TopLevelWindowForOverflowXamlIsland` /
+    /// `NotifyIconOverflowWindow`) to confirm XAML has finished hydrating child `NotifyItemIcon`
+    /// controls and resolves the target button's **live** `local_center` from its current
+    /// `BoundingRectangle`.
+    ///
+    /// Returns `None` while XAML is still hydrating (0 buttons, target missing, or zero bounds).
+    fn find_live_overflow_target_local_center(
+        &mut self,
         entry: &OverflowIconEntry,
         ov_hwnd: HWND,
         ov_rect: RectPx,
     ) -> Option<(i32, i32)> {
-        let cur_size = (ov_rect.width(), ov_rect.height());
-        if let Some(lc) = entry.local_center {
-            if cur_size == entry.source_win_size && cur_size.0 > 0 && cur_size.1 > 0 {
-                return Some(lc);
-            }
+        if ov_hwnd.is_invalid()
+            || !unsafe { IsWindowVisible(ov_hwnd).as_bool() }
+            || ov_rect.width() <= 32
+            || ov_rect.height() <= 32
+        {
+            return None;
         }
-        if let Ok(br) = unsafe { entry.element.CurrentBoundingRectangle() } {
-            if let Some(lc) = compute_icon_local_center(ov_rect, RectPx::from(br)) {
-                return Some(lc);
+        let uia = self.ensure_uia()?;
+        let root = unsafe { uia.ElementFromHandle(ov_hwnd) }.ok()?;
+        let cond = build_tray_icon_condition(&uia, TrayScanContext::OverflowWindow)
+            .or_else(|| unsafe { uia.CreateTrueCondition() }.ok())?;
+        let all = unsafe { root.FindAll(TreeScope_Descendants, &cond) }.ok()?;
+        let len = unsafe { all.Length() }.unwrap_or(0).min(MAX_UIA_DESCENDANTS);
+
+        let mut seen_elements: Vec<IUIAutomationElement> = Vec::new();
+        let mut candidates: Vec<LiveOverflowIconCandidate> = Vec::new();
+
+        for idx in 0..len {
+            let Ok(el) = (unsafe { all.GetElement(idx) }) else {
+                continue;
+            };
+            let cls = unsafe { el.CurrentClassName() }
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let aid = unsafe { el.CurrentAutomationId() }
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let label = read_uia_element_label(&el);
+            let ct = unsafe { el.CurrentControlType() }.ok();
+            let is_button = ct == Some(UIA_ButtonControlTypeId);
+            let is_list_item = ct == Some(UIA_ListItemControlTypeId);
+            let is_actionable_kind = is_button
+                || is_notify_icon_class(&cls)
+                || aid.trim().eq_ignore_ascii_case("NotifyItemIcon")
+                || is_list_item;
+            if !is_actionable_kind {
+                continue;
             }
-        }
-        if !entry.is_unnamed {
-            if let Some(uia) = self.uia.as_ref() {
-                if let Some(found) =
-                    find_target_icon_in_hwnd(uia, ov_hwnd, &entry.name, &entry.automation_id)
-                {
-                    if let Ok(br) = unsafe { found.CurrentBoundingRectangle() } {
-                        if let Some(lc) = compute_icon_local_center(ov_rect, RectPx::from(br)) {
-                            return Some(lc);
-                        }
-                    }
-                }
+            let candidate_is_button = is_button || is_list_item;
+            if !is_notify_icon_uia_candidate_in_context(
+                &cls,
+                &aid,
+                &label,
+                candidate_is_button,
+                TrayScanContext::OverflowWindow,
+            ) {
+                continue;
             }
+            let is_unnamed = label.trim().is_empty();
+            let is_dup = seen_elements.iter().enumerate().any(|(i, existing)| {
+                let same_named = !is_unnamed
+                    && !candidates[i].is_unnamed
+                    && candidates[i].label.eq_ignore_ascii_case(&label);
+                same_named
+                    || unsafe { uia.CompareElements(existing, &el) }.is_ok_and(|b| b.as_bool())
+            });
+            if is_dup {
+                continue;
+            }
+
+            let rect = unsafe { el.CurrentBoundingRectangle() }
+                .ok()
+                .map(RectPx::from)
+                .unwrap_or_else(|| RectPx::new(0, 0, 0, 0));
+            let local_center = compute_icon_local_center(ov_rect, rect);
+            seen_elements.push(el);
+            candidates.push(LiveOverflowIconCandidate {
+                label,
+                automation_id: aid,
+                is_unnamed,
+                rect,
+                local_center,
+            });
         }
-        entry.local_center
+
+        let matched = match_live_overflow_candidate(
+            &candidates,
+            ov_rect,
+            &entry.name,
+            &entry.automation_id,
+            entry.is_unnamed,
+            entry.source_ordinal,
+            entry.unnamed_ordinal,
+            entry.local_center,
+        );
+        debug!(
+            name = %entry.name,
+            is_unnamed = entry.is_unnamed,
+            source_ordinal = entry.source_ordinal,
+            unnamed_ordinal = ?entry.unnamed_ordinal,
+            hydrated_candidates = candidates.len(),
+            ov_rect = ?ov_rect,
+            live_local_center = ?matched,
+            "Phase 1: live XAML overflow hydration probe"
+        );
+        matched
     }
 
-    /// Phase 1 (Overflow donor): ensures the overflow donor window is prepared with `LWA_ALPHA = 1`
-    /// (never `0`, no `WS_EX_TRANSPARENT`), aligns `local_center` directly beneath `(cursor_x, cursor_y)`
-    /// via `SetWindowPos(HWND_TOPMOST)`, and returns `PreparedAwaitingSettle` so the caller waits
-    /// `OVERFLOW_RMB_SETTLE_DELAY_MS` (~35ms) for XAML `InputSite` to update geometry before Phase 2.
-    fn prepare_overflow_donor_for_settle(
-        &self,
-        index: usize,
+    fn align_overflow_donor_for_settle(
+        entry_name: &str,
         ov_hwnd: HWND,
         cursor_x: i32,
         cursor_y: i32,
+        lx: i32,
+        ly: i32,
+        source_label: &'static str,
     ) -> RightClickDispatchOutcome {
-        let Some(entry) = self.fallback_entries.get(index) else {
-            return RightClickDispatchOutcome::Failed;
-        };
         let _ = prepare_overflow_donor_invisibly(ov_hwnd, true);
-        let mut raw_rect = RECT::default();
-        if unsafe { GetWindowRect(ov_hwnd, &mut raw_rect).is_err() } {
-            return RightClickDispatchOutcome::Failed;
-        }
-        let ov_rect = RectPx::from(raw_rect);
-        let Some((lx, ly)) = self.resolve_overflow_local_center(entry, ov_hwnd, ov_rect) else {
-            debug!(
-                name = %entry.name,
-                hwnd = format_args!("0x{:X}", ov_hwnd.0 as isize),
-                "Could not resolve local center inside overflow donor"
-            );
-            return RightClickDispatchOutcome::Failed;
-        };
-
         let (new_left, new_top) =
             compute_donor_window_origin_for_cursor(cursor_x, cursor_y, lx, ly);
         unsafe {
@@ -4269,19 +4694,57 @@ impl OverflowTrayBridge {
             );
         }
         debug!(
-            name = %entry.name,
+            name = %entry_name,
             hwnd = format_args!("0x{:X}", ov_hwnd.0 as isize),
             local_center = ?(lx, ly),
             donor_origin = ?(new_left, new_top),
             cursor = ?(cursor_x, cursor_y),
             settle_ms = OVERFLOW_RMB_SETTLE_DELAY_MS,
-            "Phase 1: aligned overflow donor (LWA_ALPHA=1, HWND_TOPMOST); awaiting settle timer"
+            coords = source_label,
+            "Phase 1b: aligned overflow donor (LWA_ALPHA=1, HWND_TOPMOST); awaiting settle timer"
         );
-        RightClickDispatchOutcome::PreparedAwaitingSettle {
+        RightClickDispatchOutcome::AlignedAwaitingSettle {
             donor_kind: RmbDonorKind::Overflow,
             donor_hwnd_raw: ov_hwnd.0 as isize,
             local_center: Some((lx, ly)),
+            target_point: Some((cursor_x, cursor_y)),
         }
+    }
+
+    fn resolve_main_tray_target_point(
+        &mut self,
+        entry: &OverflowIconEntry,
+        tray_hwnd: HWND,
+        local_center: Option<(i32, i32)>,
+    ) -> Option<(i32, i32)> {
+        if let Ok(br) = unsafe { entry.element.CurrentBoundingRectangle() } {
+            let r = RectPx::from(br);
+            if r.width() > 0 && r.height() > 0 {
+                return Some((r.left + r.width() / 2, r.top + r.height() / 2));
+            }
+        }
+        if !entry.is_unnamed {
+            if let Some(uia) = self.ensure_uia() {
+                if let Some(found) =
+                    find_target_icon_in_hwnd(&uia, tray_hwnd, &entry.name, &entry.automation_id)
+                {
+                    if let Ok(br) = unsafe { found.CurrentBoundingRectangle() } {
+                        let r = RectPx::from(br);
+                        if r.width() > 0 && r.height() > 0 {
+                            return Some((r.left + r.width() / 2, r.top + r.height() / 2));
+                        }
+                    }
+                }
+            }
+        }
+        let mut raw_rect = RECT::default();
+        if unsafe { GetWindowRect(tray_hwnd, &mut raw_rect).is_ok() } {
+            let tray_rect = RectPx::from(raw_rect);
+            if let Some((lx, ly)) = local_center.or(entry.local_center) {
+                return Some(compute_stationary_donor_click_point(tray_rect, lx, ly));
+            }
+        }
+        entry.screen_center
     }
 
     /// Phase 1 start: prepares the donor window (`Overflow` or `MainTray`) asynchronously without
@@ -4300,6 +4763,7 @@ impl OverflowTrayBridge {
             name = %entry.name,
             source = ?entry.source,
             source_ctx = ?entry.source_ctx,
+            source_ordinal = entry.source_ordinal,
             local_center = ?entry.local_center,
             screen_center = ?entry.screen_center,
             cursor = ?(cursor_x, cursor_y),
@@ -4336,7 +4800,7 @@ impl OverflowTrayBridge {
             }
         }
 
-        // Case B: Pinned 3rd-party icon on Shell_TrayWnd (Phase 1 prep -> settle timer -> Phase 2 inject).
+        // Case B: Pinned 3rd-party icon on Shell_TrayWnd (Phase 1b settle -> Phase 2a/2b/2c).
         if entry.source == TrayIconSource::MainTray {
             let _ = wake_shell_tray_invisibly();
             set_shell_tray_hit_testable(true);
@@ -4345,16 +4809,20 @@ impl OverflowTrayBridge {
                 .ok()
                 .filter(|h| !h.is_invalid());
             if let Some(tray) = tray_hwnd {
+                let target_point =
+                    self.resolve_main_tray_target_point(&entry, tray, entry.local_center);
                 debug!(
                     name = %entry.name,
                     hwnd = format_args!("0x{:X}", tray.0 as isize),
+                    ?target_point,
                     settle_ms = OVERFLOW_RMB_SETTLE_DELAY_MS,
-                    "Phase 1: armed Shell_TrayWnd donor (LWA_ALPHA=1, HWND_TOPMOST); awaiting settle timer"
+                    "Phase 1b: armed Shell_TrayWnd donor (LWA_ALPHA=1, HWND_TOPMOST); awaiting settle timer"
                 );
-                return RightClickDispatchOutcome::PreparedAwaitingSettle {
+                return RightClickDispatchOutcome::AlignedAwaitingSettle {
                     donor_kind: RmbDonorKind::MainTray,
                     donor_hwnd_raw: tray.0 as isize,
                     local_center: entry.local_center,
+                    target_point,
                 };
             }
             set_shell_tray_hit_testable(false);
@@ -4363,14 +4831,26 @@ impl OverflowTrayBridge {
         }
 
         // Case C: Overflow icon hosted inside TopLevelWindowForOverflowXamlIsland / NotifyIconOverflowWindow.
-        let ov_status = probe_overflow_window_status();
-        if let Some(st) = ov_status.filter(|s| s.is_open_and_readable()) {
-            return self.prepare_overflow_donor_for_settle(
-                index,
-                HWND(st.hwnd_raw as *mut _),
-                cursor_x,
-                cursor_y,
-            );
+        // If already open AND live UIA hydration already has the target button with non-zero bounds,
+        // align immediately from the live BoundingRectangle and enter the 30ms settle step.
+        if let Some(st) = probe_overflow_window_status().filter(|s| s.is_open_and_readable()) {
+            let ov_hwnd = HWND(st.hwnd_raw as *mut _);
+            let _ = prepare_overflow_donor_invisibly(ov_hwnd, true);
+            if let Some((lx, ly)) =
+                self.find_live_overflow_target_local_center(&entry, ov_hwnd, st.rect)
+            {
+                return Self::align_overflow_donor_for_settle(
+                    &entry.name,
+                    ov_hwnd,
+                    cursor_x,
+                    cursor_y,
+                    lx,
+                    ly,
+                    "live_uia",
+                );
+            }
+            // Open but not yet hydrated: enter HydrateWait without double-toggling chevron!
+            return RightClickDispatchOutcome::AwaitingHydration;
         }
 
         let _ = wake_shell_tray_invisibly();
@@ -4381,78 +4861,67 @@ impl OverflowTrayBridge {
             sleep_shell_tray_after_overflow_wake();
             return RightClickDispatchOutcome::Failed;
         }
-
-        // Fast immediate check in case Explorer opened the flyout synchronously -> still wait settle timer!
-        if let Some(st) = probe_overflow_window_status().filter(|s| s.is_open_and_readable()) {
-            return self.prepare_overflow_donor_for_settle(
-                index,
-                HWND(st.hwnd_raw as *mut _),
-                cursor_x,
-                cursor_y,
-            );
-        }
         prepare_all_overflow_donors_invisibly(true);
-        RightClickDispatchOutcome::AwaitingOverflowDonorOpen
+        // Always enter HydrateWait after Chevron.Invoke() so XAML gets real time to hydrate
+        // child NotifyItemIcon controls and finish layout (30ms step, up to 6 attempts = 180ms).
+        RightClickDispatchOutcome::AwaitingHydration
     }
 
-    /// Phase 1a retry called from `TIMER_OVERFLOW_RMB_STAGE` while waiting for an invoked
-    /// overflow donor window to become open and readable.
-    pub fn dispatch_right_click_open_retry(
+    /// Phase 1a poll called from `TIMER_OVERFLOW_RMB_STAGE` (`30ms` step, up to 6 attempts = `180ms`):
+    /// verifies `TopLevelWindowForOverflowXamlIsland` is visible with non-zero `RECT` AND that the
+    /// target `NotifyItemIcon` exists in live UIA with a non-zero `BoundingRectangle`.
+    pub fn dispatch_right_click_hydrate_poll(
         &mut self,
         index: usize,
         cursor_x: i32,
         cursor_y: i32,
         is_final_attempt: bool,
     ) -> RightClickDispatchOutcome {
-        prepare_all_overflow_donors_invisibly(true);
-        if let Some(st) = probe_overflow_window_status().filter(|s| s.is_open_and_readable()) {
-            return self.prepare_overflow_donor_for_settle(
-                index,
-                HWND(st.hwnd_raw as *mut _),
-                cursor_x,
-                cursor_y,
-            );
-        }
-
-        if !is_final_attempt {
-            return RightClickDispatchOutcome::AwaitingOverflowDonorOpen;
-        }
-
         let Some(entry) = self.fallback_entries.get(index).cloned() else {
             cleanup_overflow_donors_after_rmb(true);
             sleep_shell_tray_after_overflow_wake();
             return RightClickDispatchOutcome::Failed;
         };
 
-        if let Some(ov_hwnd) = find_all_overflow_hwnds().into_iter().next() {
+        prepare_all_overflow_donors_invisibly(true);
+        if let Some(st) = probe_overflow_window_status().filter(|s| s.is_open_and_readable()) {
+            let ov_hwnd = HWND(st.hwnd_raw as *mut _);
+            let _ = prepare_overflow_donor_invisibly(ov_hwnd, true);
+            if let Some((lx, ly)) =
+                self.find_live_overflow_target_local_center(&entry, ov_hwnd, st.rect)
+            {
+                return Self::align_overflow_donor_for_settle(
+                    &entry.name,
+                    ov_hwnd,
+                    cursor_x,
+                    cursor_y,
+                    lx,
+                    ly,
+                    "live_uia",
+                );
+            }
+        }
+
+        if !is_final_attempt {
+            return RightClickDispatchOutcome::AwaitingHydration;
+        }
+
+        // Final-attempt fallback after 180ms: use cached local_center if the donor window exists
+        // and matches known geometry, still running the full settle + 2a/2b/2c sequence.
+        if let Some(ov_hwnd) = find_visible_native_overflow_hwnd()
+            .or_else(|| find_all_overflow_hwnds().into_iter().next())
+        {
             if let Some((lx, ly)) = entry.local_center {
                 if entry.source_win_size.0 > 32 && entry.source_win_size.1 > 32 {
-                    let _ = prepare_overflow_donor_invisibly(ov_hwnd, true);
-                    let (new_left, new_top) =
-                        compute_donor_window_origin_for_cursor(cursor_x, cursor_y, lx, ly);
-                    unsafe {
-                        let _ = SetWindowPos(
-                            ov_hwnd,
-                            Some(HWND_TOPMOST),
-                            new_left,
-                            new_top,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                        );
-                    }
-                    debug!(
-                        name = %entry.name,
-                        hwnd = format_args!("0x{:X}", ov_hwnd.0 as isize),
-                        local_center = ?(lx, ly),
-                        donor_origin = ?(new_left, new_top),
-                        "Phase 1 final fallback aligned overflow donor; awaiting settle timer"
+                    return Self::align_overflow_donor_for_settle(
+                        &entry.name,
+                        ov_hwnd,
+                        cursor_x,
+                        cursor_y,
+                        lx,
+                        ly,
+                        "cached_fallback",
                     );
-                    return RightClickDispatchOutcome::PreparedAwaitingSettle {
-                        donor_kind: RmbDonorKind::Overflow,
-                        donor_hwnd_raw: ov_hwnd.0 as isize,
-                        local_center: Some((lx, ly)),
-                    };
                 }
             }
         }
@@ -4461,7 +4930,7 @@ impl OverflowTrayBridge {
         let pre_inject_fg_raw = unsafe { GetForegroundWindow() }.0 as isize;
         if unsafe { entry.element.SetFocus().is_ok() } {
             send_key_tap(VK_APPS);
-            return RightClickDispatchOutcome::InjectedNeedsDonorCleanup {
+            return RightClickDispatchOutcome::RightUpCompleted {
                 donor_kind: RmbDonorKind::Overflow,
                 restore_cursor: None,
                 pre_inject_fg_raw,
@@ -4473,19 +4942,22 @@ impl OverflowTrayBridge {
         RightClickDispatchOutcome::Failed
     }
 
-    /// Phase 2: runs after the non-blocking settle timer (`~35ms`), verifies and logs
-    /// `WindowFromPoint` (engaging the `2×2` `SetWindowRgn` fallback if `WS_EX_NOREDIRECTIONBITMAP`
-    /// caused a hit-test miss), and injects `SendInput(MOUSEEVENTF_RIGHTDOWN + RIGHTUP)`.
-    pub fn dispatch_right_click_inject(
-        &self,
+    /// Phase 2a (Pointer Wake): verifies `WindowFromPoint` (`matched_donor == true`, engaging
+    /// the `2×2` `SetWindowRgn` fallback if `WS_EX_NOREDIRECTIONBITMAP` missed) and sends a
+    /// `+1px`/`-1px` `MOUSEEVENTF_MOVE` nudge so XAML `InputSite` receives `PointerEntered`/hover
+    /// on the target `NotifyItemIcon` `25ms` before `MOUSEEVENTF_RIGHTDOWN`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_right_click_pointer_wake(
+        &mut self,
         index: usize,
         cursor_x: i32,
         cursor_y: i32,
         donor_kind: RmbDonorKind,
         donor_hwnd_raw: isize,
         local_center: Option<(i32, i32)>,
+        target_point: Option<(i32, i32)>,
     ) -> RightClickDispatchOutcome {
-        let Some(entry) = self.fallback_entries.get(index) else {
+        let Some(entry) = self.fallback_entries.get(index).cloned() else {
             return RightClickDispatchOutcome::Failed;
         };
 
@@ -4498,12 +4970,11 @@ impl OverflowTrayBridge {
                 let mut probe = probe_window_from_point(cursor_x, cursor_y, ov_hwnd);
                 let mut used_rgn_fallback = false;
                 if !probe.matched_donor {
-                    // Re-assert TOPMOST + LWA_ALPHA=1 once, or switch to 2x2 SetWindowRgn if
-                    // WS_EX_NOREDIRECTIONBITMAP conflicts with WS_EX_LAYERED hit-testing.
                     let ex = unsafe { GetWindowLongPtrW(ov_hwnd, GWL_EXSTYLE) } as u32;
                     let has_noredir = (ex & WS_EX_NOREDIRECTIONBITMAP.0) != 0;
                     if let Some((lx, ly)) = local_center {
-                        if has_noredir && apply_overflow_donor_hit_test_rgn_fallback(ov_hwnd, lx, ly)
+                        if has_noredir
+                            && apply_overflow_donor_hit_test_rgn_fallback(ov_hwnd, lx, ly)
                         {
                             used_rgn_fallback = true;
                         } else {
@@ -4536,22 +5007,13 @@ impl OverflowTrayBridge {
                     hit_pid = probe.pid,
                     matched_donor = probe.matched_donor,
                     used_rgn_fallback,
-                    "Phase 2: pre-SendInput WindowFromPoint check"
+                    "Phase 2a: PointerWake WindowFromPoint check + micro-move"
                 );
                 let pre_inject_fg_raw = unsafe { GetForegroundWindow() }.0 as isize;
-                send_synthetic_right_click_in_place();
-                debug!(
-                    name = %entry.name,
-                    hwnd = format_args!("0x{:X}", ov_hwnd.0 as isize),
-                    ?local_center,
-                    cursor = ?(cursor_x, cursor_y),
-                    matched_donor = probe.matched_donor,
-                    used_rgn_fallback,
-                    cleanup_delay_ms = OVERFLOW_DONOR_CLEANUP_DELAY_MS,
-                    "Phase 2: injected stationary RMB into overflow donor"
-                );
-                RightClickDispatchOutcome::InjectedNeedsDonorCleanup {
+                send_synthetic_pointer_wake_in_place();
+                RightClickDispatchOutcome::PointerWakeSent {
                     donor_kind: RmbDonorKind::Overflow,
+                    donor_hwnd_raw,
                     restore_cursor: None,
                     pre_inject_fg_raw,
                 }
@@ -4565,25 +5027,14 @@ impl OverflowTrayBridge {
                 }
                 .filter(|h| !h.is_invalid() && unsafe { IsWindow(Some(*h)).as_bool() });
 
-                let target_pt = tray_hwnd
-                    .and_then(|tray| {
-                        let mut raw_rect = RECT::default();
-                        unsafe { GetWindowRect(tray, &mut raw_rect).ok()? };
-                        let tray_rect = RectPx::from(raw_rect);
-                        local_center
-                            .or(entry.local_center)
-                            .map(|(lx, ly)| compute_stationary_donor_click_point(tray_rect, lx, ly))
-                    })
-                    .or(entry.screen_center)
-                    .or_else(|| {
-                        unsafe { entry.element.CurrentBoundingRectangle() }
-                            .ok()
-                            .map(RectPx::from)
-                            .filter(|r| r.width() > 0 && r.height() > 0)
-                            .map(|r| (r.left + r.width() / 2, r.top + r.height() / 2))
-                    });
-
-                let (Some(tray), Some((tx, ty))) = (tray_hwnd, target_pt) else {
+                let Some(tray) = tray_hwnd else {
+                    set_shell_tray_hit_testable(false);
+                    sleep_shell_tray_after_overflow_wake();
+                    return RightClickDispatchOutcome::Failed;
+                };
+                let resolved_target = target_point
+                    .or_else(|| self.resolve_main_tray_target_point(&entry, tray, local_center));
+                let Some((tx, ty)) = resolved_target else {
                     set_shell_tray_hit_testable(false);
                     sleep_shell_tray_after_overflow_wake();
                     return RightClickDispatchOutcome::Failed;
@@ -4600,25 +5051,86 @@ impl OverflowTrayBridge {
                     hit_class = %probe.class_name,
                     hit_pid = probe.pid,
                     matched_donor = probe.matched_donor,
-                    "Phase 2: pre-SendInput WindowFromPoint check"
+                    "Phase 2a: PointerWake WindowFromPoint check + SetCursorPos + micro-move"
                 );
                 let pre_inject_fg_raw = unsafe { GetForegroundWindow() }.0 as isize;
-                send_atomic_right_click_and_restore_cursor(tx, ty, cursor_x, cursor_y);
-                debug!(
-                    name = %entry.name,
-                    hwnd = format_args!("0x{:X}", tray.0 as isize),
-                    target = ?(tx, ty),
-                    restore_cursor = ?(cursor_x, cursor_y),
-                    matched_donor = probe.matched_donor,
-                    cleanup_delay_ms = OVERFLOW_DONOR_CLEANUP_DELAY_MS,
-                    "Phase 2: injected atomic RMB into Shell_TrayWnd donor"
-                );
-                RightClickDispatchOutcome::InjectedNeedsDonorCleanup {
+                send_synthetic_pointer_wake_at(tx, ty);
+                RightClickDispatchOutcome::PointerWakeSent {
                     donor_kind: RmbDonorKind::MainTray,
+                    donor_hwnd_raw: tray.0 as isize,
                     restore_cursor: Some((cursor_x, cursor_y)),
                     pre_inject_fg_raw,
                 }
             }
+        }
+    }
+
+    /// Phase 2b (RightDown): sends ONLY `MOUSEEVENTF_RIGHTDOWN` after the `25ms` pointer wake.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_right_click_right_down(
+        &self,
+        index: usize,
+        donor_kind: RmbDonorKind,
+        donor_hwnd_raw: isize,
+        restore_cursor: Option<(i32, i32)>,
+        pre_inject_fg_raw: isize,
+    ) -> RightClickDispatchOutcome {
+        let name = self
+            .fallback_entries
+            .get(index)
+            .map_or("<unknown>", |e| e.name.as_str());
+        send_synthetic_right_down();
+        debug!(
+            ?donor_kind,
+            name = %name,
+            donor_hwnd = format_args!("0x{donor_hwnd_raw:X}"),
+            hold_ms = OVERFLOW_RMB_RIGHT_HOLD_DELAY_MS,
+            "Phase 2b: sent MOUSEEVENTF_RIGHTDOWN; awaiting right-hold timer"
+        );
+        RightClickDispatchOutcome::RightDownSent {
+            donor_kind,
+            donor_hwnd_raw,
+            restore_cursor,
+            pre_inject_fg_raw,
+        }
+    }
+
+    /// Phase 2c (RightUp): sends ONLY `MOUSEEVENTF_RIGHTUP` after the `25ms` right-hold pause,
+    /// and for `MainTray` immediately restores the cursor to the clicked grid tile so menus open
+    /// cleanly beside the clicked icon.
+    pub fn dispatch_right_click_right_up(
+        &self,
+        index: usize,
+        donor_kind: RmbDonorKind,
+        donor_hwnd_raw: isize,
+        restore_cursor: Option<(i32, i32)>,
+        pre_inject_fg_raw: isize,
+    ) -> RightClickDispatchOutcome {
+        let name = self
+            .fallback_entries
+            .get(index)
+            .map_or("<unknown>", |e| e.name.as_str());
+        send_synthetic_right_up();
+        if donor_kind == RmbDonorKind::MainTray {
+            if let Some((rx, ry)) = restore_cursor {
+                unsafe {
+                    let _ = SetCursorPos(rx, ry);
+                }
+            }
+        }
+        debug!(
+            ?donor_kind,
+            name = %name,
+            donor_hwnd = format_args!("0x{donor_hwnd_raw:X}"),
+            ?restore_cursor,
+            cleanup_delay_ms = OVERFLOW_DONOR_CLEANUP_DELAY_MS,
+            guard_timeout_ms = OVERFLOW_MENU_GUARD_TIMEOUT_MS,
+            "Phase 2c: sent MOUSEEVENTF_RIGHTUP; arming Phase 3 cleanup and guard timers"
+        );
+        RightClickDispatchOutcome::RightUpCompleted {
+            donor_kind,
+            restore_cursor,
+            pre_inject_fg_raw,
         }
     }
 
@@ -5589,85 +6101,152 @@ mod tests {
     }
 
     #[test]
-    fn rmb_dispatch_fsm_three_phase_timing_early_menu_cleanup_and_800ms_guard() {
-        const { assert!(OVERFLOW_DONOR_CLEANUP_DELAY_MS >= 150) };
-        const { assert!(OVERFLOW_RMB_SETTLE_DELAY_MS >= 30 && OVERFLOW_RMB_SETTLE_DELAY_MS <= 40) };
-        assert_eq!(OVERFLOW_DONOR_CLEANUP_DELAY_MS, 160);
-        assert_eq!(OVERFLOW_MENU_GUARD_TIMEOUT_MS, 800);
+    fn rmb_dispatch_fsm_multistep_phases_early_cleanup_and_guard_from_right_up() {
+        assert_eq!(OVERFLOW_RMB_HYDRATE_RETRY_DELAY_MS, 30);
+        assert_eq!(OVERFLOW_RMB_HYDRATE_MAX_ATTEMPTS, 6);
+        assert_eq!(OVERFLOW_RMB_SETTLE_DELAY_MS, 30);
+        assert_eq!(OVERFLOW_RMB_POINTER_WAKE_DELAY_MS, 25);
+        assert_eq!(OVERFLOW_RMB_RIGHT_HOLD_DELAY_MS, 25);
+        assert_eq!(OVERFLOW_DONOR_CLEANUP_DELAY_MS, 350);
+        assert_eq!(OVERFLOW_MENU_GUARD_TIMEOUT_MS, 1200);
 
         let mut fsm = RmbDispatchFsm::new();
         assert!(!fsm.is_active());
+        assert!(!fsm.is_click_through_phase());
 
-        // Phase 1a -> Phase 1b (settle) -> Phase 2 (inject) -> premature cleanup blocked -> 160ms cleanup -> 800ms guard reset.
-        let acts = fsm.handle_event(RmbDispatchEvent::BeginAwaitingOpen {
+        // Phase 1a: HydrateWait (30ms step, up to 6 attempts = 180ms).
+        let acts = fsm.handle_event(RmbDispatchEvent::BeginHydrateWait {
             index: 1,
             cursor_x: 1612,
             cursor_y: 956,
-            max_attempts: 4,
+            max_attempts: OVERFLOW_RMB_HYDRATE_MAX_ATTEMPTS,
         });
         assert!(acts.contains(&RmbDispatchAction::ArmStageTimer {
-            delay_ms: OVERFLOW_RMB_OPEN_RETRY_DELAY_MS,
+            delay_ms: OVERFLOW_RMB_HYDRATE_RETRY_DELAY_MS,
         }));
         assert!(fsm.is_preparing_overflow_donor());
+        assert!(fsm.is_click_through_phase());
 
-        // Spurious foreground/menu event during Phase 1 MUST be ignored (no premature abort).
+        // Spurious menu event during Phase 1a MUST be ignored.
         assert!(fsm.handle_event(RmbDispatchEvent::MenuPopupStarted).is_empty());
 
+        // Poll hydration tick #1 (not final).
         let acts = fsm.handle_event(RmbDispatchEvent::StageTimerFired);
-        assert!(acts.contains(&RmbDispatchAction::RetryOpenOverflowDonor {
+        assert!(acts.contains(&RmbDispatchAction::PollHydration {
             index: 1,
             cursor_x: 1612,
             cursor_y: 956,
             is_final_attempt: false,
         }));
 
-        // Donor opened & aligned -> Phase 1b waits ~35ms settle timer before Phase 2.
-        let acts = fsm.handle_event(RmbDispatchEvent::DonorPreparedForSettle {
+        // Phase 1b: Hydrated live BoundingRectangle found & aligned -> 30ms AlignSettle.
+        let acts = fsm.handle_event(RmbDispatchEvent::DonorAlignedForSettle {
             index: 1,
             cursor_x: 1612,
             cursor_y: 956,
             donor_kind: RmbDonorKind::Overflow,
             donor_hwnd_raw: 0x3027E,
             local_center: Some((37, 37)),
+            target_point: Some((1612, 956)),
         });
         assert!(acts.contains(&RmbDispatchAction::ArmStageTimer {
             delay_ms: OVERFLOW_RMB_SETTLE_DELAY_MS,
         }));
+        assert!(fsm.is_click_through_phase());
         assert!(fsm.handle_event(RmbDispatchEvent::MenuPopupStarted).is_empty());
 
-        // Settle timer fires -> Phase 2 injection executes.
+        // Phase 2a: Settle timer fires -> PointerWake (WindowFromPoint + micro-move).
         let acts = fsm.handle_event(RmbDispatchEvent::StageTimerFired);
-        assert!(acts.contains(&RmbDispatchAction::ExecutePhase2Inject {
+        assert!(acts.contains(&RmbDispatchAction::ExecutePhase2aPointerWake {
             index: 1,
             cursor_x: 1612,
             cursor_y: 956,
             donor_kind: RmbDonorKind::Overflow,
             donor_hwnd_raw: 0x3027E,
             local_center: Some((37, 37)),
+            target_point: Some((1612, 956)),
         }));
 
-        // Injection completed at t=1000ms -> arms 160ms cleanup + 800ms menu guard.
-        let acts = fsm.handle_event(RmbDispatchEvent::InjectionCompleted {
+        // PointerWake completed -> waits 25ms before Phase 2b RightDown.
+        let acts = fsm.handle_event(RmbDispatchEvent::PointerWakeCompleted {
+            index: 1,
+            cursor_x: 1612,
+            cursor_y: 956,
+            donor_kind: RmbDonorKind::Overflow,
+            donor_hwnd_raw: 0x3027E,
+            restore_cursor: None,
+            pre_inject_fg_raw: 0x100,
+        });
+        assert!(acts.contains(&RmbDispatchAction::ArmStageTimer {
+            delay_ms: OVERFLOW_RMB_POINTER_WAKE_DELAY_MS,
+        }));
+        assert!(fsm.is_click_through_phase());
+        assert!(fsm.handle_event(RmbDispatchEvent::MenuPopupStarted).is_empty());
+
+        // Phase 2b: PointerWake timer fires -> RightDown.
+        let acts = fsm.handle_event(RmbDispatchEvent::StageTimerFired);
+        assert!(acts.contains(&RmbDispatchAction::ExecutePhase2bRightDown {
+            index: 1,
+            cursor_x: 1612,
+            cursor_y: 956,
+            donor_kind: RmbDonorKind::Overflow,
+            donor_hwnd_raw: 0x3027E,
+            restore_cursor: None,
+            pre_inject_fg_raw: 0x100,
+        }));
+
+        // RightDown completed -> waits 25ms before Phase 2c RightUp.
+        let acts = fsm.handle_event(RmbDispatchEvent::RightDownCompleted {
+            index: 1,
+            cursor_x: 1612,
+            cursor_y: 956,
+            donor_kind: RmbDonorKind::Overflow,
+            donor_hwnd_raw: 0x3027E,
+            restore_cursor: None,
+            pre_inject_fg_raw: 0x100,
+        });
+        assert!(acts.contains(&RmbDispatchAction::ArmStageTimer {
+            delay_ms: OVERFLOW_RMB_RIGHT_HOLD_DELAY_MS,
+        }));
+        assert!(fsm.is_click_through_phase());
+
+        // Phase 2c: RightDown hold timer fires -> RightUp.
+        let acts = fsm.handle_event(RmbDispatchEvent::StageTimerFired);
+        assert!(acts.contains(&RmbDispatchAction::ExecutePhase2cRightUp {
+            index: 1,
+            cursor_x: 1612,
+            cursor_y: 956,
+            donor_kind: RmbDonorKind::Overflow,
+            donor_hwnd_raw: 0x3027E,
+            restore_cursor: None,
+            pre_inject_fg_raw: 0x100,
+        }));
+
+        // RightUp completed at t=1200ms (200ms after Phase 1 start at t=1000ms) ->
+        // IMMEDIATELY releases click-through and arms 350ms cleanup + 1200ms guard FROM RightUp!
+        let acts = fsm.handle_event(RmbDispatchEvent::RightUpCompleted {
             donor_kind: RmbDonorKind::Overflow,
             restore_cursor: None,
-            now_ms: 1000,
+            now_ms: 1200,
         });
-        assert!(acts.contains(&RmbDispatchAction::ArmCleanupTimer { delay_ms: 160 }));
-        assert!(acts.contains(&RmbDispatchAction::ArmMenuGuardTimer { delay_ms: 800 }));
+        assert!(acts.contains(&RmbDispatchAction::ReleaseClickThrough));
+        assert!(acts.contains(&RmbDispatchAction::ArmCleanupTimer { delay_ms: 350 }));
+        assert!(acts.contains(&RmbDispatchAction::ArmMenuGuardTimer { delay_ms: 1200 }));
+        assert!(!fsm.is_click_through_phase());
         assert!(fsm.is_donor_busy());
 
-        // Premature cleanup tick at +8ms (old 7.5ms bug) MUST NOT clean up donor!
-        let early = fsm.handle_event(RmbDispatchEvent::CleanupTimerFired { now_ms: 1008 });
+        // Premature cleanup tick at +160ms MUST NOT clean up yet (needs full 350ms for CEF/Lesta).
+        let early = fsm.handle_event(RmbDispatchEvent::CleanupTimerFired { now_ms: 1360 });
         assert!(
             !early
                 .iter()
                 .any(|a| matches!(a, RmbDispatchAction::CleanupDonor { .. }))
         );
-        assert!(early.contains(&RmbDispatchAction::ArmCleanupTimer { delay_ms: 152 }));
+        assert!(early.contains(&RmbDispatchAction::ArmCleanupTimer { delay_ms: 190 }));
         assert!(fsm.is_donor_busy());
 
-        // Cleanup timer at +160ms performs deferred donor cleanup and enters Phase 3 menu guard.
-        let acts = fsm.handle_event(RmbDispatchEvent::CleanupTimerFired { now_ms: 1160 });
+        // Cleanup timer at +350ms (t=1550ms) performs deferred donor cleanup and enters AwaitingMenuGuard.
+        let acts = fsm.handle_event(RmbDispatchEvent::CleanupTimerFired { now_ms: 1550 });
         assert!(acts.contains(&RmbDispatchAction::CancelCleanupTimer));
         assert!(acts.contains(&RmbDispatchAction::CleanupDonor {
             donor_kind: RmbDonorKind::Overflow,
@@ -5677,26 +6256,55 @@ mod tests {
         assert!(!fsm.is_donor_busy());
         assert!(fsm.is_awaiting_menu());
 
-        // Menu guard timer at +800ms (no menu ever opened) auto-resets stuck context-menu state.
-        let acts = fsm.handle_event(RmbDispatchEvent::MenuGuardTimerFired { now_ms: 1800 });
+        // Guard timer checked at t=2200ms (1200ms from Phase 1 start, but only 1000ms from RightUp)
+        // MUST NOT reset yet — proves guard timeout is strictly measured from RightUp!
+        let too_early_guard =
+            fsm.handle_event(RmbDispatchEvent::MenuGuardTimerFired { now_ms: 2200 });
+        assert!(!too_early_guard.contains(&RmbDispatchAction::ResetStuckContextMenu));
+        assert!(too_early_guard.contains(&RmbDispatchAction::ArmMenuGuardTimer { delay_ms: 200 }));
+        assert!(fsm.is_active());
+
+        // Guard timer at t=2400ms (1200ms after RightUp at t=1200ms) auto-resets stuck context-menu state.
+        let acts = fsm.handle_event(RmbDispatchEvent::MenuGuardTimerFired { now_ms: 2400 });
         assert!(acts.contains(&RmbDispatchAction::CancelMenuGuardTimer));
         assert!(acts.contains(&RmbDispatchAction::ResetStuckContextMenu));
         assert!(!fsm.is_active());
 
-        // Early cleanup path: MenuPopupStarted at +45ms cancels both timers and cleans up with send_inactive = false.
-        let _ = fsm.handle_event(RmbDispatchEvent::DonorPreparedForSettle {
+        // Early cleanup path: MenuPopupStarted during CleanupDelay cancels both timers and cleans up with send_inactive = false.
+        let _ = fsm.handle_event(RmbDispatchEvent::DonorAlignedForSettle {
             index: 2,
             cursor_x: 1500,
             cursor_y: 950,
             donor_kind: RmbDonorKind::MainTray,
             donor_hwnd_raw: 0x30452,
             local_center: Some((1400, 24)),
+            target_point: Some((1400, 1056)),
         });
         let _ = fsm.handle_event(RmbDispatchEvent::StageTimerFired);
-        let _ = fsm.handle_event(RmbDispatchEvent::InjectionCompleted {
+        let _ = fsm.handle_event(RmbDispatchEvent::PointerWakeCompleted {
+            index: 2,
+            cursor_x: 1500,
+            cursor_y: 950,
+            donor_kind: RmbDonorKind::MainTray,
+            donor_hwnd_raw: 0x30452,
+            restore_cursor: Some((1500, 950)),
+            pre_inject_fg_raw: 0x200,
+        });
+        let _ = fsm.handle_event(RmbDispatchEvent::StageTimerFired);
+        let _ = fsm.handle_event(RmbDispatchEvent::RightDownCompleted {
+            index: 2,
+            cursor_x: 1500,
+            cursor_y: 950,
+            donor_kind: RmbDonorKind::MainTray,
+            donor_hwnd_raw: 0x30452,
+            restore_cursor: Some((1500, 950)),
+            pre_inject_fg_raw: 0x200,
+        });
+        let _ = fsm.handle_event(RmbDispatchEvent::StageTimerFired);
+        let _ = fsm.handle_event(RmbDispatchEvent::RightUpCompleted {
             donor_kind: RmbDonorKind::MainTray,
             restore_cursor: Some((1500, 950)),
-            now_ms: 2000,
+            now_ms: 3000,
         });
         let acts = fsm.handle_event(RmbDispatchEvent::MenuPopupStarted);
         assert!(acts.contains(&RmbDispatchAction::CancelCleanupTimer));
@@ -5707,5 +6315,117 @@ mod tests {
             send_inactive: false,
         }));
         assert!(!fsm.is_active());
+
+        // Abort during RightDown releases the held right mouse button AND click-through.
+        let _ = fsm.handle_event(RmbDispatchEvent::RightDownCompleted {
+            index: 0,
+            cursor_x: 1500,
+            cursor_y: 950,
+            donor_kind: RmbDonorKind::Overflow,
+            donor_hwnd_raw: 0x3027E,
+            restore_cursor: None,
+            pre_inject_fg_raw: 0x200,
+        });
+        let abort_acts = fsm.handle_event(RmbDispatchEvent::Abort);
+        assert!(abort_acts.contains(&RmbDispatchAction::ReleaseStuckRightButton));
+        assert!(abort_acts.contains(&RmbDispatchAction::ReleaseClickThrough));
+        assert!(!fsm.is_active());
+    }
+
+    #[test]
+    fn live_overflow_candidate_matcher_handles_named_unnamed_and_rejects_unhydrated() {
+        let ov_rect = RectPx::new(1500, 900, 1700, 1020); // 200x120
+
+        // Unhydrated XAML (zero-sized BoundingRectangle) MUST return None so Phase 1a keeps polling.
+        let unhydrated = vec![LiveOverflowIconCandidate {
+            label: "Lesta Game Center".to_string(),
+            automation_id: "NotifyItemIcon".to_string(),
+            is_unnamed: false,
+            rect: RectPx::new(0, 0, 0, 0),
+            local_center: None,
+        }];
+        assert_eq!(
+            match_live_overflow_candidate(
+                &unhydrated,
+                ov_rect,
+                "Lesta Game Center",
+                "NotifyItemIcon",
+                false,
+                0,
+                None,
+                Some((40, 40)),
+            ),
+            None
+        );
+
+        // Hydrated XAML with named (Lesta, RTSS) and unnamed (Antigravity, AmneziaVPN) tiles.
+        let hydrated = vec![
+            LiveOverflowIconCandidate {
+                label: String::new(),
+                automation_id: "NotifyItemIcon".to_string(),
+                is_unnamed: true,
+                rect: RectPx::new(1510, 910, 1550, 950), // local center (30, 30)
+                local_center: Some((30, 30)),
+            },
+            LiveOverflowIconCandidate {
+                label: "Lesta Game Center".to_string(),
+                automation_id: "NotifyItemIcon".to_string(),
+                is_unnamed: false,
+                rect: RectPx::new(1560, 910, 1600, 950), // local center (80, 30)
+                local_center: Some((80, 30)),
+            },
+            LiveOverflowIconCandidate {
+                label: String::new(),
+                automation_id: "NotifyItemIcon".to_string(),
+                is_unnamed: true,
+                rect: RectPx::new(1610, 910, 1650, 950), // local center (130, 30)
+                local_center: Some((130, 30)),
+            },
+        ];
+
+        // Named match uses LIVE BoundingRectangle even if cached local_center was stale.
+        assert_eq!(
+            match_live_overflow_candidate(
+                &hydrated,
+                ov_rect,
+                "Lesta Game Center",
+                "NotifyItemIcon",
+                false,
+                1,
+                None,
+                Some((20, 20)),
+            ),
+            Some((80, 30))
+        );
+
+        // Unnamed #1 (Antigravity) matched by exact source_ordinal = 0.
+        assert_eq!(
+            match_live_overflow_candidate(
+                &hydrated,
+                ov_rect,
+                "Приложение в трее #1",
+                "NotifyItemIcon",
+                true,
+                0,
+                Some(0),
+                Some((30, 30)),
+            ),
+            Some((30, 30))
+        );
+
+        // Unnamed #2 (AmneziaVPN) matched by exact source_ordinal = 2 / unnamed_ordinal = 1.
+        assert_eq!(
+            match_live_overflow_candidate(
+                &hydrated,
+                ov_rect,
+                "Приложение в трее #2",
+                "NotifyItemIcon",
+                true,
+                2,
+                Some(1),
+                Some((130, 30)),
+            ),
+            Some((130, 30))
+        );
     }
 }

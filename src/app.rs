@@ -275,6 +275,9 @@ unsafe fn present_popup_outside_borrow(
                             .taskbar_manager
                             .begin_overflow_right_click(index, cursor_x, cursor_y);
                     }
+                    OverflowGridAction::AbortPendingRmb => {
+                        state.taskbar_manager.finish_overflow_donor_cleanup();
+                    }
                     OverflowGridAction::ContextMenuModeChanged { active } => {
                         state
                             .taskbar_manager
