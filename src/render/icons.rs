@@ -1,26 +1,33 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::mem::size_of;
 use std::rc::Rc;
 
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HGDIOBJ, HPALETTE};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HPALETTE,
+};
 use windows::Win32::Graphics::Imaging::{
     GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory, IWICPalette,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
     WICBitmapUseAlpha, WICDecodeMetadataCacheOnDemand, WICRect,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::Shell::{
     ExtractIconExW, IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW,
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
     SIIGBF_RESIZETOFIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetClassLongPtrW, SendMessageTimeoutW, GCLP_HICON, GCLP_HICONSM, HICON, ICON_BIG,
-    ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_GETICON,
+    DestroyIcon, GetClassLongPtrW, GetWindowRect, SendMessageTimeoutW, GCLP_HICON, GCLP_HICONSM,
+    HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    WM_GETICON,
 };
 
+use crate::win32::monitor::RectPx;
 use crate::win32::to_wide_null;
 use crate::win32::window_util::{normalize_exe_path, split_command_line};
 
@@ -571,4 +578,255 @@ pub(crate) fn hicon_to_bgra_premultiplied(wic: &IWICImagingFactory, hicon: HICON
     let bitmap = unsafe { wic.CreateBitmapFromHICON(hicon).ok()? };
     let source = bitmap.cast::<IWICBitmapSource>().ok()?;
     wic_source_to_bgra_premultiplied(wic, &source, None)
+}
+
+struct OwnedDc(HDC);
+
+impl Drop for OwnedDc {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+/// Pure helper computing a clamped local crop rectangle inside `window_rect` (screen coordinates)
+/// for a child UIA `Image` element at `image_rect` (screen coordinates).
+pub fn compute_print_window_crop_rect(window_rect: RectPx, image_rect: RectPx) -> Option<RectPx> {
+    let win_w = window_rect.width();
+    let win_h = window_rect.height();
+    if win_w <= 0 || win_h <= 0 || image_rect.width() <= 0 || image_rect.height() <= 0 {
+        return None;
+    }
+    let left = (image_rect.left - window_rect.left).clamp(0, win_w);
+    let top = (image_rect.top - window_rect.top).clamp(0, win_h);
+    let right = (image_rect.right - window_rect.left).clamp(0, win_w);
+    let bottom = (image_rect.bottom - window_rect.top).clamp(0, win_h);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(RectPx::new(left, top, right, bottom))
+}
+
+/// Pure helper cropping a top-down 32bpp BGRA surface to `crop` and normalizing pixels to
+/// valid `32bppPBGRA` (premultiplied BGRA) suitable for Direct2D `ID2D1Bitmap`.
+pub fn crop_bgra_to_pbgra_icon(
+    src_bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    crop: RectPx,
+) -> Option<IconImage> {
+    if src_w == 0 || src_h == 0 || crop.left < 0 || crop.top < 0 {
+        return None;
+    }
+    let crop_w = u32::try_from(crop.width()).ok()?;
+    let crop_h = u32::try_from(crop.height()).ok()?;
+    if crop_w == 0 || crop_h == 0 || crop_w > MAX_ICON_DIMENSION || crop_h > MAX_ICON_DIMENSION {
+        return None;
+    }
+    let right = u32::try_from(crop.right).ok()?;
+    let bottom = u32::try_from(crop.bottom).ok()?;
+    if right > src_w || bottom > src_h {
+        return None;
+    }
+    let src_stride = (src_w as usize).checked_mul(4)?;
+    let expected_src_len = src_stride.checked_mul(src_h as usize)?;
+    if src_bgra.len() < expected_src_len {
+        return None;
+    }
+
+    let dst_stride = (crop_w as usize).checked_mul(4)?;
+    let mut out = vec![0u8; dst_stride.checked_mul(crop_h as usize)?];
+    let x0 = (crop.left as usize).checked_mul(4)?;
+    for row in 0..(crop_h as usize) {
+        let src_row_start = (crop.top as usize + row).checked_mul(src_stride)? + x0;
+        let dst_row_start = row * dst_stride;
+        out[dst_row_start..dst_row_start + dst_stride]
+            .copy_from_slice(&src_bgra[src_row_start..src_row_start + dst_stride]);
+    }
+
+    let any_rgb = out
+        .chunks_exact(4)
+        .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
+    let any_alpha = out.chunks_exact(4).any(|px| px[3] != 0);
+    if !any_rgb && !any_alpha {
+        return None;
+    }
+
+    if !any_alpha {
+        // GDI PrintWindow wrote BGR pixels with alpha=0; lift alpha to 255 for valid 32bppPBGRA.
+        for px in out.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    } else {
+        // Enforce premultiplied alpha invariant (b,g,r <= a) for D2D1_ALPHA_MODE_PREMULTIPLIED.
+        for px in out.chunks_exact_mut(4) {
+            px[3] = px[3].max(px[0]).max(px[1]).max(px[2]);
+        }
+    }
+
+    Some(IconImage {
+        width: crop_w,
+        height: crop_h,
+        bgra_premultiplied: out,
+    })
+}
+
+/// CPU-resident 32bpp top-down BGRA snapshot of a rendered top-level window captured via
+/// `PrintWindow(..., PW_RENDERFULLCONTENT)`, used to crop live `16x16` tray icons.
+pub struct CapturedWindowSurface {
+    pub window_rect: RectPx,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+impl CapturedWindowSurface {
+    /// Captures `hwnd`'s live visual content once using `PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT)`.
+    pub fn capture_window(hwnd: HWND) -> Option<Self> {
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut raw_rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut raw_rect).is_err() } {
+            return None;
+        }
+        let window_rect = RectPx::from(raw_rect);
+        let w = window_rect.width();
+        let h = window_rect.height();
+        if w <= 0 || h <= 0 || w > 4096 || h > 4096 {
+            return None;
+        }
+
+        let mem_dc = OwnedDc(unsafe { CreateCompatibleDC(None) });
+        if mem_dc.0.is_invalid() {
+            return None;
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let dib = OwnedBitmap(
+            unsafe {
+                CreateDIBSection(
+                    Some(mem_dc.0),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    &mut bits_ptr,
+                    None,
+                    0,
+                )
+            }
+            .ok()?,
+        );
+        if dib.0.is_invalid() || bits_ptr.is_null() {
+            return None;
+        }
+
+        let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(dib.0 .0)) };
+        if old_obj.is_invalid() {
+            return None;
+        }
+
+        // Zero-initialize the DIB surface so unwritten pixels remain deterministic.
+        unsafe {
+            std::ptr::write_bytes(bits_ptr.cast::<u8>(), 0, byte_len);
+        }
+
+        let printed = unsafe {
+            PrintWindow(hwnd, mem_dc.0, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
+                || PrintWindow(hwnd, mem_dc.0, PRINT_WINDOW_FLAGS(0)).as_bool()
+        };
+        let _ = unsafe { GdiFlush() };
+
+        let bgra = if printed {
+            let slice = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
+            Some(slice.to_vec())
+        } else {
+            None
+        };
+
+        unsafe {
+            let _ = SelectObject(mem_dc.0, old_obj);
+        }
+
+        bgra.map(|pixels| Self {
+            window_rect,
+            width: w as u32,
+            height: h as u32,
+            bgra: pixels,
+        })
+    }
+
+    /// Crops a screen-space `image_rect` (typically a child UIA `ControlType=Image` 16x16 rect)
+    /// into a premultiplied `32bppPBGRA` `IconImage`.
+    pub fn crop_screen_rect(&self, image_rect: RectPx) -> Option<IconImage> {
+        let local_crop = compute_print_window_crop_rect(self.window_rect, image_rect)?;
+        crop_bgra_to_pbgra_icon(&self.bgra, self.width, self.height, local_crop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn print_window_crop_rect_and_pbgra_conversion() {
+        let win = RectPx::new(1544, 923, 1720, 1020); // 176 x 97
+        let img = RectPx::new(1568, 947, 1584, 963); // 16 x 16
+        let crop = compute_print_window_crop_rect(win, img).expect("valid local crop");
+        assert_eq!(crop, RectPx::new(24, 24, 40, 40));
+        assert_eq!(crop.width(), 16);
+        assert_eq!(crop.height(), 16);
+
+        // Partial overlap clamps to window bounds.
+        let partial = RectPx::new(1540, 920, 1560, 940);
+        let clamped = compute_print_window_crop_rect(win, partial).expect("clamped crop");
+        assert_eq!(clamped, RectPx::new(0, 0, 16, 17));
+
+        // Disjoint or degenerate rects return None.
+        assert!(compute_print_window_crop_rect(win, RectPx::new(100, 100, 116, 116)).is_none());
+        assert!(compute_print_window_crop_rect(win, RectPx::new(1568, 947, 1568, 963)).is_none());
+        assert!(compute_print_window_crop_rect(RectPx::new(0, 0, 0, 0), img).is_none());
+
+        // Negative-origin secondary monitor coordinates work identically.
+        let sec_win = RectPx::new(-400, 900, -200, 1000);
+        let sec_img = RectPx::new(-380, 920, -364, 936);
+        assert_eq!(
+            compute_print_window_crop_rect(sec_win, sec_img),
+            Some(RectPx::new(20, 20, 36, 36))
+        );
+
+        // GDI zero-alpha BGR capture is promoted to opaque 32bppPBGRA.
+        let mut src = vec![0u8; 4 * 4 * 4];
+        // Pixel at (1, 1): B=10, G=120, R=240, A=0
+        let off = (1 * 4 + 1) * 4;
+        src[off] = 10;
+        src[off + 1] = 120;
+        src[off + 2] = 240;
+        src[off + 3] = 0;
+        let icon = crop_bgra_to_pbgra_icon(&src, 4, 4, RectPx::new(1, 1, 3, 3))
+            .expect("valid cropped icon");
+        assert_eq!(icon.width, 2);
+        assert_eq!(icon.height, 2);
+        assert_eq!(&icon.bgra_premultiplied[0..4], &[10, 120, 240, 255]);
+
+        // All-zero capture returns None.
+        let blank = vec![0u8; 4 * 4 * 4];
+        assert!(crop_bgra_to_pbgra_icon(&blank, 4, 4, RectPx::new(0, 0, 2, 2)).is_none());
+    }
 }

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Once;
 
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -13,12 +13,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_ENDSESSION, WM_HOTKEY, WM_INPUTLANGCHANGE, WM_POWERBROADCAST, WM_QUERYENDSESSION,
-    WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
 
 use crate::config::watcher::ConfigWatcher;
 use crate::config::AuraConfig;
 use crate::render::RenderContext;
+use crate::shyness::occlusion::ShellOverlayKind;
 use crate::shyness::trigger::drain_trigger_events;
 use crate::taskbar::segment::drain_segment_events;
 use crate::taskbar::window_tracker::WindowTracker;
@@ -31,8 +33,10 @@ use crate::taskbar::{
 };
 use crate::win32::app_visibility::AppVisibilityMonitor;
 use crate::win32::failsafe::{
-    clear_coordinator_hwnd, register_emergency_hotkey, rehide_native_taskbar_if_active,
-    restore_native_taskbar_emergency, set_coordinator_hwnd, unregister_emergency_hotkey,
+    any_monitor_work_area_needs_release, clear_coordinator_hwnd, is_applying_work_area,
+    is_work_area_release_active, reapply_full_monitor_work_areas_if_needed,
+    register_emergency_hotkey, rehide_native_taskbar_if_active, restore_native_taskbar_emergency,
+    set_coordinator_hwnd, should_reapply_work_area_on_setting_change, unregister_emergency_hotkey,
     EMERGENCY_HOTKEY_ID,
 };
 use crate::win32::{
@@ -44,6 +48,9 @@ use crate::win32::{
 const COORDINATOR_CLASS_NAME: PCWSTR = w!("AuraBarCoordinatorWindow");
 const OCCLUSION_DEBOUNCE_MS: u32 = 40;
 const POST_MINIMIZE_OCCLUSION_DELAY_MS: u32 = 60;
+const TIMER_WORK_AREA_REAPPLY: usize = 911;
+const WORK_AREA_REAPPLY_DEBOUNCE_MS: u32 = 150;
+const TASKBAR_CREATED_WORK_AREA_DELAY_MS: u32 = 300;
 
 static REGISTER_COORDINATOR_CLASS: Once = Once::new();
 
@@ -85,6 +92,7 @@ struct CoordinatorState {
     window_tracker: WindowTracker,
     app_visibility: Option<AppVisibilityMonitor>,
     occlusion_debounce_armed: bool,
+    work_area_reapply_armed: bool,
     popup_menu_open: bool,
 }
 
@@ -148,6 +156,7 @@ impl AppCoordinator {
             window_tracker,
             app_visibility,
             occlusion_debounce_armed: false,
+            work_area_reapply_armed: false,
             popup_menu_open: false,
         }));
         unsafe {
@@ -198,6 +207,7 @@ impl Drop for AppCoordinator {
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_WAKE_GUARD);
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_RMB_STAGE);
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_DONOR_CLEANUP);
+            let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_REAPPLY);
             if IsWindow(Some(self.hwnd)).as_bool() {
                 let raw = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0)
                     as *mut RefCell<CoordinatorState>;
@@ -211,6 +221,12 @@ impl Drop for AppCoordinator {
 }
 
 fn rebuild_for_display_or_power(hwnd: HWND, state: &mut CoordinatorState, rehide_native: bool) {
+    if state.work_area_reapply_armed {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_WORK_AREA_REAPPLY);
+        }
+        state.work_area_reapply_armed = false;
+    }
     if rehide_native {
         rehide_native_taskbar_if_active();
     }
@@ -312,8 +328,17 @@ unsafe extern "system" fn coordinator_wnd_proc(
     if let Some(cell) = ptr.as_ref() {
         if let Ok(mut state) = cell.try_borrow_mut() {
             if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-                info!("Explorer restarted (TaskbarCreated) — re-hiding native taskbar and refreshing IAppVisibility");
+                info!("Explorer restarted (TaskbarCreated) — re-hiding native taskbar, refreshing SPI_SETWORKAREA and IAppVisibility");
                 rehide_native_taskbar_if_active();
+                if is_work_area_release_active() {
+                    let _ = SetTimer(
+                        Some(hwnd),
+                        TIMER_WORK_AREA_REAPPLY,
+                        TASKBAR_CREATED_WORK_AREA_DELAY_MS,
+                        None,
+                    );
+                    state.work_area_reapply_armed = true;
+                }
                 state.taskbar_manager.reset_overflow_cache();
                 state.app_visibility = None;
                 state.app_visibility = match AppVisibilityMonitor::subscribe(hwnd) {
@@ -371,6 +396,32 @@ unsafe extern "system" fn coordinator_wnd_proc(
             if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     rebuild_for_display_or_power(hwnd, &mut state, true);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if should_reapply_work_area_on_setting_change(
+                is_work_area_release_active(),
+                is_applying_work_area(),
+                wparam.0,
+                any_monitor_work_area_needs_release(),
+            ) {
+                if let Some(cell) = ptr.as_ref() {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        if !state.work_area_reapply_armed {
+                            debug!(
+                                "WM_SETTINGCHANGE(SPI_SETWORKAREA) shrank work area; scheduling debounced re-apply"
+                            );
+                            let _ = SetTimer(
+                                Some(hwnd),
+                                TIMER_WORK_AREA_REAPPLY,
+                                WORK_AREA_REAPPLY_DEBOUNCE_MS,
+                                None,
+                            );
+                            state.work_area_reapply_armed = true;
+                        }
+                    }
                 }
             }
             LRESULT(0)
@@ -494,8 +545,21 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         st.taskbar_manager
                             .handle_input_lang_change(st.window_tracker.windows());
                     }
+                    if let Some(cached) = state
+                        .app_visibility
+                        .as_ref()
+                        .and_then(AppVisibilityMonitor::cached_launcher_visible)
+                    {
+                        state
+                            .taskbar_manager
+                            .sync_launcher_visibility_from_query(Some(cached));
+                    }
                     if delta.foreground_changed
-                        && delta.foreground_overlay.is_none()
+                        && delta
+                            .foreground_overlay
+                            .as_ref()
+                            .and_then(|o| o.overlay.kind())
+                            != Some(ShellOverlayKind::Start)
                         && state.taskbar_manager.is_launcher_marked_visible()
                     {
                         let queried = state
@@ -610,7 +674,28 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         if timer_id == TIMER_OCCLUSION_DEBOUNCE {
                             let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION_DEBOUNCE);
                             state.occlusion_debounce_armed = false;
+                            if let Some(cached) = state
+                                .app_visibility
+                                .as_ref()
+                                .and_then(AppVisibilityMonitor::cached_launcher_visible)
+                            {
+                                state
+                                    .taskbar_manager
+                                    .sync_launcher_visibility_from_query(Some(cached));
+                            }
                             state.taskbar_manager.evaluate_occlusions();
+                            None
+                        } else if timer_id == TIMER_WORK_AREA_REAPPLY {
+                            let _ = KillTimer(Some(hwnd), TIMER_WORK_AREA_REAPPLY);
+                            state.work_area_reapply_armed = false;
+                            let updated = reapply_full_monitor_work_areas_if_needed();
+                            if updated > 0 {
+                                debug!(
+                                    updated,
+                                    "Re-applied full-monitor SPI_SETWORKAREA after shell change"
+                                );
+                                state.taskbar_manager.evaluate_occlusions();
+                            }
                             None
                         } else {
                             let st = &mut *state;

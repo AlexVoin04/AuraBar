@@ -1,41 +1,57 @@
+use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use tracing::{debug, info, warn};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, RedrawWindow, HDC, HMONITOR,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
+    RDW_UPDATENOW,
 };
 use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
     CTRL_SHUTDOWN_EVENT,
 };
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_BACK,
 };
-use windows::Win32::UI::Shell::{
-    SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
-};
+use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongPtrW,
-    GetWindowRect, IsWindow, IsWindowVisible, PostMessageW, PostThreadMessageW,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-    HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_QUIT, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    EnumChildWindows, FindWindowExW, FindWindowW, GetClassNameW, GetLayeredWindowAttributes,
+    GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, PostMessageW, PostThreadMessageW,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    GWL_EXSTYLE, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SPIF_SENDCHANGE,
+    SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
+    WM_MOUSEMOVE, WM_QUIT, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
+
+use crate::win32::monitor::RectPx;
 
 pub const EMERGENCY_HOTKEY_ID: i32 = 0xA0BA;
 
-const UNSET_APPBAR_STATE: u32 = u32::MAX;
 const MAX_TASKBAR_WINDOWS: usize = 16;
 const MAX_OVERFLOW_DONOR_WINDOWS: usize = 16;
+const MAX_WORK_AREA_MONITORS: usize = 16;
 const SAVED_SLOT_CLAIMING: isize = -1;
+const WORK_AREA_REAPPLY_COOLDOWN_MS: u64 = 250;
 const OVERFLOW_DONOR_CLASSES: &[PCWSTR] = &[
     w!("TopLevelWindowForOverflowXamlIsland"),
     w!("NotifyIconOverflowWindow"),
+];
+const XAML_BRIDGE_CLASS_W: PCWSTR = w!("Windows.UI.Composition.DesktopWindowContentBridge");
+const XAML_BRIDGE_UTF16: &[u16] = &[
+    b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, b's' as u16,
+    b'.' as u16, b'U' as u16, b'I' as u16, b'.' as u16, b'C' as u16, b'o' as u16, b'm' as u16,
+    b'p' as u16, b'o' as u16, b's' as u16, b'i' as u16, b't' as u16, b'i' as u16, b'o' as u16,
+    b'n' as u16, b'.' as u16, b'D' as u16, b'e' as u16, b's' as u16, b'k' as u16, b't' as u16,
+    b'o' as u16, b'p' as u16, b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16,
+    b'w' as u16, b'C' as u16, b'o' as u16, b'n' as u16, b't' as u16, b'e' as u16, b'n' as u16,
+    b't' as u16, b'B' as u16, b'r' as u16, b'i' as u16, b'd' as u16, b'g' as u16, b'e' as u16,
 ];
 const SHELL_TRAY_W: &[u16] = &[
     b'S' as u16, b'h' as u16, b'e' as u16, b'l' as u16, b'l' as u16, b'_' as u16, b'T' as u16,
@@ -246,16 +262,222 @@ impl SavedTaskbarTable {
     }
 }
 
+/// Original monitor bounds and work area saved once per `HMONITOR` before AuraBar
+/// releases the full monitor work area via `SystemParametersInfoW(SPI_SETWORKAREA, ...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SavedWorkArea {
+    pub hmonitor_raw: isize,
+    pub monitor_rect: RectPx,
+    pub orig_work_rect: RectPx,
+}
+
+struct SavedWorkAreaSlot {
+    hmonitor: AtomicIsize,
+    mon_left: AtomicI32,
+    mon_top: AtomicI32,
+    mon_right: AtomicI32,
+    mon_bottom: AtomicI32,
+    work_left: AtomicI32,
+    work_top: AtomicI32,
+    work_right: AtomicI32,
+    work_bottom: AtomicI32,
+}
+
+impl SavedWorkAreaSlot {
+    const fn new() -> Self {
+        Self {
+            hmonitor: AtomicIsize::new(0),
+            mon_left: AtomicI32::new(0),
+            mon_top: AtomicI32::new(0),
+            mon_right: AtomicI32::new(0),
+            mon_bottom: AtomicI32::new(0),
+            work_left: AtomicI32::new(0),
+            work_top: AtomicI32::new(0),
+            work_right: AtomicI32::new(0),
+            work_bottom: AtomicI32::new(0),
+        }
+    }
+
+    fn store_rects(&self, mon: RectPx, work: RectPx) {
+        self.mon_left.store(mon.left, Ordering::SeqCst);
+        self.mon_top.store(mon.top, Ordering::SeqCst);
+        self.mon_right.store(mon.right, Ordering::SeqCst);
+        self.mon_bottom.store(mon.bottom, Ordering::SeqCst);
+        self.work_left.store(work.left, Ordering::SeqCst);
+        self.work_top.store(work.top, Ordering::SeqCst);
+        self.work_right.store(work.right, Ordering::SeqCst);
+        self.work_bottom.store(work.bottom, Ordering::SeqCst);
+    }
+
+    fn load_rects(&self) -> (RectPx, RectPx) {
+        let mon = RectPx::new(
+            self.mon_left.load(Ordering::SeqCst),
+            self.mon_top.load(Ordering::SeqCst),
+            self.mon_right.load(Ordering::SeqCst),
+            self.mon_bottom.load(Ordering::SeqCst),
+        );
+        let work = RectPx::new(
+            self.work_left.load(Ordering::SeqCst),
+            self.work_top.load(Ordering::SeqCst),
+            self.work_right.load(Ordering::SeqCst),
+            self.work_bottom.load(Ordering::SeqCst),
+        );
+        (mon, work)
+    }
+}
+
+/// Lock-free, allocation-free, panic/signal-safe table tracking original per-monitor `rcWork`.
+pub struct SavedWorkAreaTable {
+    slots: [SavedWorkAreaSlot; MAX_WORK_AREA_MONITORS],
+}
+
+impl Default for SavedWorkAreaTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SavedWorkAreaTable {
+    pub const fn new() -> Self {
+        Self {
+            slots: [
+                SavedWorkAreaSlot::new(),
+                SavedWorkAreaSlot::new(),
+                SavedWorkAreaSlot::new(),
+                SavedWorkAreaSlot::new(),
+                SavedWorkAreaSlot::new(),
+                SavedWorkAreaSlot::new(),
+                SavedWorkAreaSlot::new(),
+                SavedWorkAreaSlot::new(),
+                SavedWorkAreaSlot::new(),
+                SavedWorkAreaSlot::new(),
+                SavedWorkAreaSlot::new(),
+                SavedWorkAreaSlot::new(),
+                SavedWorkAreaSlot::new(),
+                SavedWorkAreaSlot::new(),
+                SavedWorkAreaSlot::new(),
+                SavedWorkAreaSlot::new(),
+            ],
+        }
+    }
+
+    /// Saves `entry` if `entry.hmonitor_raw` is not yet tracked (or if its `monitor_rect`
+    /// changed due to a display resolution change). Never overwrites a saved `orig_work_rect`
+    /// when `monitor_rect` is unchanged.
+    pub fn record_once(&self, entry: SavedWorkArea) -> bool {
+        if entry.hmonitor_raw == 0 || entry.hmonitor_raw == SAVED_SLOT_CLAIMING {
+            return false;
+        }
+        for slot in &self.slots {
+            let cur = slot.hmonitor.load(Ordering::SeqCst);
+            if cur == entry.hmonitor_raw {
+                let (saved_mon, _) = slot.load_rects();
+                if saved_mon == entry.monitor_rect {
+                    return false;
+                }
+                if slot
+                    .hmonitor
+                    .compare_exchange(
+                        cur,
+                        SAVED_SLOT_CLAIMING,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    slot.store_rects(entry.monitor_rect, entry.orig_work_rect);
+                    slot.hmonitor.store(entry.hmonitor_raw, Ordering::SeqCst);
+                    return true;
+                }
+                return false;
+            }
+        }
+        for slot in &self.slots {
+            if slot
+                .hmonitor
+                .compare_exchange(0, SAVED_SLOT_CLAIMING, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                slot.store_rects(entry.monitor_rect, entry.orig_work_rect);
+                slot.hmonitor.store(entry.hmonitor_raw, Ordering::SeqCst);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn get(&self, hmonitor_raw: isize) -> Option<SavedWorkArea> {
+        if hmonitor_raw == 0 || hmonitor_raw == SAVED_SLOT_CLAIMING {
+            return None;
+        }
+        for slot in &self.slots {
+            if slot.hmonitor.load(Ordering::SeqCst) == hmonitor_raw {
+                let (monitor_rect, orig_work_rect) = slot.load_rects();
+                if slot.hmonitor.load(Ordering::SeqCst) == hmonitor_raw {
+                    return Some(SavedWorkArea {
+                        hmonitor_raw,
+                        monitor_rect,
+                        orig_work_rect,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Allocation-free drain of all saved work-area entries into a caller-provided stack array.
+    pub fn take_all(&self, out: &mut [SavedWorkArea; MAX_WORK_AREA_MONITORS]) -> usize {
+        let mut count = 0usize;
+        for slot in &self.slots {
+            let cur = slot.hmonitor.load(Ordering::SeqCst);
+            if cur != 0
+                && cur != SAVED_SLOT_CLAIMING
+                && slot
+                    .hmonitor
+                    .compare_exchange(
+                        cur,
+                        SAVED_SLOT_CLAIMING,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+            {
+                let (monitor_rect, orig_work_rect) = slot.load_rects();
+                if count < out.len() {
+                    out[count] = SavedWorkArea {
+                        hmonitor_raw: cur,
+                        monitor_rect,
+                        orig_work_rect,
+                    };
+                    count += 1;
+                }
+                slot.store_rects(RectPx::default(), RectPx::default());
+                slot.hmonitor.store(0, Ordering::SeqCst);
+            }
+        }
+        count
+    }
+
+    pub fn clear_all(&self) {
+        let mut scratch = [SavedWorkArea::default(); MAX_WORK_AREA_MONITORS];
+        let _ = self.take_all(&mut scratch);
+    }
+}
+
 static SAVED_TASKBARS: SavedTaskbarTable = SavedTaskbarTable::new();
+static SAVED_WORK_AREAS: SavedWorkAreaTable = SavedWorkAreaTable::new();
+static PRIMARY_TASKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static RELEASE_WORK_AREA: AtomicBool = AtomicBool::new(false);
-static ORIGINAL_APPBAR_STATE: AtomicU32 = AtomicU32::new(UNSET_APPBAR_STATE);
+static APPLYING_WORK_AREA: AtomicBool = AtomicBool::new(false);
+static LAST_WORK_AREA_APPLY_TICK: AtomicU64 = AtomicU64::new(0);
 static COORDINATOR_HWND: AtomicIsize = AtomicIsize::new(0);
 static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static NATIVE_TRAY_PROBE_DEPTH: AtomicU32 = AtomicU32::new(0);
 
 static SHELL_TRAY_WAKE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SHELL_TRAY_WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
+static SHELL_TRAY_WOKE_BRIDGE_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHELL_TRAY_ORIG_EXSTYLE: AtomicIsize = AtomicIsize::new(0);
 static SHELL_TRAY_ORIG_HAD_LAYERED_ATTRS: AtomicBool = AtomicBool::new(false);
 static SHELL_TRAY_ORIG_COLORKEY: AtomicU32 = AtomicU32::new(0);
@@ -283,6 +505,20 @@ static OVERFLOW_DONOR_ORIG_HEIGHT: AtomicI32 = AtomicI32::new(0);
 /// Returns `true` when `class_name` identifies a native Windows taskbar window.
 pub fn is_native_taskbar_class(class_name: &str) -> bool {
     matches!(class_name, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
+/// Returns `true` when `class_name` identifies the primary Windows taskbar (`Shell_TrayWnd`),
+/// which must stay `IsWindowVisible == true` (with `alpha = 0` and `WS_EX_TRANSPARENT`) so its
+/// XAML UIA tree remains continuously readable without `SW_HIDE`.
+pub fn is_primary_native_taskbar_class(class_name: &str) -> bool {
+    class_name == "Shell_TrayWnd"
+}
+
+/// Returns `true` when suppressing `class_name` should also call `ShowWindow(SW_HIDE)`.
+/// Only secondary taskbars (`Shell_SecondaryTrayWnd`, which have no system tray chevron) use
+/// `SW_HIDE`; primary `Shell_TrayWnd` stays `visible = true` with `alpha = 0` + click-through.
+pub fn should_sw_hide_native_taskbar(class_name: &str) -> bool {
+    class_name == "Shell_SecondaryTrayWnd"
 }
 
 /// Pure helper computing the suppressed extended window style applied to native taskbars
@@ -337,9 +573,138 @@ pub fn compute_stripped_layered_ex_style(cur_ex: isize) -> isize {
     cur_ex & !((WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize)
 }
 
+/// Pure helper computing the native docked work area (`rcWork`) for a monitor given its
+/// full bounds (`monitor_rect`), the optional rect of a native taskbar docked on that monitor,
+/// and whether Windows native taskbar auto-hide (`ABS_AUTOHIDE`) is enabled.
+///
+/// Used both by `--restore` (which runs in a fresh process with no saved `rcWork`) and to
+/// sanitize a leftover full-screen `rcWork` after an unclean exit.
+pub fn compute_default_work_area_for_monitor(
+    monitor_rect: RectPx,
+    taskbar_rect: Option<RectPx>,
+    autohide_enabled: bool,
+) -> RectPx {
+    if autohide_enabled || monitor_rect.width() <= 0 || monitor_rect.height() <= 0 {
+        return monitor_rect;
+    }
+    let Some(tb) = taskbar_rect else {
+        return monitor_rect;
+    };
+    if tb.width() <= 0 || tb.height() <= 0 || !tb.intersects(&monitor_rect) {
+        return monitor_rect;
+    }
+
+    const EDGE_TOL: i32 = 6;
+    let mon_w = monitor_rect.width();
+    let mon_h = monitor_rect.height();
+
+    // Bottom-docked taskbar (standard Windows 11 position).
+    if tb.bottom >= monitor_rect.bottom - EDGE_TOL
+        && tb.top > monitor_rect.top
+        && tb.width() >= mon_w / 2
+        && tb.height() < mon_h / 2
+    {
+        return RectPx::new(
+            monitor_rect.left,
+            monitor_rect.top,
+            monitor_rect.right,
+            tb.top.clamp(monitor_rect.top + 1, monitor_rect.bottom),
+        );
+    }
+
+    // Top-docked taskbar.
+    if tb.top <= monitor_rect.top + EDGE_TOL
+        && tb.bottom < monitor_rect.bottom
+        && tb.width() >= mon_w / 2
+        && tb.height() < mon_h / 2
+    {
+        return RectPx::new(
+            monitor_rect.left,
+            tb.bottom.clamp(monitor_rect.top, monitor_rect.bottom - 1),
+            monitor_rect.right,
+            monitor_rect.bottom,
+        );
+    }
+
+    // Left-docked taskbar.
+    if tb.left <= monitor_rect.left + EDGE_TOL
+        && tb.right < monitor_rect.right
+        && tb.height() >= mon_h / 2
+        && tb.width() < mon_w / 2
+    {
+        return RectPx::new(
+            tb.right.clamp(monitor_rect.left, monitor_rect.right - 1),
+            monitor_rect.top,
+            monitor_rect.right,
+            monitor_rect.bottom,
+        );
+    }
+
+    // Right-docked taskbar.
+    if tb.right >= monitor_rect.right - EDGE_TOL
+        && tb.left > monitor_rect.left
+        && tb.height() >= mon_h / 2
+        && tb.width() < mon_w / 2
+    {
+        return RectPx::new(
+            monitor_rect.left,
+            monitor_rect.top,
+            tb.left.clamp(monitor_rect.left + 1, monitor_rect.right),
+            monitor_rect.bottom,
+        );
+    }
+
+    monitor_rect
+}
+
+/// Pure helper shifting a collapsed auto-hidden `Shell_TrayWnd` rect (e.g. `(0, 1078, 1920, 1126)`)
+/// back inside `monitor_bounds` (`(0, 1032, 1920, 1080)`) while preserving its width and height.
+pub fn compute_uncollapsed_tray_rect(tray_rect: RectPx, monitor_bounds: RectPx) -> RectPx {
+    let w = tray_rect.width();
+    let h = tray_rect.height();
+    if w <= 0 || h <= 0 || monitor_bounds.width() <= 0 || monitor_bounds.height() <= 0 {
+        return tray_rect;
+    }
+
+    let mut left = tray_rect.left;
+    let mut top = tray_rect.top;
+    if top + h > monitor_bounds.bottom {
+        top = (monitor_bounds.bottom - h).max(monitor_bounds.top);
+    } else if top < monitor_bounds.top {
+        top = monitor_bounds.top;
+    }
+    if left + w > monitor_bounds.right {
+        left = (monitor_bounds.right - w).max(monitor_bounds.left);
+    } else if left < monitor_bounds.left {
+        left = monitor_bounds.left;
+    }
+    RectPx::new(left, top, left + w, top + h)
+}
+
+/// Pure guard deciding whether `WM_SETTINGCHANGE` (`wParam == SPI_SETWORKAREA`) should schedule
+/// a debounced re-application of full-monitor work areas.
+pub fn should_reapply_work_area_on_setting_change(
+    release_active: bool,
+    applying_now: bool,
+    wparam: usize,
+    any_monitor_shrunk: bool,
+) -> bool {
+    release_active && !applying_now && wparam == SPI_SETWORKAREA.0 as usize && any_monitor_shrunk
+}
+
 /// Returns `true` when AuraBar is actively suppressing native Windows taskbars.
 pub fn is_taskbar_hidden() -> bool {
     TASKBAR_HIDDEN.load(Ordering::SeqCst)
+}
+
+/// Returns `true` when AuraBar is actively releasing full-monitor work area via `SPI_SETWORKAREA`.
+pub fn is_work_area_release_active() -> bool {
+    TASKBAR_HIDDEN.load(Ordering::SeqCst) && RELEASE_WORK_AREA.load(Ordering::SeqCst)
+}
+
+/// Returns `true` while AuraBar is inside a `SystemParametersInfoW(SPI_SETWORKAREA, ...)` call.
+pub fn is_applying_work_area() -> bool {
+    APPLYING_WORK_AREA.load(Ordering::SeqCst)
 }
 
 /// Returns `true` while `Shell_TrayWnd` is temporarily allowed to wake invisibly for tray probes.
@@ -361,7 +726,7 @@ pub fn end_native_tray_probe() {
         .unwrap_or(0);
     if prev == 1 && TASKBAR_HIDDEN.load(Ordering::SeqCst) && !SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst) {
         if let Some(tray) = primary_taskbar_hwnd() {
-            suppress_native_taskbar_hwnd(tray);
+            suppress_native_taskbar_hwnd(tray, true);
         }
     }
 }
@@ -396,15 +761,16 @@ pub fn is_overflow_donor_active() -> bool {
     OVERFLOW_DONOR_ACTIVE.load(Ordering::SeqCst)
 }
 
-/// Allocation-free collection of `Shell_TrayWnd` and all `Shell_SecondaryTrayWnd` handles.
-fn collect_native_taskbars() -> ([HWND; MAX_TASKBAR_WINDOWS], usize) {
-    let mut handles = [HWND::default(); MAX_TASKBAR_WINDOWS];
+/// Allocation-free collection of `Shell_TrayWnd` (`is_primary = true`) and all
+/// `Shell_SecondaryTrayWnd` (`is_primary = false`) handles.
+fn collect_native_taskbars() -> ([(HWND, bool); MAX_TASKBAR_WINDOWS], usize) {
+    let mut handles = [(HWND::default(), false); MAX_TASKBAR_WINDOWS];
     let mut count = 0usize;
 
     unsafe {
         if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
             if !primary.is_invalid() && count < MAX_TASKBAR_WINDOWS {
-                handles[count] = primary;
+                handles[count] = (primary, true);
                 count += 1;
             }
         }
@@ -413,7 +779,7 @@ fn collect_native_taskbars() -> ([HWND; MAX_TASKBAR_WINDOWS], usize) {
         while count < MAX_TASKBAR_WINDOWS {
             match FindWindowExW(None, prev, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) {
                 Ok(hwnd) if !hwnd.is_invalid() => {
-                    handles[count] = hwnd;
+                    handles[count] = (hwnd, false);
                     count += 1;
                     prev = Some(hwnd);
                 }
@@ -457,30 +823,369 @@ fn primary_taskbar_hwnd() -> Option<HWND> {
     }
 }
 
-fn set_appbar_autohide_if_needed() {
-    let Some(tray) = primary_taskbar_hwnd() else {
-        return;
-    };
+struct WorkAreaApplyGuard;
 
+impl WorkAreaApplyGuard {
+    fn enter() -> Option<Self> {
+        if APPLYING_WORK_AREA
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            Some(Self)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for WorkAreaApplyGuard {
+    fn drop(&mut self) {
+        APPLYING_WORK_AREA.store(false, Ordering::SeqCst);
+    }
+}
+
+struct MonitorWorkAreaCollector {
+    items: [(HMONITOR, RectPx, RectPx); MAX_WORK_AREA_MONITORS],
+    count: usize,
+}
+
+unsafe extern "system" fn monitor_work_area_enum_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _clip: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    let ctx = &mut *(data.0 as *mut MonitorWorkAreaCollector);
+    if ctx.count >= MAX_WORK_AREA_MONITORS {
+        return BOOL(0);
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmonitor, &mut info).as_bool() {
+        ctx.items[ctx.count] = (
+            hmonitor,
+            RectPx::from(info.rcMonitor),
+            RectPx::from(info.rcWork),
+        );
+        ctx.count += 1;
+    }
+    BOOL(1)
+}
+
+/// Allocation-free collection of `(HMONITOR, rcMonitor, rcWork)` for all connected displays.
+fn collect_monitor_work_areas() -> ([(HMONITOR, RectPx, RectPx); MAX_WORK_AREA_MONITORS], usize) {
+    let mut ctx = MonitorWorkAreaCollector {
+        items: [(HMONITOR::default(), RectPx::default(), RectPx::default()); MAX_WORK_AREA_MONITORS],
+        count: 0,
+    };
+    let ptr = (&mut ctx as *mut MonitorWorkAreaCollector) as isize;
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(monitor_work_area_enum_proc), LPARAM(ptr));
+    }
+    (ctx.items, ctx.count)
+}
+
+/// Read-only query checking whether the user already enabled Windows native taskbar auto-hide
+/// (`ABS_AUTOHIDE`) prior to launching AuraBar. AuraBar NEVER mutates `ABM_SETSTATE`.
+pub fn is_windows_autohide_enabled() -> bool {
+    let Some(tray) = primary_taskbar_hwnd() else {
+        return false;
+    };
     let mut abd = APPBARDATA {
         cbSize: size_of::<APPBARDATA>() as u32,
         hWnd: tray,
         ..Default::default()
     };
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) } as u32;
+    (state & ABS_AUTOHIDE) != 0
+}
 
-    let current = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) } as u32;
-    // Save the real initial state only once so TaskbarCreated re-hiding never overwrites it.
-    let _ = ORIGINAL_APPBAR_STATE.compare_exchange(
-        UNSET_APPBAR_STATE,
-        current,
-        Ordering::SeqCst,
-        Ordering::SeqCst,
+fn find_taskbar_rect_for_monitor(
+    target_hmon: HMONITOR,
+    taskbars: &[(HWND, bool)],
+) -> Option<RectPx> {
+    for &(hwnd, _) in taskbars {
+        if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            continue;
+        }
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if hmon == target_hmon {
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut r).is_ok() } {
+                let rect = RectPx::from(r);
+                if rect.width() > 0 && rect.height() > 0 {
+                    return Some(rect);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn set_monitor_work_area(rect: RectPx) -> bool {
+    if rect.width() <= 0 || rect.height() <= 0 {
+        return false;
+    }
+    let mut win_rect: RECT = rect.into();
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some((&mut win_rect as *mut RECT).cast::<c_void>()),
+            SPIF_SENDCHANGE,
+        )
+        .is_ok()
+    }
+}
+
+/// Returns `true` when at least one connected monitor currently has `rcWork != rcMonitor`.
+pub fn any_monitor_work_area_needs_release() -> bool {
+    let (monitors, count) = collect_monitor_work_areas();
+    monitors[..count]
+        .iter()
+        .any(|&(_, mon_rect, work_rect)| work_rect != mon_rect)
+}
+
+/// Saves each monitor's original `rcWork` once and expands its work area to full `rcMonitor`
+/// using `SystemParametersInfoW(SPI_SETWORKAREA, ..., SPIF_SENDCHANGE)` — without enabling
+/// `ABS_AUTOHIDE`, so `Shell_TrayWnd` and its `DesktopWindowContentBridge` stay permanently live.
+///
+/// Returns the number of monitors whose work area was updated.
+fn apply_full_monitor_work_areas(respect_cooldown: bool) -> usize {
+    let Some(_guard) = WorkAreaApplyGuard::enter() else {
+        return 0;
+    };
+
+    if respect_cooldown {
+        let now = unsafe { GetTickCount64() };
+        let prev = LAST_WORK_AREA_APPLY_TICK.load(Ordering::SeqCst);
+        if prev != 0 && now.saturating_sub(prev) < WORK_AREA_REAPPLY_COOLDOWN_MS {
+            return 0;
+        }
+    }
+
+    let (monitors, mon_count) = collect_monitor_work_areas();
+    let (taskbars, tb_count) = collect_native_taskbars();
+    let autohide = is_windows_autohide_enabled();
+
+    let mut changed = 0usize;
+    for &(hmon, mon_rect, cur_work) in &monitors[..mon_count] {
+        let tb_rect = find_taskbar_rect_for_monitor(hmon, &taskbars[..tb_count]);
+        let orig_work = if cur_work == mon_rect && !autohide {
+            compute_default_work_area_for_monitor(mon_rect, tb_rect, false)
+        } else {
+            cur_work
+        };
+        SAVED_WORK_AREAS.record_once(SavedWorkArea {
+            hmonitor_raw: hmon.0 as isize,
+            monitor_rect: mon_rect,
+            orig_work_rect: orig_work,
+        });
+
+        if cur_work != mon_rect && set_monitor_work_area(mon_rect) {
+            changed += 1;
+            debug!(
+                hmonitor = hmon.0 as isize,
+                prev_work = ?cur_work,
+                new_work = ?mon_rect,
+                "Released monitor work area via SPI_SETWORKAREA"
+            );
+        }
+    }
+
+    if changed > 0 {
+        LAST_WORK_AREA_APPLY_TICK.store(unsafe { GetTickCount64() }, Ordering::SeqCst);
+    }
+    changed
+}
+
+/// Re-applies full-monitor `SPI_SETWORKAREA` if `explorer.exe` shrank any monitor's `rcWork`
+/// back while AuraBar is running (`WM_SETTINGCHANGE`, `WM_DISPLAYCHANGE`, `TaskbarCreated`).
+/// Returns the number of monitors updated.
+pub fn reapply_full_monitor_work_areas_if_needed() -> usize {
+    if !is_work_area_release_active() {
+        return 0;
+    }
+    apply_full_monitor_work_areas(true)
+}
+
+/// Allocation-free, panic/signal-safe restoration of every monitor's `rcWork`.
+/// Uses the exact saved `orig_work_rect` when available; when `recompute_for_unsaved` is `true`
+/// (e.g. `--restore` or after a monitor resolution change), recomputes standard docked `rcWork`
+/// by subtracting each monitor's native taskbar rect and broadcasts `SPIF_SENDCHANGE`.
+fn restore_work_areas(recompute_for_unsaved: bool) {
+    let _guard = WorkAreaApplyGuard::enter();
+
+    let (monitors, mon_count) = collect_monitor_work_areas();
+    let (taskbars, tb_count) = collect_native_taskbars();
+    let autohide = is_windows_autohide_enabled();
+
+    let mut saved_buf = [SavedWorkArea::default(); MAX_WORK_AREA_MONITORS];
+    let saved_count = SAVED_WORK_AREAS.take_all(&mut saved_buf);
+
+    for &(hmon, mon_rect, cur_work) in &monitors[..mon_count] {
+        let hmon_raw = hmon.0 as isize;
+        let saved_match = saved_buf[..saved_count]
+            .iter()
+            .find(|s| s.hmonitor_raw == hmon_raw && s.monitor_rect == mon_rect)
+            .copied();
+
+        let target_work = if let Some(s) = saved_match {
+            s.orig_work_rect
+        } else if recompute_for_unsaved {
+            let tb_rect = find_taskbar_rect_for_monitor(hmon, &taskbars[..tb_count]);
+            compute_default_work_area_for_monitor(mon_rect, tb_rect, autohide)
+        } else {
+            continue;
+        };
+
+        if cur_work != target_work {
+            let _ = set_monitor_work_area(target_work);
+        }
+    }
+}
+
+struct XamlBridgeSearch {
+    visible_bridge: HWND,
+    any_bridge: HWND,
+}
+
+unsafe extern "system" fn find_xaml_bridge_child_proc(child: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut XamlBridgeSearch);
+    let mut buf = [0u16; 64];
+    let len = GetClassNameW(child, &mut buf) as usize;
+    if len == XAML_BRIDGE_UTF16.len() && &buf[..len] == XAML_BRIDGE_UTF16 {
+        if ctx.any_bridge.is_invalid() {
+            ctx.any_bridge = child;
+        }
+        if IsWindowVisible(child).as_bool() {
+            ctx.visible_bridge = child;
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
+}
+
+/// Finds a child `Windows.UI.Composition.DesktopWindowContentBridge` inside `tray_hwnd`,
+/// preferring a currently visible instance if more than one exists.
+pub fn find_tray_xaml_bridge(tray_hwnd: HWND) -> Option<HWND> {
+    if tray_hwnd.is_invalid() || !unsafe { IsWindow(Some(tray_hwnd)).as_bool() } {
+        return None;
+    }
+    if let Ok(direct) =
+        unsafe { FindWindowExW(Some(tray_hwnd), None, XAML_BRIDGE_CLASS_W, PCWSTR::null()) }
+    {
+        if !direct.is_invalid() && unsafe { IsWindowVisible(direct).as_bool() } {
+            return Some(direct);
+        }
+    }
+    let mut ctx = XamlBridgeSearch {
+        visible_bridge: HWND::default(),
+        any_bridge: HWND::default(),
+    };
+    let ptr = (&mut ctx as *mut XamlBridgeSearch) as isize;
+    unsafe {
+        let _ = EnumChildWindows(Some(tray_hwnd), Some(find_xaml_bridge_child_proc), LPARAM(ptr));
+    }
+    if !ctx.visible_bridge.is_invalid() {
+        Some(ctx.visible_bridge)
+    } else if !ctx.any_bridge.is_invalid() {
+        Some(ctx.any_bridge)
+    } else {
+        None
+    }
+}
+
+/// Checks whether `Shell_TrayWnd`'s `Windows.UI.Composition.DesktopWindowContentBridge` child is
+/// currently visible (`Some(true)`), collapsed/hidden (`Some(false)`), or absent (`None`, classic taskbar).
+pub fn is_tray_xaml_bridge_visible(tray_hwnd: HWND) -> Option<bool> {
+    let bridge = find_tray_xaml_bridge(tray_hwnd)?;
+    Some(unsafe { IsWindowVisible(bridge).as_bool() })
+}
+
+/// Safety net for users who had Windows native taskbar auto-hide (`ABS_AUTOHIDE`) enabled
+/// manually before launching AuraBar: if `DesktopWindowContentBridge` is currently `vis=false`,
+/// invisibly (`alpha=0`) shifts `Shell_TrayWnd` back onto its monitor edge and posts a wake
+/// `WM_MOUSEMOVE`. Call `force_show_tray_xaml_bridge_if_still_hidden` if Explorer hasn't made
+/// the bridge visible after a short non-blocking wait.
+pub fn nudge_collapsed_shell_tray_for_bridge_wake(tray_hwnd: HWND) -> bool {
+    if is_tray_xaml_bridge_visible(tray_hwnd) != Some(false) {
+        return false;
+    }
+    let _ = wake_shell_tray_invisibly();
+    unsafe {
+        let cur_ex = GetWindowLongPtrW(tray_hwnd, GWL_EXSTYLE);
+        let suppressed_ex = compute_suppressed_taskbar_ex_style(cur_ex);
+        if suppressed_ex != cur_ex {
+            let _ = SetWindowLongPtrW(tray_hwnd, GWL_EXSTYLE, suppressed_ex);
+        }
+        let _ = SetLayeredWindowAttributes(tray_hwnd, COLORREF(0), 0, LWA_ALPHA);
+
+        let mut raw_rect = RECT::default();
+        if GetWindowRect(tray_hwnd, &mut raw_rect).is_ok() {
+            let cur_rect = RectPx::from(raw_rect);
+            let hmon = MonitorFromWindow(tray_hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let mon_bounds = RectPx::from(mi.rcMonitor);
+                let target_rect = compute_uncollapsed_tray_rect(cur_rect, mon_bounds);
+                if target_rect != cur_rect {
+                    let _ = SetWindowPos(
+                        tray_hwnd,
+                        None,
+                        target_rect.left,
+                        target_rect.top,
+                        target_rect.width(),
+                        target_rect.height(),
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+                let cx = (target_rect.width() / 2).max(1) as u16 as usize;
+                let cy = (target_rect.height() / 2).max(1) as u16 as usize;
+                let lparam = LPARAM(((cy << 16) | cx) as isize);
+                let _ = PostMessageW(Some(tray_hwnd), WM_MOUSEMOVE, WPARAM(0), lparam);
+            }
+        }
+    }
+    debug!(
+        hwnd = format_args!("0x{:X}", tray_hwnd.0 as isize),
+        "Nudged collapsed Shell_TrayWnd invisibly (alpha=0) to wake DesktopWindowContentBridge"
     );
+    true
+}
 
-    if (current & ABS_AUTOHIDE) == 0 {
-        abd.lParam = LPARAM((current | ABS_AUTOHIDE) as isize);
-        unsafe {
-            let _ = SHAppBarMessage(ABM_SETSTATE, &mut abd);
+/// Last-resort wake when `DesktopWindowContentBridge` remained `vis=false` after nudging a
+/// manually auto-hidden `Shell_TrayWnd`: shows the child bridge while `Shell_TrayWnd` stays
+/// `LWA_ALPHA = 0` and records its HWND so `sleep_shell_tray_after_overflow_wake()` hides it back.
+pub fn force_show_tray_xaml_bridge_if_still_hidden(tray_hwnd: HWND) -> bool {
+    let Some(bridge) = find_tray_xaml_bridge(tray_hwnd) else {
+        return false;
+    };
+    if unsafe { IsWindowVisible(bridge).as_bool() } {
+        return true;
+    }
+    unsafe {
+        // Re-assert alpha=0 on Shell_TrayWnd before unhiding the child XAML bridge.
+        let _ = SetLayeredWindowAttributes(tray_hwnd, COLORREF(0), 0, LWA_ALPHA);
+        SHELL_TRAY_WOKE_BRIDGE_HWND.store(bridge.0 as isize, Ordering::SeqCst);
+        let _ = ShowWindow(bridge, SW_SHOWNOACTIVATE);
+        IsWindowVisible(bridge).as_bool()
+    }
+}
+
+fn hide_woke_xaml_bridge_if_any() {
+    let raw = SHELL_TRAY_WOKE_BRIDGE_HWND.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        let bridge = HWND(raw as *mut _);
+        if !bridge.is_invalid() && unsafe { IsWindow(Some(bridge)).as_bool() } {
+            unsafe {
+                let _ = ShowWindow(bridge, SW_HIDE);
+            }
         }
     }
 }
@@ -534,9 +1239,12 @@ fn record_original_taskbar_style_once(hwnd: HWND) {
     );
 }
 
-fn suppress_native_taskbar_hwnd(hwnd: HWND) {
+fn suppress_native_taskbar_hwnd(hwnd: HWND, is_primary: bool) {
     if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
         return;
+    }
+    if is_primary {
+        PRIMARY_TASKBAR_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
     }
     record_original_taskbar_style_once(hwnd);
     unsafe {
@@ -545,14 +1253,28 @@ fn suppress_native_taskbar_hwnd(hwnd: HWND) {
         if suppressed_ex != cur_ex {
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, suppressed_ex);
         }
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
-        let _ = ShowWindow(hwnd, SW_HIDE);
+        let alpha_ok = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).is_ok();
+        if is_primary {
+            // Keep primary Shell_TrayWnd `IsWindowVisible == true` so its Windows 11 XAML
+            // UIA tree stays permanently alive (25+ descendants) while 100% invisible (alpha=0)
+            // and click-through (WS_EX_TRANSPARENT). Never call SW_HIDE on Shell_TrayWnd.
+            if alpha_ok && !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        } else {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
     }
 }
 
-fn is_hwnd_already_suppressed(hwnd: HWND) -> bool {
+fn is_hwnd_already_suppressed(hwnd: HWND, is_primary: bool) -> bool {
     unsafe {
-        if IsWindowVisible(hwnd).as_bool() {
+        let vis = IsWindowVisible(hwnd).as_bool();
+        if is_primary {
+            if !vis {
+                return false;
+            }
+        } else if vis {
             return false;
         }
         let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -571,8 +1293,9 @@ fn is_hwnd_already_suppressed(hwnd: HWND) -> bool {
 /// Zero-allocation handler invoked directly from `SetWinEventHook` on `EVENT_OBJECT_SHOW`,
 /// `EVENT_OBJECT_UNCLOAKED`, and `EVENT_OBJECT_LOCATIONCHANGE`.
 ///
-/// Re-applies `WS_EX_LAYERED | WS_EX_TRANSPARENT`, `LWA_ALPHA = 0`, and `SW_HIDE` immediately
-/// whenever `explorer.exe` attempts to reveal `Shell_TrayWnd` or `Shell_SecondaryTrayWnd`.
+/// Re-applies `WS_EX_LAYERED | WS_EX_TRANSPARENT` + `LWA_ALPHA = 0` immediately whenever
+/// `explorer.exe` attempts to reveal or move `Shell_TrayWnd` (WITHOUT calling `SW_HIDE`, so its
+/// XAML UIA tree stays alive) or `Shell_SecondaryTrayWnd` (which also receives `SW_HIDE`).
 /// Returns `true` when the taskbar was actively re-suppressed (so the coordinator should
 /// re-assert `HWND_TOPMOST` on AuraBar's trigger/segments).
 pub fn handle_native_taskbar_win_event(hwnd: HWND) -> bool {
@@ -580,14 +1303,22 @@ pub fn handle_native_taskbar_win_event(hwnd: HWND) -> bool {
         return false;
     }
     let hwnd_raw = hwnd.0 as isize;
-    let is_tracked = SAVED_TASKBARS.contains(hwnd_raw);
-    if !is_tracked {
+    let is_primary = if hwnd_raw == PRIMARY_TASKBAR_HWND.load(Ordering::SeqCst) {
+        true
+    } else if SAVED_TASKBARS.contains(hwnd_raw) {
+        false
+    } else {
         let mut class_buf = [0u16; 32];
         let len = unsafe { GetClassNameW(hwnd, &mut class_buf) } as usize;
         if len == 0 || !is_native_taskbar_class_utf16(&class_buf[..len]) {
             return false;
         }
-    }
+        let primary = &class_buf[..len] == SHELL_TRAY_W;
+        if primary {
+            PRIMARY_TASKBAR_HWND.store(hwnd_raw, Ordering::SeqCst);
+        }
+        primary
+    };
 
     record_original_taskbar_style_once(hwnd);
 
@@ -603,29 +1334,39 @@ pub fn handle_native_taskbar_win_event(hwnd: HWND) -> bool {
         return false;
     }
 
-    if is_hwnd_already_suppressed(hwnd) {
+    if is_hwnd_already_suppressed(hwnd, is_primary) {
         return false;
     }
 
-    suppress_native_taskbar_hwnd(hwnd);
+    suppress_native_taskbar_hwnd(hwnd, is_primary);
     true
 }
 
 fn hide_native_taskbar(release_work_area: bool) {
     RELEASE_WORK_AREA.store(release_work_area, Ordering::SeqCst);
 
-    if release_work_area {
-        set_appbar_autohide_if_needed();
-    }
-
-    // Mark hidden BEFORE mutating styles/visibility so even a mid-loop panic restores everything.
+    // Mark hidden BEFORE mutating styles/work-area so even a mid-loop panic restores everything.
     TASKBAR_HIDDEN.store(true, Ordering::SeqCst);
 
     let (handles, count) = collect_native_taskbars();
-    for &hwnd in &handles[..count] {
-        suppress_native_taskbar_hwnd(hwnd);
+    for &(hwnd, is_primary) in &handles[..count] {
+        suppress_native_taskbar_hwnd(hwnd, is_primary);
     }
-    info!(count, release_work_area, "Hidden native Windows taskbars with invisible click-through barrier");
+
+    // Release full-monitor work area via SPI_SETWORKAREA instead of ABS_AUTOHIDE so
+    // Shell_TrayWnd remains in its normal docked rect and DesktopWindowContentBridge stays vis=true.
+    let work_areas_released = if release_work_area {
+        apply_full_monitor_work_areas(false)
+    } else {
+        0
+    };
+
+    info!(
+        count,
+        release_work_area,
+        work_areas_released,
+        "Suppressed native Windows taskbars (primary visible+alpha0+click-through; SPI_SETWORKAREA without ABS_AUTOHIDE)"
+    );
 }
 
 /// Temporarily wakes a hidden `Shell_TrayWnd` with alpha=0 and click-through enabled so
@@ -913,12 +1654,13 @@ pub fn set_shell_tray_transparent(transparent: bool) {
 /// `WS_EX_LAYERED` + `LWA_ALPHA == 0` so it remains 100% invisible). When `hit_testable` is
 /// `true`, raises it to `HWND_TOPMOST` without activating so synthetic clicks land cleanly.
 pub fn set_shell_tray_hit_testable(hit_testable: bool) {
-    if !SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst) {
+    if !TASKBAR_HIDDEN.load(Ordering::SeqCst) && !SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst) {
         return;
     }
     let Some(tray) = primary_taskbar_hwnd() else {
         return;
     };
+    record_original_taskbar_style_once(tray);
     unsafe {
         let cur_ex = GetWindowLongPtrW(tray, GWL_EXSTYLE);
         let next_ex = compute_donor_ex_style(cur_ex, hit_testable);
@@ -1181,10 +1923,12 @@ pub fn restore_overflow_donor_visible_for_native(hwnd: HWND) {
     strip_zero_alpha_layered_style(hwnd);
 }
 
-/// Returns `Shell_TrayWnd` to `SW_HIDE` after an invisible overflow wake.
-/// When taskbars are suppressed (`TASKBAR_HIDDEN == true`), keeps `WS_EX_LAYERED | WS_EX_TRANSPARENT`
-/// and `LWA_ALPHA = 0` intact (and preserves `SAVED_TASKBARS`) until exit/restore.
+/// Returns `Shell_TrayWnd` to its suppressed steady-state after an invisible overflow wake.
+/// When taskbars are suppressed (`TASKBAR_HIDDEN == true`), keeps `Shell_TrayWnd` `visible = true`
+/// with `WS_EX_LAYERED | WS_EX_TRANSPARENT` and `LWA_ALPHA = 0` intact (WITHOUT `SW_HIDE`, so its
+/// XAML UIA tree stays alive) and preserves `SAVED_TASKBARS` until exit/restore.
 pub fn sleep_shell_tray_after_overflow_wake() {
+    hide_woke_xaml_bridge_if_any();
     if !SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst) {
         return;
     }
@@ -1206,12 +1950,12 @@ pub fn sleep_shell_tray_after_overflow_wake() {
             let orig_height = SHELL_TRAY_ORIG_HEIGHT.load(Ordering::SeqCst);
             restore_saved_window_rect(tray, orig_left, orig_top, orig_width, orig_height);
         }
-        suppress_native_taskbar_hwnd(tray);
+        suppress_native_taskbar_hwnd(tray, true);
         SHELL_TRAY_ORIG_HAD_LAYERED_ATTRS.store(false, Ordering::SeqCst);
         SHELL_TRAY_WAKE_ACTIVE.store(false, Ordering::SeqCst);
         debug!(
             hwnd = format_args!("0x{:X}", tray.0 as isize),
-            "Re-suppressed Shell_TrayWnd (alpha=0, click-through, SW_HIDE) after overflow wake"
+            "Re-suppressed Shell_TrayWnd (visible=true, alpha=0, click-through) after overflow wake"
         );
         return;
     }
@@ -1224,7 +1968,7 @@ pub fn sleep_shell_tray_after_overflow_wake() {
 }
 
 /// Re-hides native taskbars after `TaskbarCreated` or `WM_DISPLAYCHANGE` without overwriting
-/// the saved initial `ABM_GETSTATE` or saved original `GWL_EXSTYLE`.
+/// the saved original `rcWork` or saved original `GWL_EXSTYLE`.
 pub fn rehide_native_taskbar_if_active() {
     if !TASKBAR_HIDDEN.load(Ordering::SeqCst) {
         return;
@@ -1233,13 +1977,13 @@ pub fn rehide_native_taskbar_if_active() {
     restore_and_hide_overflow_donor(None, true);
     sleep_shell_tray_after_overflow_wake();
 
-    if RELEASE_WORK_AREA.load(Ordering::SeqCst) {
-        set_appbar_autohide_if_needed();
+    let (handles, count) = collect_native_taskbars();
+    for &(hwnd, is_primary) in &handles[..count] {
+        suppress_native_taskbar_hwnd(hwnd, is_primary);
     }
 
-    let (handles, count) = collect_native_taskbars();
-    for &hwnd in &handles[..count] {
-        suppress_native_taskbar_hwnd(hwnd);
+    if RELEASE_WORK_AREA.load(Ordering::SeqCst) {
+        let _ = apply_full_monitor_work_areas(false);
     }
 }
 
@@ -1304,8 +2048,13 @@ fn restore_single_native_taskbar(hwnd: HWND, force_strip_untracked: bool) {
     }
 }
 
-fn restore_native_taskbars_inner(restore_appbar_state: bool, force_strip_untracked: bool) {
+fn restore_native_taskbars_inner(
+    restore_work_area: bool,
+    recompute_work_area_if_unsaved: bool,
+    force_strip_untracked: bool,
+) {
     NATIVE_TRAY_PROBE_DEPTH.store(0, Ordering::SeqCst);
+    let _ = SHELL_TRAY_WOKE_BRIDGE_HWND.swap(0, Ordering::SeqCst);
     restore_and_hide_overflow_donor(None, true);
     if force_strip_untracked {
         let (donors, donor_count) = collect_overflow_donor_windows();
@@ -1342,26 +2091,16 @@ fn restore_native_taskbars_inner(restore_appbar_state: bool, force_strip_untrack
     }
 
     let (handles, count) = collect_native_taskbars();
-    for &hwnd in &handles[..count] {
+    for &(hwnd, _) in &handles[..count] {
         restore_single_native_taskbar(hwnd, force_strip_untracked);
     }
     SAVED_TASKBARS.clear_all();
+    PRIMARY_TASKBAR_HWND.store(0, Ordering::SeqCst);
 
-    if restore_appbar_state {
-        let orig = ORIGINAL_APPBAR_STATE.swap(UNSET_APPBAR_STATE, Ordering::SeqCst);
-        if orig != UNSET_APPBAR_STATE {
-            if let Some(tray) = primary_taskbar_hwnd() {
-                let mut abd = APPBARDATA {
-                    cbSize: size_of::<APPBARDATA>() as u32,
-                    hWnd: tray,
-                    lParam: LPARAM(orig as isize),
-                    ..Default::default()
-                };
-                unsafe {
-                    let _ = SHAppBarMessage(ABM_SETSTATE, &mut abd);
-                }
-            }
-        }
+    if restore_work_area {
+        restore_work_areas(recompute_work_area_if_unsaved);
+    } else {
+        SAVED_WORK_AREAS.clear_all();
     }
 }
 
@@ -1371,9 +2110,10 @@ pub fn restore_native_taskbar_emergency() {
     NATIVE_TRAY_PROBE_DEPTH.store(0, Ordering::SeqCst);
     restore_and_hide_overflow_donor(None, true);
     if TASKBAR_HIDDEN.swap(false, Ordering::SeqCst) {
-        RELEASE_WORK_AREA.store(false, Ordering::SeqCst);
-        restore_native_taskbars_inner(true, true);
+        let was_releasing = RELEASE_WORK_AREA.swap(false, Ordering::SeqCst);
+        restore_native_taskbars_inner(was_releasing, was_releasing, true);
     } else if SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst) {
+        hide_woke_xaml_bridge_if_any();
         if let Some(tray) = primary_taskbar_hwnd() {
             restore_shell_tray_exstyle_inner(tray, true);
         } else {
@@ -1385,12 +2125,13 @@ pub fn restore_native_taskbar_emergency() {
     }
 }
 
-/// Unconditionally shows native Windows taskbars (used by the `--restore` CLI recovery command).
+/// Unconditionally shows native Windows taskbars and restores standard docked `rcWork` via
+/// `SPI_SETWORKAREA` + `SPIF_SENDCHANGE` (used by the `--restore` CLI recovery command).
 pub fn restore_native_taskbar_force() {
     NATIVE_TRAY_PROBE_DEPTH.store(0, Ordering::SeqCst);
     TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
     RELEASE_WORK_AREA.store(false, Ordering::SeqCst);
-    restore_native_taskbars_inner(true, true);
+    restore_native_taskbars_inner(true, true, true);
 }
 
 /// RAII guard that restores the native Windows taskbar on drop.
@@ -1547,6 +2288,10 @@ mod tests {
         assert!(is_native_taskbar_class_utf16(SHELL_TRAY_W));
         assert!(is_native_taskbar_class_utf16(SHELL_SECONDARY_TRAY_W));
         assert!(!is_native_taskbar_class_utf16(&[b'N' as u16, b'o' as u16]));
+        assert!(is_primary_native_taskbar_class("Shell_TrayWnd"));
+        assert!(!is_primary_native_taskbar_class("Shell_SecondaryTrayWnd"));
+        assert!(!should_sw_hide_native_taskbar("Shell_TrayWnd"));
+        assert!(should_sw_hide_native_taskbar("Shell_SecondaryTrayWnd"));
 
         // Verify nested RAII probe ref-counting without touching any real taskbar window.
         assert!(!TASKBAR_HIDDEN.load(Ordering::SeqCst));
@@ -1623,5 +2368,84 @@ mod tests {
         assert_eq!(sanitized.orig_ex_style, orig_ex);
         assert!(!sanitized.had_layered_attrs);
         assert_eq!(sanitized.orig_alpha, 255);
+    }
+
+    #[test]
+    fn work_area_table_default_calculation_uncollapse_and_setting_change_guard() {
+        let mon1 = RectPx::new(0, 0, 1920, 1080);
+        let work1 = RectPx::new(0, 0, 1920, 1032);
+        let tb_bottom = RectPx::new(0, 1032, 1920, 1080);
+
+        // Standard docked bottom taskbar -> 1080 - 48 = 1032.
+        assert_eq!(
+            compute_default_work_area_for_monitor(mon1, Some(tb_bottom), false),
+            work1
+        );
+        // Auto-hide enabled -> full monitor work area.
+        assert_eq!(
+            compute_default_work_area_for_monitor(mon1, Some(tb_bottom), true),
+            mon1
+        );
+        // Top, left, right docked taskbars.
+        assert_eq!(
+            compute_default_work_area_for_monitor(mon1, Some(RectPx::new(0, 0, 1920, 48)), false),
+            RectPx::new(0, 48, 1920, 1080)
+        );
+        assert_eq!(
+            compute_default_work_area_for_monitor(mon1, Some(RectPx::new(0, 0, 64, 1080)), false),
+            RectPx::new(64, 0, 1920, 1080)
+        );
+        assert_eq!(
+            compute_default_work_area_for_monitor(mon1, Some(RectPx::new(1856, 0, 1920, 1080)), false),
+            RectPx::new(0, 0, 1856, 1080)
+        );
+        // Collapsed auto-hide Shell_TrayWnd (0, 1078, 1920, 1126) shifts cleanly back onto monitor bottom.
+        assert_eq!(
+            compute_uncollapsed_tray_rect(RectPx::new(0, 1078, 1920, 1126), mon1),
+            RectPx::new(0, 1032, 1920, 1080)
+        );
+        // Already uncollapsed Shell_TrayWnd stays untouched.
+        assert_eq!(
+            compute_uncollapsed_tray_rect(tb_bottom, mon1),
+            tb_bottom
+        );
+
+        // SavedWorkAreaTable preserves initial orig_work_rect, updates on resolution change, drains cleanly.
+        let table = SavedWorkAreaTable::new();
+        assert!(table.record_once(SavedWorkArea {
+            hmonitor_raw: 101,
+            monitor_rect: mon1,
+            orig_work_rect: work1,
+        }));
+        // Same monitor_rect must NOT overwrite orig_work_rect (e.g. if rcWork was already expanded).
+        assert!(!table.record_once(SavedWorkArea {
+            hmonitor_raw: 101,
+            monitor_rect: mon1,
+            orig_work_rect: mon1,
+        }));
+        assert_eq!(table.get(101).map(|e| e.orig_work_rect), Some(work1));
+
+        // Resolution change updates monitor_rect and orig_work_rect.
+        let mon1_4k = RectPx::new(0, 0, 3840, 2160);
+        let work1_4k = RectPx::new(0, 0, 3840, 2064);
+        assert!(table.record_once(SavedWorkArea {
+            hmonitor_raw: 101,
+            monitor_rect: mon1_4k,
+            orig_work_rect: work1_4k,
+        }));
+        assert_eq!(table.get(101).map(|e| e.orig_work_rect), Some(work1_4k));
+
+        let mut drained = [SavedWorkArea::default(); MAX_WORK_AREA_MONITORS];
+        assert_eq!(table.take_all(&mut drained), 1);
+        assert_eq!(drained[0].orig_work_rect, work1_4k);
+        assert!(table.get(101).is_none());
+
+        // WM_SETTINGCHANGE guard blocks re-entrancy, non-SPI_SETWORKAREA, and already-full monitors.
+        let spi = SPI_SETWORKAREA.0 as usize;
+        assert!(should_reapply_work_area_on_setting_change(true, false, spi, true));
+        assert!(!should_reapply_work_area_on_setting_change(false, false, spi, true));
+        assert!(!should_reapply_work_area_on_setting_change(true, true, spi, true));
+        assert!(!should_reapply_work_area_on_setting_change(true, false, spi + 1, true));
+        assert!(!should_reapply_work_area_on_setting_change(true, false, spi, false));
     }
 }

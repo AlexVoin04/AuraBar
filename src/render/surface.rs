@@ -26,7 +26,9 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use crate::config::{AppearanceConfig, BackdropMode, ColorRgba, SizePreset};
 use crate::render::icons::{CachedIcon, IconCache, IconKey};
 use crate::render::RenderContext;
-use crate::taskbar::items::{CenterItemKind, CenterItemLayout, SystemButtonKind};
+use crate::taskbar::items::{
+    is_center_item_active, CenterItemKind, CenterItemLayout, SystemButtonKind,
+};
 use crate::taskbar::layout::SegmentKind;
 use crate::tray::items::{TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
 use crate::tray::network::NetworkKind;
@@ -411,12 +413,7 @@ impl SegmentSurface {
 
                 let is_hovered = hovered_idx == Some(idx);
                 let is_pressed = pressed_idx == Some(idx);
-                let is_active = match &item.kind {
-                    CenterItemKind::System(sys_kind) => active_system_button == Some(*sys_kind),
-                    CenterItemKind::Window { is_active, .. }
-                    | CenterItemKind::AppGroup { is_active, .. } => *is_active,
-                    _ => false,
-                };
+                let is_active = is_center_item_active(item, active_system_button);
                 let is_minimized = match &item.kind {
                     CenterItemKind::Window { is_minimized, .. } => *is_minimized,
                     CenterItemKind::AppGroup { windows, .. } => {

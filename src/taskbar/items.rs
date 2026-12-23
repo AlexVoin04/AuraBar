@@ -618,6 +618,21 @@ pub fn hit_test_center_item(items: &[CenterItemLayout], x_dip: f32, y_dip: f32) 
     })
 }
 
+/// Pure helper determining whether a `CenterItemLayout` should render its active highlight and
+/// bottom accent pill given the monitor's currently active system button (`Start` / `Search` / `TaskView`).
+pub fn is_center_item_active(
+    item: &CenterItemLayout,
+    active_system_button: Option<SystemButtonKind>,
+) -> bool {
+    match &item.kind {
+        CenterItemKind::System(sys_kind) => active_system_button == Some(*sys_kind),
+        CenterItemKind::Window { is_active, .. } | CenterItemKind::AppGroup { is_active, .. } => {
+            *is_active
+        }
+        CenterItemKind::PinnedApp { .. } => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -878,5 +893,50 @@ mod tests {
             }
             other => panic!("expected merged Git Bash window, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn active_shell_overlay_highlights_exact_system_button_in_center_items() {
+        use crate::shyness::occlusion::ActiveShellOverlay;
+        use crate::taskbar::overlay_to_system_button;
+
+        let hmon: isize = 55_051_421;
+        let mon = make_monitor(hmon, RectPx::new(0, 0, 1920, 1080), 96, true);
+        let cfg = TaskbarConfig::default();
+        let plan = build_center_items(&mon, &cfg, &[], &[hmon], 140.0, 210.0);
+
+        assert_eq!(plan.items.len(), 3);
+        assert_eq!(plan.items[0].kind, CenterItemKind::System(SystemButtonKind::Start));
+        assert_eq!(plan.items[1].kind, CenterItemKind::System(SystemButtonKind::Search));
+        assert_eq!(plan.items[2].kind, CenterItemKind::System(SystemButtonKind::TaskView));
+
+        let eval_states = |overlay: ActiveShellOverlay| -> [bool; 3] {
+            let active_btn = if overlay.applies_to_monitor(hmon) {
+                overlay_to_system_button(overlay)
+            } else {
+                None
+            };
+            [
+                is_center_item_active(&plan.items[0], active_btn),
+                is_center_item_active(&plan.items[1], active_btn),
+                is_center_item_active(&plan.items[2], active_btn),
+            ]
+        };
+
+        assert_eq!(eval_states(ActiveShellOverlay::None), [false, false, false]);
+        assert_eq!(
+            eval_states(ActiveShellOverlay::Start { hmonitor_raw: hmon }),
+            [true, false, false]
+        );
+        assert_eq!(
+            eval_states(ActiveShellOverlay::Search { hmonitor_raw: hmon }),
+            [false, true, false]
+        );
+        assert_eq!(eval_states(ActiveShellOverlay::TaskView), [false, false, true]);
+        // Overlay active on another monitor must NOT highlight buttons on this monitor.
+        assert_eq!(
+            eval_states(ActiveShellOverlay::Start { hmonitor_raw: 999 }),
+            [false, false, false]
+        );
     }
 }

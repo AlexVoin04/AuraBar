@@ -15,6 +15,7 @@ use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::mem::{size_of, ManuallyDrop};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use tracing::debug;
@@ -40,8 +41,8 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, IUIAutomationElement6, IUIAutomationInvokePattern,
     IUIAutomationLegacyIAccessiblePattern, TreeScope_Descendants, UIA_AutomationIdPropertyId,
     UIA_ButtonControlTypeId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-    UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_ListItemControlTypeId,
-    UIA_NamePropertyId,
+    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
+    UIA_ListItemControlTypeId, UIA_NamePropertyId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
@@ -59,13 +60,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
+use crate::render::icons::{CapturedWindowSurface, IconImage};
 use crate::shyness::occlusion::is_explorer_exe;
 use crate::taskbar::jumplist::{expand_env_vars, read_exe_version_strings};
 use crate::win32::dpi::dip_to_px;
 use crate::win32::failsafe::{
-    is_taskbar_hidden, prepare_overflow_donor_invisibly, restore_and_hide_overflow_donor,
-    restore_overflow_donor_visible_for_native, set_shell_tray_hit_testable,
-    set_shell_tray_transparent, sleep_shell_tray_after_overflow_wake, wake_shell_tray_invisibly,
+    force_show_tray_xaml_bridge_if_still_hidden, is_taskbar_hidden, is_tray_xaml_bridge_visible,
+    nudge_collapsed_shell_tray_for_bridge_wake, prepare_overflow_donor_invisibly,
+    restore_and_hide_overflow_donor, restore_overflow_donor_visible_for_native,
+    set_shell_tray_hit_testable, sleep_shell_tray_after_overflow_wake, wake_shell_tray_invisibly,
     NativeTaskbarGuard,
 };
 use crate::win32::monitor::RectPx;
@@ -408,12 +411,15 @@ pub struct RunningProcessInfo {
 #[derive(Clone)]
 pub struct OverflowIconEntry {
     pub name: String,
+    pub unique_key: String,
+    pub is_unnamed: bool,
     pub automation_id: String,
     pub pid: u32,
     pub exe_path: Option<String>,
     pub aumid: Option<String>,
     pub icon_snapshot: Option<Vec<u8>>,
     pub snapshot_cache_key: Option<String>,
+    pub captured_icon: Option<Rc<IconImage>>,
     pub source_hwnd: HWND,
     pub source_ctx: TrayScanContext,
     pub source: TrayIconSource,
@@ -432,10 +438,30 @@ impl OverflowIconEntry {
             "exe"
         } else if self.aumid.is_some() {
             "aumid"
+        } else if self.captured_icon.is_some() {
+            "printwindow"
         } else {
             "none"
         }
     }
+}
+
+/// Pure helper generating a stable, unique key and human-readable placeholder label for a
+/// `NotifyItemIcon` whose UIA text properties are all empty (e.g. `Antigravity`, `AmneziaVPN`).
+pub fn make_unnamed_tray_icon_identity(
+    source: TrayIconSource,
+    ordinal: usize,
+    local_center: Option<(i32, i32)>,
+    screen_center: Option<(i32, i32)>,
+) -> (String, String) {
+    let display_name = format!("Приложение в трее #{ordinal}");
+    let src_tag = match source {
+        TrayIconSource::Overflow => "overflow",
+        TrayIconSource::MainTray => "main",
+    };
+    let (x, y) = local_center.or(screen_center).unwrap_or((0, 0));
+    let unique_key = format!("unnamed:{src_tag}:{ordinal}@{x},{y}");
+    (display_name, unique_key)
 }
 
 /// Parses a braced GUID string `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
@@ -1694,6 +1720,9 @@ pub fn is_classic_chevron_button_candidate(class_name: &str, ctrl_id: i32, text:
 }
 
 /// Context-aware classifier identifying third-party tray icon elements inside UIA trees.
+///
+/// Any `Button` with `AutomationId == "NotifyItemIcon"` is accepted even when `name` is empty
+/// (e.g. Electron/Qt apps like `Antigravity` and `AmneziaVPN` on Windows 11 25H2).
 pub fn is_notify_icon_uia_candidate_in_context(
     class_name: &str,
     automation_id: &str,
@@ -1701,7 +1730,9 @@ pub fn is_notify_icon_uia_candidate_in_context(
     is_button: bool,
     ctx: TrayScanContext,
 ) -> bool {
-    if name.trim().is_empty() {
+    let is_explicit_notify_item =
+        is_button && automation_id.trim().eq_ignore_ascii_case("NotifyItemIcon");
+    if name.trim().is_empty() && !is_explicit_notify_item {
         return false;
     }
     let aid_lower = automation_id.to_ascii_lowercase();
@@ -1915,13 +1946,25 @@ pub fn restore_all_overflow_donors_visible_for_native() {
     }
 }
 
-/// Posts `WM_ACTIVATE(WA_INACTIVE)`, hides with `SW_HIDE`, and restores original `RECT` and
-/// `GWL_EXSTYLE` for all existing overflow donor windows.
+/// Dismisses (via `Escape` if foreground, plus `WM_ACTIVATE(WA_INACTIVE)`), hides with `SW_HIDE`,
+/// and restores original `RECT` and `GWL_EXSTYLE` for all existing overflow donor windows so
+/// `TopLevelWindowForOverflowXamlIsland` never remains visible on screen after snapshot capture.
 pub fn dismiss_and_hide_all_overflow_donors() {
     let donors = find_all_overflow_hwnds();
     if donors.is_empty() {
         restore_and_hide_overflow_donor(None, true);
         return;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    let fg_root = if !fg.is_invalid() {
+        unsafe { GetAncestor(fg, GA_ROOTOWNER) }
+    } else {
+        HWND::default()
+    };
+    let fg_is_donor = !fg.is_invalid() && donors.iter().any(|&h| h == fg || h == fg_root);
+    if fg_is_donor {
+        // Tell Explorer's XAML Flyout to reset IsOpen=false while the donor is still invisible.
+        send_escape_key();
     }
     for hwnd in donors {
         restore_and_hide_overflow_donor(Some(hwnd), true);
@@ -2021,6 +2064,14 @@ fn read_uia_element_label(el: &IUIAutomationElement) -> String {
             return s.trim().to_string();
         }
     }
+    if let Ok(el6) = el.cast::<IUIAutomationElement6>() {
+        if let Ok(b) = unsafe { el6.CurrentFullDescription() } {
+            let s = b.to_string();
+            if !s.trim().is_empty() {
+                return s.trim().to_string();
+            }
+        }
+    }
     if let Ok(legacy) = unsafe {
         el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
             UIA_LegacyIAccessiblePatternId,
@@ -2032,9 +2083,13 @@ fn read_uia_element_label(el: &IUIAutomationElement) -> String {
                 return s.trim().to_string();
             }
         }
-    }
-    if let Ok(el6) = el.cast::<IUIAutomationElement6>() {
-        if let Ok(b) = unsafe { el6.CurrentFullDescription() } {
+        if let Ok(b) = unsafe { legacy.CurrentDescription() } {
+            let s = b.to_string();
+            if !s.trim().is_empty() {
+                return s.trim().to_string();
+            }
+        }
+        if let Ok(b) = unsafe { legacy.CurrentHelp() } {
             let s = b.to_string();
             if !s.trim().is_empty() {
                 return s.trim().to_string();
@@ -2205,8 +2260,63 @@ fn find_chevron_fast(
 ) -> Option<IUIAutomationElement> {
     let root = unsafe { uia.ElementFromHandle(tray_hwnd) }.ok()?;
     let cls_var = OwnedVariant::from_str("SystemTray.ChevronIconView");
-    let cond = unsafe { uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &cls_var.0) }.ok()?;
-    unsafe { root.FindFirst(TreeScope_Descendants, &cond) }.ok()
+    if let Ok(cond) = unsafe { uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &cls_var.0) } {
+        if let Ok(el) = unsafe { root.FindFirst(TreeScope_Descendants, &cond) } {
+            return Some(el);
+        }
+    }
+
+    // Win11 25H2 fast path: chevron is `AutomationId == "SystemTrayIcon"` with a chevron label/class
+    // (accept regardless of `IsOffscreen` since `ABS_AUTOHIDE` parks Shell_TrayWnd at the edge).
+    let aid_var = OwnedVariant::from_str("SystemTrayIcon");
+    if let Ok(cond) = unsafe { uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &aid_var.0) }
+    {
+        if let Ok(all) = unsafe { root.FindAll(TreeScope_Descendants, &cond) } {
+            let len = unsafe { all.Length() }.unwrap_or(0).min(64);
+            let mut best: Option<(u8, IUIAutomationElement)> = None;
+            for idx in 0..len {
+                let Ok(el) = (unsafe { all.GetElement(idx) }) else {
+                    continue;
+                };
+                let cls = unsafe { el.CurrentClassName() }
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                let name = read_uia_element_label(&el);
+                let is_button = unsafe { el.CurrentControlType() }
+                    .is_ok_and(|ct| ct == UIA_ButtonControlTypeId);
+                if let Some(prio) =
+                    chevron_uia_match_priority(&cls, "SystemTrayIcon", &name, is_button)
+                {
+                    if prio <= 3 && best.as_ref().is_none_or(|(bp, _)| prio < *bp) {
+                        best = Some((prio, el));
+                        if prio == 1 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((_, el)) = best {
+                return Some(el);
+            }
+        }
+    }
+    None
+}
+
+fn find_child_image_rect(
+    uia: &IUIAutomation,
+    el: &IUIAutomationElement,
+) -> Option<RectPx> {
+    let img_var = OwnedVariant::from_i32(UIA_ImageControlTypeId.0);
+    let cond = unsafe { uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &img_var.0) }.ok()?;
+    let img_el = unsafe { el.FindFirst(TreeScope_Descendants, &cond) }.ok()?;
+    let br = unsafe { img_el.CurrentBoundingRectangle() }.ok()?;
+    let r = RectPx::from(br);
+    if r.width() > 0 && r.height() > 0 {
+        Some(r)
+    } else {
+        None
+    }
 }
 
 fn find_target_icon_in_hwnd(
@@ -2770,25 +2880,40 @@ impl OverflowTrayBridge {
         };
 
         let _probe = NativeTaskbarGuard::enter_native_tray_probe();
-        struct ShellTrayTransparentGuard(bool);
-        impl Drop for ShellTrayTransparentGuard {
-            fn drop(&mut self) {
-                if self.0 {
-                    set_shell_tray_transparent(true);
+        if is_taskbar_hidden() && !unsafe { IsWindowVisible(tray_hwnd).as_bool() } {
+            let _ = wake_shell_tray_invisibly();
+        }
+
+        // Safety net when the user manually enabled Windows native auto-hide before launching
+        // AuraBar: if `DesktopWindowContentBridge` is collapsed (`vis=false`), invisibly shift
+        // and wake `Shell_TrayWnd` (keeping `alpha=0`) and wait until `vis=true` before invoking.
+        if is_tray_xaml_bridge_visible(tray_hwnd) == Some(false)
+            && nudge_collapsed_shell_tray_for_bridge_wake(tray_hwnd)
+        {
+            let mut forced_bridge = false;
+            for step in 0..10 {
+                wait_sta_ms(15);
+                if is_tray_xaml_bridge_visible(tray_hwnd) == Some(true) {
+                    debug!(
+                        elapsed_ms = (step + 1) * 15,
+                        forced_bridge,
+                        "DesktopWindowContentBridge became visible after collapsed Shell_TrayWnd wake"
+                    );
+                    break;
+                }
+                if step == 2 && !forced_bridge {
+                    forced_bridge = true;
+                    let _ = force_show_tray_xaml_bridge_if_still_hidden(tray_hwnd);
                 }
             }
         }
-        let mut _transparent_guard = ShellTrayTransparentGuard(false);
-        if is_taskbar_hidden() {
-            let _ = wake_shell_tray_invisibly();
-            set_shell_tray_transparent(false);
-            _transparent_guard.0 = true;
-        }
 
         let tray_visible = unsafe { IsWindowVisible(tray_hwnd).as_bool() };
+        let bridge_visible = is_tray_xaml_bridge_visible(tray_hwnd);
         debug!(
             hwnd = format_args!("0x{:X}", tray_hwnd.0 as isize),
             visible = tray_visible,
+            ?bridge_visible,
             "Starting cascaded tray chevron invoke"
         );
 
@@ -3000,6 +3125,7 @@ impl OverflowTrayBridge {
         reg_entries: &[NotifyIconRegEntry],
         running: &[RunningProcessInfo],
         overflow_ignore: &[String],
+        unnamed_counter: &mut usize,
         out: &mut Vec<OverflowIconEntry>,
     ) -> usize {
         let before = out.len();
@@ -3021,6 +3147,7 @@ impl OverflowTrayBridge {
             RectPx::new(0, 0, 0, 0)
         };
         let source_win_size = (win_rect.width().max(0), win_rect.height().max(0));
+        let mut captured_surface: Option<Option<CapturedWindowSurface>> = None;
 
         let len = unsafe { all.Length() }.unwrap_or(0).min(MAX_UIA_DESCENDANTS);
         for idx in 0..len {
@@ -3064,20 +3191,62 @@ impl OverflowTrayBridge {
                 continue;
             }
 
-            let matched_reg = match_notify_icon_entry(&name, &aid, reg_entries, running, |p| {
-                Path::new(p).is_file()
-            });
-            let matched_proc = if matched_reg.is_none() {
+            let (screen_center, local_center) =
+                match unsafe { el.CurrentBoundingRectangle() } {
+                    Ok(br) => {
+                        let ir = RectPx::from(br);
+                        if ir.width() > 0 && ir.height() > 0 {
+                            let sc = (ir.left + ir.width() / 2, ir.top + ir.height() / 2);
+                            let lc = compute_icon_local_center(win_rect, ir);
+                            (Some(sc), lc)
+                        } else {
+                            (None, None)
+                        }
+                    }
+                    Err(_) => (None, None),
+                };
+
+            let is_unnamed = name.trim().is_empty();
+            let unique_key = if is_unnamed {
+                *unnamed_counter += 1;
+                let (placeholder, key) = make_unnamed_tray_icon_identity(
+                    source,
+                    *unnamed_counter,
+                    local_center,
+                    screen_center,
+                );
+                name = placeholder;
+                key
+            } else {
+                String::new()
+            };
+
+            let matched_reg = if !is_unnamed {
+                match_notify_icon_entry(&name, &aid, reg_entries, running, |p| {
+                    Path::new(p).is_file()
+                })
+            } else {
+                None
+            };
+            let matched_proc = if !is_unnamed && matched_reg.is_none() {
                 match_running_process(&name, &aid, running)
             } else {
                 None
             };
 
             let matched_guid = matched_reg.and_then(|r| r.icon_guid.as_deref());
-            let name_lower = name.to_lowercase();
-            let alias_default_exe = well_known_tray_aliases(&name_lower)
-                .and_then(|(_, _, default_path)| default_path.map(expand_notify_icon_path))
-                .filter(|p| Path::new(p).is_file());
+            let name_lower = if is_unnamed {
+                String::new()
+            } else {
+                name.to_lowercase()
+            };
+            let alias_default_exe = if !is_unnamed {
+                well_known_tray_aliases(&name_lower)
+                    .and_then(|(_, _, default_path)| default_path.map(expand_notify_icon_path))
+                    .filter(|p| Path::new(p).is_file())
+            } else {
+                None
+            };
 
             let el_pid = unsafe { el.CurrentProcessId() }
                 .ok()
@@ -3100,10 +3269,11 @@ impl OverflowTrayBridge {
 
             let resolved_pid = matched_proc.map_or(el_pid, |p| p.pid);
 
+            let filter_name = if is_unnamed { "" } else { name.as_str() };
             if should_filter_overflow_item(
                 &cls,
                 &aid,
-                &name,
+                filter_name,
                 matched_guid,
                 exe_path.as_deref(),
                 overflow_ignore,
@@ -3125,29 +3295,40 @@ impl OverflowTrayBridge {
                     })
             };
 
-            let (screen_center, local_center) =
-                match unsafe { el.CurrentBoundingRectangle() } {
-                    Ok(br) => {
-                        let ir = RectPx::from(br);
-                        if ir.width() > 0 && ir.height() > 0 {
-                            let sc = (ir.left + ir.width() / 2, ir.top + ir.height() / 2);
-                            let lc = compute_icon_local_center(win_rect, ir);
-                            (Some(sc), lc)
-                        } else {
-                            (None, None)
-                        }
-                    }
-                    Err(_) => (None, None),
-                };
+            // Live 16x16 PrintWindow crop for unnamed NotifyItemIcon items (Antigravity, AmneziaVPN)
+            // and as a reliable fallback whenever no registry IconSnapshot was found.
+            let needs_print_window_crop = matches!(
+                ctx,
+                TrayScanContext::OverflowWindow | TrayScanContext::ShellTrayRoot
+            ) && (is_unnamed
+                || icon_snapshot.as_ref().is_none_or(|b| b.is_empty()));
+            let captured_icon = if needs_print_window_crop {
+                let img_rect = find_child_image_rect(uia, &el);
+                if let Some(ir) = img_rect {
+                    let surface_opt = captured_surface
+                        .get_or_insert_with(|| CapturedWindowSurface::capture_window(hwnd));
+                    surface_opt
+                        .as_ref()
+                        .and_then(|surf| surf.crop_screen_rect(ir))
+                        .map(Rc::new)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             let new_entry = OverflowIconEntry {
                 name: name.clone(),
+                unique_key: unique_key.clone(),
+                is_unnamed,
                 automation_id: aid,
                 pid: resolved_pid,
                 exe_path,
                 aumid,
                 icon_snapshot,
                 snapshot_cache_key,
+                captured_icon,
                 source_hwnd: hwnd,
                 source_ctx: ctx,
                 source,
@@ -3161,7 +3342,13 @@ impl OverflowTrayBridge {
             let new_is_better_kind =
                 is_button || is_notify_icon_class(&cls) || has_invoke_pattern(&el);
             let dup_idx = out.iter().position(|existing| {
-                existing.name.eq_ignore_ascii_case(&name)
+                let same_named = !existing.is_unnamed
+                    && !is_unnamed
+                    && existing.name.eq_ignore_ascii_case(&name);
+                let same_unique_key =
+                    !unique_key.is_empty() && existing.unique_key == unique_key;
+                same_named
+                    || same_unique_key
                     || unsafe { uia.CompareElements(&existing.element, &el) }
                         .is_ok_and(|b| b.as_bool())
             });
@@ -3182,6 +3369,7 @@ impl OverflowTrayBridge {
                     let fallback_key = existing.snapshot_cache_key.take();
                     let fallback_exe = existing.exe_path.take();
                     let fallback_aumid = existing.aumid.take();
+                    let fallback_captured = existing.captured_icon.take();
                     let fallback_local = existing.local_center;
                     let fallback_screen = existing.screen_center;
                     let fallback_win_size = existing.source_win_size;
@@ -3195,6 +3383,9 @@ impl OverflowTrayBridge {
                     }
                     if existing.aumid.is_none() {
                         existing.aumid = fallback_aumid;
+                    }
+                    if existing.captured_icon.is_none() {
+                        existing.captured_icon = fallback_captured;
                     }
                     if existing.local_center.is_none() {
                         existing.local_center = fallback_local;
@@ -3213,6 +3404,9 @@ impl OverflowTrayBridge {
                     }
                     if existing.aumid.is_none() && new_entry.aumid.is_some() {
                         existing.aumid = new_entry.aumid;
+                    }
+                    if existing.captured_icon.is_none() && new_entry.captured_icon.is_some() {
+                        existing.captured_icon = new_entry.captured_icon;
                     }
                     if existing.local_center.is_none() && new_entry.local_center.is_some() {
                         existing.local_center = new_entry.local_center;
@@ -3249,6 +3443,9 @@ impl OverflowTrayBridge {
         if existing.aumid.is_none() && dup.aumid.is_some() {
             existing.aumid = dup.aumid;
         }
+        if existing.captured_icon.is_none() && dup.captured_icon.is_some() {
+            existing.captured_icon = dup.captured_icon;
+        }
         if existing.local_center.is_none() && dup.local_center.is_some() {
             existing.local_center = dup.local_center;
             existing.source_win_size = dup.source_win_size;
@@ -3284,6 +3481,7 @@ impl OverflowTrayBridge {
 
         let mut overflow_items = Vec::new();
         let mut main_tray_items = Vec::new();
+        let mut unnamed_counter = 0usize;
         let mut xaml_ov_added = 0usize;
         let mut classic_ov_toolbar_added = 0usize;
         let mut classic_ov_added = 0usize;
@@ -3299,6 +3497,7 @@ impl OverflowTrayBridge {
                 &reg_entries,
                 &running,
                 overflow_ignore,
+                &mut unnamed_counter,
                 &mut overflow_items,
             );
         }
@@ -3313,6 +3512,7 @@ impl OverflowTrayBridge {
                     &reg_entries,
                     &running,
                     overflow_ignore,
+                    &mut unnamed_counter,
                     &mut overflow_items,
                 );
             }
@@ -3324,6 +3524,7 @@ impl OverflowTrayBridge {
                 &reg_entries,
                 &running,
                 overflow_ignore,
+                &mut unnamed_counter,
                 &mut overflow_items,
             );
         }
@@ -3343,6 +3544,7 @@ impl OverflowTrayBridge {
                                 &reg_entries,
                                 &running,
                                 overflow_ignore,
+                                &mut unnamed_counter,
                                 &mut main_tray_items,
                             );
                         }
@@ -3356,6 +3558,7 @@ impl OverflowTrayBridge {
                     &reg_entries,
                     &running,
                     overflow_ignore,
+                    &mut unnamed_counter,
                     &mut main_tray_items,
                 );
             }
@@ -3385,8 +3588,14 @@ impl OverflowTrayBridge {
                 let mut merged = merge_and_deduplicate_tray_icons(
                     overflow_items,
                     main_tray_items,
-                    |e| &e.name,
-                    |e| &e.automation_id,
+                    |e| if e.is_unnamed { "" } else { e.name.as_str() },
+                    |e| {
+                        if e.is_unnamed {
+                            e.unique_key.as_str()
+                        } else {
+                            e.automation_id.as_str()
+                        }
+                    },
                     Self::merge_entry_meta,
                 );
                 for (i, e) in merged.iter_mut().enumerate() {
@@ -3398,8 +3607,14 @@ impl OverflowTrayBridge {
                 let mut merged = merge_and_deduplicate_tray_icons(
                     self.last_overflow_entries.clone(),
                     main_tray_items,
-                    |e| &e.name,
-                    |e| &e.automation_id,
+                    |e| if e.is_unnamed { "" } else { e.name.as_str() },
+                    |e| {
+                        if e.is_unnamed {
+                            e.unique_key.as_str()
+                        } else {
+                            e.automation_id.as_str()
+                        }
+                    },
                     Self::merge_entry_meta,
                 );
                 for (i, e) in merged.iter_mut().enumerate() {
@@ -3464,13 +3679,15 @@ impl OverflowTrayBridge {
                 return Some(lc);
             }
         }
-        if let Some(uia) = self.uia.as_ref() {
-            if let Some(found) =
-                find_target_icon_in_hwnd(uia, ov_hwnd, &entry.name, &entry.automation_id)
-            {
-                if let Ok(br) = unsafe { found.CurrentBoundingRectangle() } {
-                    if let Some(lc) = compute_icon_local_center(ov_rect, RectPx::from(br)) {
-                        return Some(lc);
+        if !entry.is_unnamed {
+            if let Some(uia) = self.uia.as_ref() {
+                if let Some(found) =
+                    find_target_icon_in_hwnd(uia, ov_hwnd, &entry.name, &entry.automation_id)
+                {
+                    if let Ok(br) = unsafe { found.CurrentBoundingRectangle() } {
+                        if let Some(lc) = compute_icon_local_center(ov_rect, RectPx::from(br)) {
+                            return Some(lc);
+                        }
                     }
                 }
             }
@@ -3758,22 +3975,23 @@ impl OverflowTrayBridge {
         }
         if entry.source == TrayIconSource::MainTray && is_taskbar_hidden() {
             let _probe = NativeTaskbarGuard::enter_native_tray_probe();
-            let _ = wake_shell_tray_invisibly();
-            set_shell_tray_transparent(false);
             let mut invoked = false;
             if let (Some(uia), Ok(tray_hwnd)) = (
                 self.ensure_uia(),
                 unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) },
             ) {
                 if !tray_hwnd.is_invalid() {
+                    if !unsafe { IsWindowVisible(tray_hwnd).as_bool() } {
+                        let _ = wake_shell_tray_invisibly();
+                    }
+                    let lookup_name = if entry.is_unnamed { "" } else { entry.name.as_str() };
                     if let Some(el) =
-                        find_target_icon_in_hwnd(&uia, tray_hwnd, &entry.name, &entry.automation_id)
+                        find_target_icon_in_hwnd(&uia, tray_hwnd, lookup_name, &entry.automation_id)
                     {
                         invoked = invoke_uia_element(&el);
                     }
                 }
             }
-            set_shell_tray_transparent(true);
             sleep_shell_tray_after_overflow_wake();
             return invoked;
         }
@@ -4593,5 +4811,114 @@ mod tests {
         assert!(should_retry_partial_overflow_hydration(2, 5, Some(1), 3));
         assert!(!should_retry_partial_overflow_hydration(5, 5, Some(2), 2));
         assert!(!should_retry_partial_overflow_hydration(0, 5, Some(0), 0));
+    }
+
+    #[test]
+    fn empty_name_notify_item_icons_pass_filter_and_get_unique_keys() {
+        // Real Win11 25H2 dump: Antigravity and AmneziaVPN have AutomationId="NotifyItemIcon" and Name="".
+        assert!(is_notify_icon_uia_candidate_in_context(
+            "SystemTray.NormalButton",
+            "NotifyItemIcon",
+            "",
+            true,
+            TrayScanContext::OverflowWindow,
+        ));
+        assert!(is_notify_icon_uia_candidate_in_context(
+            "SystemTray.NormalButton",
+            "NotifyItemIcon",
+            "",
+            true,
+            TrayScanContext::ShellTrayRoot,
+        ));
+        assert!(!should_filter_overflow_item(
+            "SystemTray.NormalButton",
+            "NotifyItemIcon",
+            "",
+            None,
+            None,
+            &[],
+        ));
+
+        // Non-NotifyItemIcon unnamed system buttons must still be rejected.
+        assert!(!is_notify_icon_uia_candidate_in_context(
+            "SystemTray.NormalButton",
+            "SystemTrayIcon",
+            "",
+            true,
+            TrayScanContext::OverflowWindow,
+        ));
+
+        // Two unnamed icons at different coordinates receive distinct display names and unique keys
+        // and never collapse during merge_and_deduplicate_tray_icons.
+        let (label1, key1) = make_unnamed_tray_icon_identity(
+            TrayIconSource::Overflow,
+            1,
+            Some((32, 32)),
+            Some((1576, 955)),
+        );
+        let (label2, key2) = make_unnamed_tray_icon_identity(
+            TrayIconSource::Overflow,
+            2,
+            Some((112, 32)),
+            Some((1656, 955)),
+        );
+        assert_eq!(label1, "Приложение в трее #1");
+        assert_eq!(label2, "Приложение в трее #2");
+        assert_ne!(key1, key2);
+        assert!(!is_generic_tray_aid(&key1));
+        assert!(!is_generic_tray_aid(&key2));
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct TestItem {
+            name: String,
+            unique_key: String,
+            is_unnamed: bool,
+            aid: String,
+        }
+        let overflow = vec![
+            TestItem {
+                name: label1,
+                unique_key: key1,
+                is_unnamed: true,
+                aid: "NotifyItemIcon".to_string(),
+            },
+            TestItem {
+                name: label2,
+                unique_key: key2,
+                is_unnamed: true,
+                aid: "NotifyItemIcon".to_string(),
+            },
+            TestItem {
+                name: "Lesta Game Center".to_string(),
+                unique_key: String::new(),
+                is_unnamed: false,
+                aid: "NotifyItemIcon".to_string(),
+            },
+        ];
+        let main = vec![TestItem {
+            name: "OneDrive".to_string(),
+            unique_key: String::new(),
+            is_unnamed: false,
+            aid: "NotifyItemIcon".to_string(),
+        }];
+
+        let merged = merge_and_deduplicate_tray_icons(
+            overflow,
+            main,
+            |e| if e.is_unnamed { "" } else { e.name.as_str() },
+            |e| {
+                if e.is_unnamed {
+                    e.unique_key.as_str()
+                } else {
+                    e.aid.as_str()
+                }
+            },
+            |_, _| {},
+        );
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].name, "Приложение в трее #1");
+        assert_eq!(merged[1].name, "Приложение в трее #2");
+        assert_eq!(merged[2].name, "Lesta Game Center");
+        assert_eq!(merged[3].name, "OneDrive");
     }
 }

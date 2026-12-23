@@ -2154,6 +2154,7 @@ impl TaskbarManager {
             Option<String>,
             Option<Vec<u8>>,
             Option<String>,
+            Option<Rc<crate::render::icons::IconImage>>,
         )> = self
             .tray
             .overflow
@@ -2168,6 +2169,7 @@ impl TaskbarManager {
                     e.aumid.clone(),
                     e.icon_snapshot.clone(),
                     e.snapshot_cache_key.clone(),
+                    e.captured_icon.clone(),
                 )
             })
             .collect();
@@ -2175,7 +2177,16 @@ impl TaskbarManager {
         let mut resolved = Vec::with_capacity(entries.len());
         let mut cache = self.icon_cache.borrow_mut();
         let wic = &self.render_ctx.wic_factory;
-        for (index, name, exe_path, aumid, icon_snapshot, snapshot_cache_key) in entries {
+        for (
+            index,
+            name,
+            exe_path,
+            aumid,
+            icon_snapshot,
+            snapshot_cache_key,
+            captured_icon,
+        ) in entries
+        {
             let mut image = None;
             if let Some(bytes) = icon_snapshot.as_deref() {
                 let key = snapshot_cache_key
@@ -2193,6 +2204,9 @@ impl TaskbarManager {
                     let target = format!("shell:AppsFolder\\{id}");
                     image = cache.resolve_shell_item_icon(wic, &target).map(|ci| ci.image);
                 }
+            }
+            if image.is_none() {
+                image = captured_icon;
             }
             resolved.push(OverflowGridItem {
                 index,

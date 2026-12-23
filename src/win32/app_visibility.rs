@@ -1,7 +1,7 @@
 //! Official Shell COM `IAppVisibility` subscription for instant, polling-free
 //! detection of Windows 11 Start menu ("Launcher") visibility changes.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use tracing::{debug, info, warn};
@@ -17,9 +17,30 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::win32::WM_APP_LAUNCHER_VISIBILITY;
 
+const LAUNCHER_STATE_UNKNOWN: u8 = 0;
+const LAUNCHER_STATE_HIDDEN: u8 = 1;
+const LAUNCHER_STATE_VISIBLE: u8 = 2;
+
+fn encode_launcher_state(visible: bool) -> u8 {
+    if visible {
+        LAUNCHER_STATE_VISIBLE
+    } else {
+        LAUNCHER_STATE_HIDDEN
+    }
+}
+
+fn decode_launcher_state(raw: u8) -> Option<bool> {
+    match raw {
+        LAUNCHER_STATE_HIDDEN => Some(false),
+        LAUNCHER_STATE_VISIBLE => Some(true),
+        _ => None,
+    }
+}
+
 #[implement(IAppVisibilityEvents)]
 struct AppVisibilitySink {
     coordinator_hwnd: Arc<AtomicIsize>,
+    latest_visible: Arc<AtomicU8>,
 }
 
 impl IAppVisibilityEvents_Impl for AppVisibilitySink_Impl {
@@ -40,6 +61,10 @@ impl IAppVisibilityEvents_Impl for AppVisibilitySink_Impl {
 
     fn LauncherVisibilityChange(&self, current_visible_state: BOOL) -> Result<()> {
         let visible = current_visible_state.as_bool();
+        // Publish immediately before PostMessageW so any WinEvent already in the UI message queue
+        // observes the up-to-date launcher visibility without a 1-frame Search/Start race.
+        self.latest_visible
+            .store(encode_launcher_state(visible), Ordering::Release);
         let target_raw = self.coordinator_hwnd.load(Ordering::Acquire);
         debug!(
             visible,
@@ -68,6 +93,7 @@ pub struct AppVisibilityMonitor {
     app_visibility: IAppVisibility,
     cookie: u32,
     coordinator_hwnd: Arc<AtomicIsize>,
+    latest_visible: Arc<AtomicU8>,
 }
 
 impl AppVisibilityMonitor {
@@ -77,8 +103,10 @@ impl AppVisibilityMonitor {
         let app_visibility: IAppVisibility =
             unsafe { CoCreateInstance(&AppVisibility, None, CLSCTX_ALL)? };
         let shared_hwnd = Arc::new(AtomicIsize::new(coordinator_hwnd.0 as isize));
+        let latest_visible = Arc::new(AtomicU8::new(LAUNCHER_STATE_UNKNOWN));
         let sink: IAppVisibilityEvents = AppVisibilitySink {
             coordinator_hwnd: Arc::clone(&shared_hwnd),
+            latest_visible: Arc::clone(&latest_visible),
         }
         .into();
 
@@ -88,7 +116,13 @@ impl AppVisibilityMonitor {
             app_visibility,
             cookie,
             coordinator_hwnd: shared_hwnd,
+            latest_visible,
         })
+    }
+
+    /// Lock-free read of the most recent launcher visibility observed via callback or COM query.
+    pub fn cached_launcher_visible(&self) -> Option<bool> {
+        decode_launcher_state(self.latest_visible.load(Ordering::Acquire))
     }
 
     /// Queries the current Start menu / launcher visibility synchronously via COM.
@@ -96,6 +130,8 @@ impl AppVisibilityMonitor {
         match unsafe { self.app_visibility.IsLauncherVisible() } {
             Ok(b) => {
                 let visible = b.as_bool();
+                self.latest_visible
+                    .store(encode_launcher_state(visible), Ordering::Release);
                 debug!(visible, "IAppVisibility::IsLauncherVisible");
                 Some(visible)
             }

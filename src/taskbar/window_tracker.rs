@@ -518,6 +518,10 @@ impl WindowTracker {
         if pid == 0 || pid == self.our_pid {
             return;
         }
+        let cls = window_class_name(fg);
+        if crate::win32::failsafe::is_native_taskbar_class(&cls) {
+            return;
+        }
         let exe = process_image_path(pid);
         if is_shell_overlay_host_exe(exe.as_deref()) {
             return;
