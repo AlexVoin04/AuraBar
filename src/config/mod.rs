@@ -68,6 +68,7 @@ impl AuraConfig {
         }
         let min_tile_size = (self.tray.overflow_icon_size_dip + 8.0).max(24.0);
         self.tray.overflow_tile_size_dip = self.tray.overflow_tile_size_dip.clamp(min_tile_size, 48.0);
+        self.tray.max_pinned_icons = self.tray.max_pinned_icons.clamp(0, 16);
 
         self.start_menu.max_pinned_items = self.start_menu.max_pinned_items.clamp(1, 20);
     }
@@ -356,11 +357,25 @@ fn default_overflow_tile_size_dip() -> f32 {
     34.0
 }
 
+fn default_show_pinned_icons() -> bool {
+    true
+}
+
+fn default_max_pinned_icons() -> usize {
+    8
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrayConfig {
     pub show_on_secondary_monitors: bool,
     pub show_chevron: bool,
+    #[serde(default = "default_show_pinned_icons")]
+    pub show_pinned_icons: bool,
+    #[serde(default)]
+    pub show_pinned_on_secondary_monitors: bool,
+    #[serde(default = "default_max_pinned_icons")]
+    pub max_pinned_icons: usize,
     pub show_volume: bool,
     pub show_network: bool,
     pub show_keyboard_layout: bool,
@@ -386,6 +401,9 @@ impl Default for TrayConfig {
         Self {
             show_on_secondary_monitors: true,
             show_chevron: true,
+            show_pinned_icons: default_show_pinned_icons(),
+            show_pinned_on_secondary_monitors: false,
+            max_pinned_icons: default_max_pinned_icons(),
             show_volume: true,
             show_network: true,
             show_keyboard_layout: true,
@@ -599,9 +617,15 @@ mod tests {
 
         cfg.tray.overflow_icon_size_dip = f32::NAN;
         cfg.tray.overflow_tile_size_dip = f32::INFINITY;
+        cfg.tray.max_pinned_icons = 99;
         cfg.validate();
         assert!((cfg.tray.overflow_icon_size_dip - 16.0).abs() < 1e-6);
         assert!((cfg.tray.overflow_tile_size_dip - 34.0).abs() < 1e-6);
+        assert_eq!(cfg.tray.max_pinned_icons, 16);
+
+        cfg.tray.max_pinned_icons = 0;
+        cfg.validate();
+        assert_eq!(cfg.tray.max_pinned_icons, 0);
     }
 
     #[test]
@@ -654,6 +678,37 @@ enabled = true
         let aurabar_mode = AuraConfig::load_from_str("[tray]\noverflow_mode = \"aurabar\"\n")
             .expect("parse aurabar overflow_mode");
         assert_eq!(aurabar_mode.tray.overflow_mode, OverflowMode::Aurabar);
+        assert!(aurabar_mode.tray.show_pinned_icons);
+        assert!(!aurabar_mode.tray.show_pinned_on_secondary_monitors);
+        assert_eq!(aurabar_mode.tray.max_pinned_icons, 8);
+    }
+
+    #[test]
+    fn tray_pinned_icon_fields_parse_clamp_and_preserve_legacy_compat() {
+        // Legacy [tray] section without pinned fields must fall back to defaults.
+        let legacy_tray = AuraConfig::load_from_str(
+            "[tray]\nshow_on_secondary_monitors = true\noverflow_mode = \"grid\"\n",
+        )
+        .expect("parse legacy [tray] without pinned fields");
+        assert!(legacy_tray.tray.show_pinned_icons);
+        assert!(!legacy_tray.tray.show_pinned_on_secondary_monitors);
+        assert_eq!(legacy_tray.tray.max_pinned_icons, 8);
+        assert_eq!(legacy_tray.tray.overflow_mode, OverflowMode::Aurabar);
+
+        // Explicit custom values including out-of-range max_pinned_icons (> 16).
+        let custom = AuraConfig::load_from_str(
+            "[tray]\nshow_pinned_icons = false\nshow_pinned_on_secondary_monitors = true\nmax_pinned_icons = 42\n",
+        )
+        .expect("parse custom pinned tray fields");
+        assert!(!custom.tray.show_pinned_icons);
+        assert!(custom.tray.show_pinned_on_secondary_monitors);
+        assert_eq!(custom.tray.max_pinned_icons, 16);
+
+        // Zero max_pinned_icons is explicitly allowed by 0..=16.
+        let zero_max = AuraConfig::load_from_str("[tray]\nmax_pinned_icons = 0\n")
+            .expect("parse max_pinned_icons = 0");
+        assert!(zero_max.tray.show_pinned_icons);
+        assert_eq!(zero_max.tray.max_pinned_icons, 0);
     }
 
     #[test]

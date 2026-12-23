@@ -45,8 +45,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_ListItemControlTypeId, UIA_NamePropertyId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEINPUT, VK_APPS,
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, VK_APPS,
 };
 use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -63,6 +63,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::render::icons::{CapturedWindowSurface, IconImage};
 use crate::shyness::occlusion::is_explorer_exe;
 use crate::taskbar::jumplist::{expand_env_vars, read_exe_version_strings};
+use crate::tray::pinned::select_main_tray_items_for_overflow_grid;
 use crate::win32::dpi::dip_to_px;
 use crate::win32::failsafe::{
     apply_overflow_donor_hit_test_rgn_fallback, force_show_tray_xaml_bridge_if_still_hidden,
@@ -1335,6 +1336,7 @@ pub struct OverflowIconEntry {
     pub source_index: usize,
     pub source_ordinal: usize,
     pub unnamed_ordinal: Option<usize>,
+    pub rect_left: Option<i32>,
     pub local_center: Option<(i32, i32)>,
     pub screen_center: Option<(i32, i32)>,
     pub source_win_size: (i32, i32),
@@ -3143,6 +3145,14 @@ pub fn send_synthetic_right_up() {
     send_synthetic_input_batch(&inputs);
 }
 
+fn send_synthetic_left_click() {
+    let inputs = [
+        make_mouse_input(0, 0, MOUSEEVENTF_LEFTDOWN),
+        make_mouse_input(0, 0, MOUSEEVENTF_LEFTUP),
+    ];
+    send_synthetic_input_batch(&inputs);
+}
+
 struct OwnedVariant(VARIANT);
 
 impl OwnedVariant {
@@ -3765,6 +3775,8 @@ pub struct OverflowTrayBridge {
     cached_chevron: Option<IUIAutomationElement>,
     fallback_entries: Vec<OverflowIconEntry>,
     last_overflow_entries: Vec<OverflowIconEntry>,
+    pinned_entries: Vec<OverflowIconEntry>,
+    active_rmb_entry: Option<OverflowIconEntry>,
     version_cache: HashMap<String, (Option<String>, Option<String>)>,
 }
 
@@ -3781,6 +3793,8 @@ impl OverflowTrayBridge {
             cached_chevron: None,
             fallback_entries: Vec::new(),
             last_overflow_entries: Vec::new(),
+            pinned_entries: Vec::new(),
+            active_rmb_entry: None,
             version_cache: HashMap::new(),
         }
     }
@@ -3789,6 +3803,8 @@ impl OverflowTrayBridge {
         self.cached_chevron = None;
         self.fallback_entries.clear();
         self.last_overflow_entries.clear();
+        self.pinned_entries.clear();
+        self.active_rmb_entry = None;
         self.version_cache.clear();
         self.uia = None;
     }
@@ -3799,6 +3815,14 @@ impl OverflowTrayBridge {
 
     pub fn fallback_entries(&self) -> &[OverflowIconEntry] {
         &self.fallback_entries
+    }
+
+    pub fn pinned_entries(&self) -> &[OverflowIconEntry] {
+        &self.pinned_entries
+    }
+
+    pub fn clear_pinned_entries(&mut self) {
+        self.pinned_entries.clear();
     }
 
     fn ensure_uia(&mut self) -> Option<IUIAutomation> {
@@ -4157,19 +4181,19 @@ impl OverflowTrayBridge {
                 continue;
             }
 
-            let (screen_center, local_center) =
+            let (rect_left, screen_center, local_center) =
                 match unsafe { el.CurrentBoundingRectangle() } {
                     Ok(br) => {
                         let ir = RectPx::from(br);
                         if ir.width() > 0 && ir.height() > 0 {
                             let sc = (ir.left + ir.width() / 2, ir.top + ir.height() / 2);
                             let lc = compute_icon_local_center(win_rect, ir);
-                            (Some(sc), lc)
+                            (Some(ir.left), Some(sc), lc)
                         } else {
-                            (None, None)
+                            (None, None, None)
                         }
                     }
-                    Err(_) => (None, None),
+                    Err(_) => (None, None, None),
                 };
 
             let is_unnamed = name.trim().is_empty();
@@ -4308,6 +4332,7 @@ impl OverflowTrayBridge {
                 source_index: out.len(),
                 source_ordinal: out.len() - before,
                 unnamed_ordinal: this_unnamed_ordinal,
+                rect_left,
                 local_center,
                 screen_center,
                 source_win_size,
@@ -4345,6 +4370,7 @@ impl OverflowTrayBridge {
                     let fallback_exe = existing.exe_path.take();
                     let fallback_aumid = existing.aumid.take();
                     let fallback_captured = existing.captured_icon.take();
+                    let fallback_rect_left = existing.rect_left;
                     let fallback_local = existing.local_center;
                     let fallback_screen = existing.screen_center;
                     let fallback_win_size = existing.source_win_size;
@@ -4368,6 +4394,9 @@ impl OverflowTrayBridge {
                     if existing.captured_icon.is_none() {
                         existing.captured_icon = fallback_captured;
                     }
+                    if existing.rect_left.is_none() {
+                        existing.rect_left = fallback_rect_left;
+                    }
                     if existing.local_center.is_none() {
                         existing.local_center = fallback_local;
                         existing.source_win_size = fallback_win_size;
@@ -4388,6 +4417,9 @@ impl OverflowTrayBridge {
                     }
                     if existing.captured_icon.is_none() && new_entry.captured_icon.is_some() {
                         existing.captured_icon = new_entry.captured_icon;
+                    }
+                    if existing.rect_left.is_none() && new_entry.rect_left.is_some() {
+                        existing.rect_left = new_entry.rect_left;
                     }
                     if existing.local_center.is_none() && new_entry.local_center.is_some() {
                         existing.local_center = new_entry.local_center;
@@ -4427,6 +4459,9 @@ impl OverflowTrayBridge {
         if existing.captured_icon.is_none() && dup.captured_icon.is_some() {
             existing.captured_icon = dup.captured_icon;
         }
+        if existing.rect_left.is_none() && dup.rect_left.is_some() {
+            existing.rect_left = dup.rect_left;
+        }
         if existing.local_center.is_none() && dup.local_center.is_some() {
             existing.local_center = dup.local_center;
             existing.source_win_size = dup.source_win_size;
@@ -4436,12 +4471,112 @@ impl OverflowTrayBridge {
         }
     }
 
+    fn scan_shell_tray_main_icons_internal(
+        uia: &IUIAutomation,
+        reg_entries: &[NotifyIconRegEntry],
+        running: &[RunningProcessInfo],
+        overflow_ignore: &[String],
+        unnamed_counter: &mut usize,
+    ) -> (Vec<OverflowIconEntry>, usize, usize) {
+        let mut main_tray_items = Vec::new();
+        let mut tray_toolbar_added = 0usize;
+        let mut shell_tray_added = 0usize;
+
+        if let Ok(tray_hwnd) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) } {
+            if !tray_hwnd.is_invalid() {
+                if let Ok(notify_hwnd) = unsafe {
+                    FindWindowExW(Some(tray_hwnd), None, w!("TrayNotifyWnd"), PCWSTR::null())
+                } {
+                    if !notify_hwnd.is_invalid() {
+                        for tb in find_toolbar_children(notify_hwnd) {
+                            tray_toolbar_added += Self::scan_window_for_icons(
+                                uia,
+                                tb,
+                                TrayScanContext::TrayToolbar,
+                                TrayIconSource::MainTray,
+                                reg_entries,
+                                running,
+                                overflow_ignore,
+                                unnamed_counter,
+                                &mut main_tray_items,
+                            );
+                        }
+                    }
+                }
+                shell_tray_added += Self::scan_window_for_icons(
+                    uia,
+                    tray_hwnd,
+                    TrayScanContext::ShellTrayRoot,
+                    TrayIconSource::MainTray,
+                    reg_entries,
+                    running,
+                    overflow_ignore,
+                    unnamed_counter,
+                    &mut main_tray_items,
+                );
+            }
+        }
+
+        // Preserve Windows 11 native left-to-right pinned icon order via stable sort on Rect.left.
+        main_tray_items.sort_by_key(|e| e.rect_left.unwrap_or(i32::MAX));
+        for (i, e) in main_tray_items.iter_mut().enumerate() {
+            e.source_index = i;
+        }
+        (main_tray_items, tray_toolbar_added, shell_tray_added)
+    }
+
+    /// Reads pinned third-party `NotifyItemIcon` buttons directly from the alive `Shell_TrayWnd`
+    /// (`visible=true, alpha=0`) WITHOUT calling `Chevron.Invoke()` and WITHOUT touching
+    /// `TopLevelWindowForOverflowXamlIsland`.
+    ///
+    /// Preserves native left-to-right order by `Rect.left`, truncated to `max_pinned_icons`.
+    pub fn scan_pinned_shell_tray_icons(
+        &mut self,
+        overflow_ignore: &[String],
+        max_pinned_icons: usize,
+    ) -> &[OverflowIconEntry] {
+        if max_pinned_icons == 0 {
+            self.pinned_entries.clear();
+            return &self.pinned_entries;
+        }
+        let Some(uia) = self.ensure_uia() else {
+            return &self.pinned_entries;
+        };
+        let reg_entries = read_notify_icon_settings_registry();
+        let running = collect_running_process_infos(&mut self.version_cache);
+        let mut unnamed_counter = 0usize;
+        let (mut main_tray_items, tray_toolbar_added, shell_tray_added) =
+            Self::scan_shell_tray_main_icons_internal(
+                &uia,
+                &reg_entries,
+                &running,
+                overflow_ignore,
+                &mut unnamed_counter,
+            );
+        main_tray_items.truncate(max_pinned_icons);
+        for (i, e) in main_tray_items.iter_mut().enumerate() {
+            e.source_index = i;
+        }
+        debug!(
+            tray_toolbar_added,
+            shell_tray_added,
+            pinned_count = main_tray_items.len(),
+            max_pinned_icons,
+            "Scanned pinned tray icons directly from Shell_TrayWnd (no overflow wake)"
+        );
+        self.pinned_entries = main_tray_items;
+        &self.pinned_entries
+    }
+
     /// Scans both `Overflow` and `MainTray` sources, applies deduplication and empty-overflow
     /// truncation protection, and commits the snapshot only when ready.
     pub fn scan_and_maybe_commit_snapshot(
         &mut self,
         overflow_ignore: &[String],
         retries_remaining: u8,
+        show_pinned_icons: bool,
+        any_right_segment_shows_pinned: bool,
+        max_pinned_icons: usize,
     ) -> OverflowScanResult {
         let Some(uia) = self.ensure_uia() else {
             return OverflowScanResult {
@@ -4461,13 +4596,10 @@ impl OverflowTrayBridge {
         let running = collect_running_process_infos(&mut self.version_cache);
 
         let mut overflow_items = Vec::new();
-        let mut main_tray_items = Vec::new();
         let mut unnamed_counter = 0usize;
         let mut xaml_ov_added = 0usize;
         let mut classic_ov_toolbar_added = 0usize;
         let mut classic_ov_added = 0usize;
-        let mut tray_toolbar_added = 0usize;
-        let mut shell_tray_added = 0usize;
 
         for ov_hwnd in find_all_hwnds_for_class(w!("TopLevelWindowForOverflowXamlIsland")) {
             xaml_ov_added += Self::scan_window_for_icons(
@@ -4510,40 +4642,33 @@ impl OverflowTrayBridge {
             );
         }
 
-        if let Ok(tray_hwnd) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) } {
-            if !tray_hwnd.is_invalid() {
-                if let Ok(notify_hwnd) = unsafe {
-                    FindWindowExW(Some(tray_hwnd), None, w!("TrayNotifyWnd"), PCWSTR::null())
-                } {
-                    if !notify_hwnd.is_invalid() {
-                        for tb in find_toolbar_children(notify_hwnd) {
-                            tray_toolbar_added += Self::scan_window_for_icons(
-                                &uia,
-                                tb,
-                                TrayScanContext::TrayToolbar,
-                                TrayIconSource::MainTray,
-                                &reg_entries,
-                                &running,
-                                overflow_ignore,
-                                &mut unnamed_counter,
-                                &mut main_tray_items,
-                            );
-                        }
-                    }
-                }
-                shell_tray_added += Self::scan_window_for_icons(
-                    &uia,
-                    tray_hwnd,
-                    TrayScanContext::ShellTrayRoot,
-                    TrayIconSource::MainTray,
-                    &reg_entries,
-                    &running,
-                    overflow_ignore,
-                    &mut unnamed_counter,
-                    &mut main_tray_items,
-                );
+        let (main_tray_items_all, tray_toolbar_added, shell_tray_added) =
+            Self::scan_shell_tray_main_icons_internal(
+                &uia,
+                &reg_entries,
+                &running,
+                overflow_ignore,
+                &mut unnamed_counter,
+            );
+
+        if show_pinned_icons && max_pinned_icons > 0 {
+            let mut updated_pinned: Vec<OverflowIconEntry> = main_tray_items_all
+                .iter()
+                .take(max_pinned_icons)
+                .cloned()
+                .collect();
+            for (i, e) in updated_pinned.iter_mut().enumerate() {
+                e.source_index = i;
             }
+            self.pinned_entries = updated_pinned;
         }
+
+        let main_tray_items = select_main_tray_items_for_overflow_grid(
+            main_tray_items_all,
+            show_pinned_icons,
+            any_right_segment_shows_pinned,
+            max_pinned_icons,
+        );
 
         let ov_status = probe_overflow_window_status();
         let overflow_window_confirmed_empty =
@@ -4618,6 +4743,9 @@ impl OverflowTrayBridge {
             prev_overflow,
             retries_remaining,
             overflow_window_confirmed_empty,
+            show_pinned_icons,
+            any_right_segment_shows_pinned,
+            max_pinned_icons,
             ?decision,
             total_after_filter = self.fallback_entries.len(),
             "Collected fallback UIA overflow tray icons"
@@ -4639,7 +4767,7 @@ impl OverflowTrayBridge {
         &mut self,
         overflow_ignore: &[String],
     ) -> &[OverflowIconEntry] {
-        let _ = self.scan_and_maybe_commit_snapshot(overflow_ignore, 0);
+        let _ = self.scan_and_maybe_commit_snapshot(overflow_ignore, 0, false, false, 0);
         &self.fallback_entries
     }
 
@@ -4834,8 +4962,12 @@ impl OverflowTrayBridge {
         entry.screen_center
     }
 
-    /// Phase 1 start: prepares the donor window (`Overflow` or `MainTray`) asynchronously without
-    /// calling `SendInput` in the same tick, except for classic `ToolbarWindow32` `PostMessage`.
+    pub fn clear_active_rmb_entry(&mut self) {
+        self.active_rmb_entry = None;
+    }
+
+    /// Phase 1 start for an overflow grid icon: prepares the donor window (`Overflow` or
+    /// `MainTray`) asynchronously without calling `SendInput` in the same tick.
     pub fn dispatch_right_click_start(
         &mut self,
         index: usize,
@@ -4843,8 +4975,36 @@ impl OverflowTrayBridge {
         cursor_y: i32,
     ) -> RightClickDispatchOutcome {
         let Some(entry) = self.fallback_entries.get(index).cloned() else {
+            self.active_rmb_entry = None;
             return RightClickDispatchOutcome::Failed;
         };
+        self.active_rmb_entry = Some(entry.clone());
+        self.dispatch_right_click_start_for_entry(index, entry, cursor_x, cursor_y)
+    }
+
+    /// Phase 1 start for a pinned `MainTray` icon rendered directly on AuraBar's right segment.
+    /// Uses the exact same 3-phase `Shell_TrayWnd` RMB dispatcher.
+    pub fn dispatch_pinned_right_click_start(
+        &mut self,
+        index: usize,
+        cursor_x: i32,
+        cursor_y: i32,
+    ) -> RightClickDispatchOutcome {
+        let Some(entry) = self.pinned_entries.get(index).cloned() else {
+            self.active_rmb_entry = None;
+            return RightClickDispatchOutcome::Failed;
+        };
+        self.active_rmb_entry = Some(entry.clone());
+        self.dispatch_right_click_start_for_entry(index, entry, cursor_x, cursor_y)
+    }
+
+    fn dispatch_right_click_start_for_entry(
+        &mut self,
+        index: usize,
+        entry: OverflowIconEntry,
+        cursor_x: i32,
+        cursor_y: i32,
+    ) -> RightClickDispatchOutcome {
         debug!(
             index,
             name = %entry.name,
@@ -4964,7 +5124,11 @@ impl OverflowTrayBridge {
         cursor_y: i32,
         is_final_attempt: bool,
     ) -> RightClickDispatchOutcome {
-        let Some(entry) = self.fallback_entries.get(index).cloned() else {
+        let Some(entry) = self
+            .active_rmb_entry
+            .clone()
+            .or_else(|| self.fallback_entries.get(index).cloned())
+        else {
             cleanup_overflow_donors_after_rmb(true);
             sleep_shell_tray_after_overflow_wake();
             return RightClickDispatchOutcome::Failed;
@@ -5044,7 +5208,11 @@ impl OverflowTrayBridge {
         local_center: Option<(i32, i32)>,
         target_point: Option<(i32, i32)>,
     ) -> RightClickDispatchOutcome {
-        let Some(entry) = self.fallback_entries.get(index).cloned() else {
+        let Some(entry) = self
+            .active_rmb_entry
+            .clone()
+            .or_else(|| self.fallback_entries.get(index).cloned())
+        else {
             return RightClickDispatchOutcome::Failed;
         };
 
@@ -5163,8 +5331,9 @@ impl OverflowTrayBridge {
         pre_inject_fg_raw: isize,
     ) -> RightClickDispatchOutcome {
         let name = self
-            .fallback_entries
-            .get(index)
+            .active_rmb_entry
+            .as_ref()
+            .or_else(|| self.fallback_entries.get(index))
             .map_or("<unknown>", |e| e.name.as_str());
         send_synthetic_right_down();
         debug!(
@@ -5194,8 +5363,9 @@ impl OverflowTrayBridge {
         pre_inject_fg_raw: isize,
     ) -> RightClickDispatchOutcome {
         let name = self
-            .fallback_entries
-            .get(index)
+            .active_rmb_entry
+            .as_ref()
+            .or_else(|| self.fallback_entries.get(index))
             .map_or("<unknown>", |e| e.name.as_str());
         send_synthetic_right_up();
         if donor_kind == RmbDonorKind::MainTray {
@@ -5261,6 +5431,108 @@ impl OverflowTrayBridge {
             return invoked;
         }
         false
+    }
+
+    /// Tries to activate a pinned `NotifyItemIcon` in `Shell_TrayWnd` via UIA `Invoke` /
+    /// `DoDefaultAction` (with a fresh lookup fallback if the cached UIA element became stale).
+    pub fn invoke_pinned_icon_uia(&mut self, index: usize) -> bool {
+        let Some(entry) = self.pinned_entries.get(index).cloned() else {
+            return false;
+        };
+        if let Some(method) = invoke_uia_element_with_method(&entry.element) {
+            debug!(
+                index,
+                name = %entry.name,
+                method,
+                "Activated pinned tray icon via cached UIA element"
+            );
+            return true;
+        }
+        if !entry.is_unnamed {
+            if let (Some(uia), Ok(tray_hwnd)) = (
+                self.ensure_uia(),
+                unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) },
+            ) {
+                if !tray_hwnd.is_invalid() {
+                    if let Some(el) =
+                        find_target_icon_in_hwnd(&uia, tray_hwnd, &entry.name, &entry.automation_id)
+                    {
+                        if let Some(method) = invoke_uia_element_with_method(&el) {
+                            debug!(
+                                index,
+                                name = %entry.name,
+                                method,
+                                "Activated pinned tray icon via refreshed Shell_TrayWnd UIA lookup"
+                            );
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Atomic LMB passthrough into `Shell_TrayWnd` for pinned tray icons whose UIA element does
+    /// not support `Invoke` / `DoDefaultAction`:
+    /// prepares `Shell_TrayWnd` (`LWA_ALPHA = 1`, hit-testable), verifies `WindowFromPoint`,
+    /// moves cursor to the target `NotifyItemIcon`, sends `LEFTDOWN`/`LEFTUP` tagged with
+    /// `AURABAR_SYNTHETIC_INPUT_TAG`, restores cursor and `alpha = 0`, and dismisses tooltips.
+    ///
+    /// Caller must temporarily toggle `WS_EX_TRANSPARENT` + `HWND_NOTOPMOST` on the right segment
+    /// around this call so `ZBID_UIACCESS` never intercepts the click.
+    pub fn execute_pinned_left_click_passthrough(
+        &mut self,
+        index: usize,
+        orig_cursor: (i32, i32),
+    ) -> bool {
+        let Some(entry) = self.pinned_entries.get(index).cloned() else {
+            return false;
+        };
+        let _ = wake_shell_tray_invisibly();
+        set_shell_tray_hit_testable(true);
+
+        let tray_hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
+            .ok()
+            .filter(|h| !h.is_invalid() && unsafe { IsWindow(Some(*h)).as_bool() });
+        let Some(tray) = tray_hwnd else {
+            set_shell_tray_hit_testable(false);
+            sleep_shell_tray_after_overflow_wake();
+            return false;
+        };
+
+        let target = self.resolve_main_tray_target_point(&entry, tray, entry.local_center);
+        let Some((tx, ty)) = target else {
+            set_shell_tray_hit_testable(false);
+            sleep_shell_tray_after_overflow_wake();
+            return false;
+        };
+
+        let probe = probe_window_from_point(tx, ty, tray);
+        debug!(
+            index,
+            name = %entry.name,
+            target = ?(tx, ty),
+            expected_donor = format_args!("0x{:X}", tray.0 as isize),
+            hit_hwnd = format_args!("0x{:X}", probe.hwnd_raw),
+            hit_root = format_args!("0x{:X}", probe.root_hwnd_raw),
+            hit_class = %probe.class_name,
+            matched_donor = probe.matched_donor,
+            "Pinned icon atomic LMB passthrough into Shell_TrayWnd"
+        );
+
+        unsafe {
+            let _ = SetCursorPos(tx, ty);
+        }
+        send_synthetic_left_click();
+        unsafe {
+            let _ = SetCursorPos(orig_cursor.0, orig_cursor.1);
+        }
+
+        set_shell_tray_hit_testable(false);
+        sleep_shell_tray_after_overflow_wake();
+        dismiss_explorer_tooltips();
+        true
     }
 }
 

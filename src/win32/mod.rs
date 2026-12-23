@@ -86,6 +86,10 @@ pub const WM_APP_TRAY_EVENT: u32 = WM_APP + 8;
 /// work-area verification timer on the coordinator window.
 pub const WM_APP_WORK_AREA_VERIFY: u32 = WM_APP + 9;
 
+/// Posted by the temporary pinned-tray context-menu WinEvent hook to notify the coordinator
+/// when an external menu opens or closes after RMB on a pinned icon.
+pub const WM_APP_PINNED_MENU_EVENT: u32 = WM_APP + 10;
+
 /// `WM_APP_TRAY_EVENT` payload: default endpoint volume level or mute state changed.
 pub const TRAY_EVENT_VOLUME_CHANGED: usize = 1;
 
@@ -94,6 +98,9 @@ pub const TRAY_EVENT_AUDIO_DEVICE_CHANGED: usize = 2;
 
 /// `WM_APP_TRAY_EVENT` payload: network connectivity changed via `INetworkListManagerEvents`.
 pub const TRAY_EVENT_NETWORK_CHANGED: usize = 3;
+
+/// `WM_APP_TRAY_EVENT` payload: pinned tray icons in `Shell_TrayWnd` or `NotifyIconSettings` changed.
+pub const TRAY_EVENT_PINNED_CHANGED: usize = 4;
 
 /// Extra info tag attached to AuraBar's synthetic `SendInput` mouse events so own windows
 /// can recognize and ignore self-injected clicks via `GetMessageExtraInfo()`.

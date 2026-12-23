@@ -29,7 +29,8 @@ use crate::taskbar::{
     TaskbarManager, TIMER_CLOCK, TIMER_KEYBOARD_LAYOUT_POLL, TIMER_LAYOUT_SWITCH_VERIFY,
     TIMER_OCCLUSION_DEBOUNCE, TIMER_OVERFLOW_DONOR_CLEANUP, TIMER_OVERFLOW_MENU_GUARD,
     TIMER_OVERFLOW_RMB_STAGE, TIMER_OVERFLOW_VERIFY, TIMER_OVERFLOW_WAKE_GUARD,
-    TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_TOOLTIP,
+    TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_PINNED_MENU_WATCHDOG, TIMER_PINNED_TRAY_DEBOUNCE,
+    TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_TOOLTIP,
 };
 use crate::win32::app_visibility::AppVisibilityMonitor;
 use crate::win32::failsafe::{
@@ -40,9 +41,9 @@ use crate::win32::failsafe::{
     verify_and_reapply_work_areas, EMERGENCY_HOTKEY_ID,
 };
 use crate::win32::{
-    WM_APP_CONFIG_RELOADED, WM_APP_DPI_CHANGED, WM_APP_EMERGENCY_EXIT,
-    WM_APP_LAUNCHER_VISIBILITY, WM_APP_SEGMENT_EVENT, WM_APP_TRAY_EVENT, WM_APP_TRIGGER_EVENT,
-    WM_APP_WIN_EVENT, WM_APP_WORK_AREA_VERIFY,
+    TRAY_EVENT_PINNED_CHANGED, WM_APP_CONFIG_RELOADED, WM_APP_DPI_CHANGED, WM_APP_EMERGENCY_EXIT,
+    WM_APP_LAUNCHER_VISIBILITY, WM_APP_PINNED_MENU_EVENT, WM_APP_SEGMENT_EVENT, WM_APP_TRAY_EVENT,
+    WM_APP_TRIGGER_EVENT, WM_APP_WIN_EVENT, WM_APP_WORK_AREA_VERIFY,
 };
 
 const COORDINATOR_CLASS_NAME: PCWSTR = w!("AuraBarCoordinatorWindow");
@@ -225,6 +226,8 @@ impl Drop for AppCoordinator {
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_RMB_STAGE);
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_DONOR_CLEANUP);
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_MENU_GUARD);
+            let _ = KillTimer(Some(self.hwnd), TIMER_PINNED_TRAY_DEBOUNCE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_PINNED_MENU_WATCHDOG);
             let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_REAPPLY);
             let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_VERIFY);
             if IsWindow(Some(self.hwnd)).as_bool() {
@@ -339,6 +342,7 @@ unsafe fn present_popup_outside_borrow(
             state
                 .taskbar_manager
                 .set_fallback_overflow_active(hmon, false);
+            state.taskbar_manager.schedule_pinned_tray_resync();
         }
         state.taskbar_manager.set_monitor_lock(hmon, false);
         state.taskbar_manager.refresh_pointer_presence(hmon);
@@ -382,6 +386,7 @@ unsafe extern "system" fn coordinator_wnd_proc(
                     state.work_area_reapply_armed = true;
                 }
                 state.taskbar_manager.reset_overflow_cache();
+                state.taskbar_manager.schedule_pinned_tray_resync();
                 state.app_visibility = None;
                 state.app_visibility = match AppVisibilityMonitor::subscribe(hwnd) {
                     Ok(monitor) => Some(monitor),
@@ -533,9 +538,20 @@ unsafe extern "system" fn coordinator_wnd_proc(
             LRESULT(0)
         }
         WM_APP_TRAY_EVENT => {
+            if wparam.0 == TRAY_EVENT_PINNED_CHANGED {
+                WindowTracker::clear_pinned_tray_event_posted();
+            }
             if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     state.taskbar_manager.handle_tray_event(wparam.0);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_PINNED_MENU_EVENT => {
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.taskbar_manager.handle_pinned_menu_events();
                 }
             }
             LRESULT(0)

@@ -1,15 +1,20 @@
 //! Pure DIP layout builder and hit-testing for AuraBar's right system segment.
 //!
 //! Element order left-to-right (Windows 11 floating style):
-//! `[ ^ ] [ Volume ] [ Network ] [ РУС/ENG ] [ 0:40 / 22.12.2026 ] [ Bell ]`
+//! `[ ^ ] [ Pinned_0 ] [ Pinned_1 ] ... [ Volume ] [ Network ] [ РУС/ENG ] [ 0:40 / 22.12.2026 ] [ Bell ]`
+
+use std::fmt;
+use std::rc::Rc;
 
 use crate::config::{SizePreset, TaskbarConfig, TrayConfig};
+use crate::render::icons::IconImage;
 use crate::tray::network::NetworkKind;
 use crate::tray::volume::VolumeIconState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayItemKind {
     Chevron,
+    PinnedIcon(usize),
     Volume,
     Network,
     KeyboardLayout,
@@ -30,6 +35,41 @@ pub struct RightLayoutPlan {
     pub desired_right_dip: f32,
 }
 
+/// Visual representation of a single pinned `MainTray` icon rendered on AuraBar's right segment.
+#[derive(Clone)]
+pub struct PinnedTrayVisual {
+    /// Stable cache/diff identity (e.g. `reg:...`, `exe:...`, `unnamed:...`, or normalized name).
+    pub key: String,
+    /// Full UIA `Name` (used for Fluent hover tooltips and fallback initial glyph).
+    pub label: String,
+    /// Pre-decoded 32bppPBGRA icon bitmap (uploaded lazily per monitor render target).
+    pub icon: Option<Rc<IconImage>>,
+    /// Monotonic/content version used to detect bitmap changes without comparing pixel buffers.
+    pub icon_version: u64,
+}
+
+impl fmt::Debug for PinnedTrayVisual {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedTrayVisual")
+            .field("key", &self.key)
+            .field("label", &self.label)
+            .field("has_icon", &self.icon.is_some())
+            .field("icon_version", &self.icon_version)
+            .finish()
+    }
+}
+
+impl PartialEq for PinnedTrayVisual {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.label == other.label
+            && self.icon_version == other.icon_version
+            && self.icon.is_some() == other.icon.is_some()
+    }
+}
+
+impl Eq for PinnedTrayVisual {}
+
 /// Visual state snapshot rendered inside the right system segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayVisualSnapshot {
@@ -38,6 +78,7 @@ pub struct TrayVisualSnapshot {
     pub volume_icon: VolumeIconState,
     pub network_kind: NetworkKind,
     pub lang_code: String,
+    pub pinned_icons: Vec<PinnedTrayVisual>,
     pub active_quick_settings: bool,
     pub active_notifications: bool,
     pub active_overflow: bool,
@@ -51,6 +92,7 @@ impl Default for TrayVisualSnapshot {
             volume_icon: VolumeIconState::NoAudioDevice,
             network_kind: NetworkKind::Offline,
             lang_code: "ENG".to_string(),
+            pinned_icons: Vec::new(),
             active_quick_settings: false,
             active_notifications: false,
             active_overflow: false,
@@ -63,6 +105,7 @@ struct TrayPaddingMetrics {
     outer_pad_x_dip: f32,
     item_gap_dip: f32,
     icon_btn_w_dip: f32,
+    pinned_btn_w_dip: f32,
     chevron_btn_w_dip: f32,
     extra_text_pad_dip: f32,
 }
@@ -73,6 +116,7 @@ fn padding_metrics(preset: SizePreset) -> TrayPaddingMetrics {
             outer_pad_x_dip: 5.0,
             item_gap_dip: 2.0,
             icon_btn_w_dip: 28.0,
+            pinned_btn_w_dip: 28.0,
             chevron_btn_w_dip: 24.0,
             extra_text_pad_dip: 10.0,
         },
@@ -80,6 +124,7 @@ fn padding_metrics(preset: SizePreset) -> TrayPaddingMetrics {
             outer_pad_x_dip: 7.0,
             item_gap_dip: 3.0,
             icon_btn_w_dip: 32.0,
+            pinned_btn_w_dip: 30.0,
             chevron_btn_w_dip: 28.0,
             extra_text_pad_dip: 14.0,
         },
@@ -87,6 +132,7 @@ fn padding_metrics(preset: SizePreset) -> TrayPaddingMetrics {
             outer_pad_x_dip: 9.0,
             item_gap_dip: 4.0,
             icon_btn_w_dip: 36.0,
+            pinned_btn_w_dip: 32.0,
             chevron_btn_w_dip: 32.0,
             extra_text_pad_dip: 18.0,
         },
@@ -120,7 +166,20 @@ pub fn build_right_items(
     is_primary: bool,
     snapshot: &TrayVisualSnapshot,
 ) -> Option<RightLayoutPlan> {
-    if (!is_primary && !tray_cfg.show_on_secondary_monitors) || !tray_cfg.any_widget_enabled() {
+    if !is_primary && !tray_cfg.show_on_secondary_monitors {
+        return None;
+    }
+
+    let show_pinned_here = tray_cfg.show_pinned_icons
+        && tray_cfg.max_pinned_icons > 0
+        && (is_primary || tray_cfg.show_pinned_on_secondary_monitors);
+    let pinned_count = if show_pinned_here {
+        snapshot.pinned_icons.len().min(tray_cfg.max_pinned_icons)
+    } else {
+        0
+    };
+
+    if !tray_cfg.any_widget_enabled() && pinned_count == 0 {
         return None;
     }
 
@@ -130,7 +189,7 @@ pub fn build_right_items(
     let item_bottom = (bar_h - 3.0).max(item_top + 12.0);
 
     let mut cursor_x = pad.outer_pad_x_dip;
-    let mut items = Vec::with_capacity(6);
+    let mut items = Vec::with_capacity(6 + pinned_count);
 
     let mut push = |kind: TrayItemKind, width_dip: f32| {
         if !items.is_empty() {
@@ -145,6 +204,9 @@ pub fn build_right_items(
 
     if tray_cfg.show_chevron {
         push(TrayItemKind::Chevron, pad.chevron_btn_w_dip);
+    }
+    for pinned_idx in 0..pinned_count {
+        push(TrayItemKind::PinnedIcon(pinned_idx), pad.pinned_btn_w_dip);
     }
     if tray_cfg.show_volume {
         push(TrayItemKind::Volume, pad.icon_btn_w_dip);
@@ -328,5 +390,149 @@ mod tests {
             assert!(layout.center.right <= right_rect.left, "gap missing at dpi={dpi}");
             assert!(right_rect.right <= mon.bounds.right);
         }
+    }
+
+    fn make_pinned_visuals(count: usize) -> Vec<PinnedTrayVisual> {
+        (0..count)
+            .map(|i| PinnedTrayVisual {
+                key: format!("pinned:app_{i}"),
+                label: format!("Pinned App {i}"),
+                icon: None,
+                icon_version: i as u64 + 1,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn right_segment_layout_and_hit_testing_with_0_2_and_8_pinned_icons() {
+        let tray_cfg = TrayConfig::default();
+        let taskbar_cfg = TaskbarConfig::default();
+        let mon_primary = make_monitor(RectPx::new(0, 0, 1920, 1080), 96, true);
+        let mon_secondary = make_monitor(RectPx::new(1920, 0, 3840, 1080), 120, false);
+
+        let snap0 = TrayVisualSnapshot {
+            clock_time: "19:55".to_string(),
+            clock_date: "22.12.2026".to_string(),
+            lang_code: "РУС".to_string(),
+            pinned_icons: make_pinned_visuals(0),
+            ..TrayVisualSnapshot::default()
+        };
+        let snap2 = TrayVisualSnapshot {
+            pinned_icons: make_pinned_visuals(2),
+            ..snap0.clone()
+        };
+        let snap8 = TrayVisualSnapshot {
+            pinned_icons: make_pinned_visuals(8),
+            ..snap0.clone()
+        };
+
+        let plan0 = build_right_items(&tray_cfg, &taskbar_cfg, true, &snap0).unwrap();
+        let plan2 = build_right_items(&tray_cfg, &taskbar_cfg, true, &snap2).unwrap();
+        let plan8 = build_right_items(&tray_cfg, &taskbar_cfg, true, &snap8).unwrap();
+
+        // Width grows strictly with 0 < 2 < 8 pinned icons.
+        assert!(plan0.desired_right_dip < plan2.desired_right_dip);
+        assert!(plan2.desired_right_dip < plan8.desired_right_dip);
+
+        // Exact left-to-right element order for 2 pinned icons:
+        // [ ^ ] [ Pinned_0 ] [ Pinned_1 ] [ Volume ] [ Network ] [ Lang ] [ Clock ] [ Bell ]
+        let kinds2: Vec<TrayItemKind> = plan2.items.iter().map(|i| i.kind).collect();
+        assert_eq!(
+            kinds2,
+            vec![
+                TrayItemKind::Chevron,
+                TrayItemKind::PinnedIcon(0),
+                TrayItemKind::PinnedIcon(1),
+                TrayItemKind::Volume,
+                TrayItemKind::Network,
+                TrayItemKind::KeyboardLayout,
+                TrayItemKind::Clock,
+                TrayItemKind::Notifications,
+            ]
+        );
+
+        // 8 pinned icons -> 6 built-in + 8 pinned = 14 items, all hit-testable without overlap.
+        assert_eq!(plan8.items.len(), 14);
+        for (idx, item) in plan8.items.iter().enumerate() {
+            let [l, t, r, b] = item.rect_dip;
+            assert!(r > l && b > t);
+            assert_eq!(
+                hit_test_tray_item(&plan8.items, (l + r) * 0.5, (t + b) * 0.5),
+                Some(idx)
+            );
+            if idx > 0 {
+                assert!(l > plan8.items[idx - 1].rect_dip[2]);
+            }
+        }
+
+        // Dynamic width with 8 pinned icons never collides with center segment on primary monitor.
+        for (count, plan) in [(0usize, &plan0), (2, &plan2), (8, &plan8)] {
+            let center_plan = build_center_items(
+                &mon_primary,
+                &taskbar_cfg,
+                &[],
+                &[mon_primary.hmonitor_raw],
+                140.0,
+                plan.desired_right_dip,
+            );
+            let layout = compute_monitor_layout(
+                &mon_primary,
+                &taskbar_cfg,
+                140.0,
+                center_plan.desired_center_dip,
+                plan.desired_right_dip,
+            );
+            let right_rect = layout.right.expect("right segment exists");
+            assert!(
+                !layout.center.intersects(&right_rect),
+                "center overlaps right with {count} pinned icons"
+            );
+            assert!(
+                layout.center.right <= right_rect.left,
+                "missing gap with {count} pinned icons"
+            );
+        }
+
+        // Secondary monitor: pinned icons are hidden by default (show_pinned_on_secondary_monitors = false).
+        let sec_plan_default = build_right_items(&tray_cfg, &taskbar_cfg, false, &snap8).unwrap();
+        assert!(!sec_plan_default
+            .items
+            .iter()
+            .any(|i| matches!(i.kind, TrayItemKind::PinnedIcon(_))));
+        assert_eq!(sec_plan_default.desired_right_dip, plan0.desired_right_dip);
+
+        // Secondary monitor with show_pinned_on_secondary_monitors = true shows pinned icons.
+        let mut tray_sec_pinned = tray_cfg.clone();
+        tray_sec_pinned.show_pinned_on_secondary_monitors = true;
+        let sec_plan_enabled =
+            build_right_items(&tray_sec_pinned, &taskbar_cfg, false, &snap2).unwrap();
+        assert_eq!(
+            sec_plan_enabled
+                .items
+                .iter()
+                .filter(|i| matches!(i.kind, TrayItemKind::PinnedIcon(_)))
+                .count(),
+            2
+        );
+
+        // Secondary monitor center/right layout still never collides.
+        let sec_center = build_center_items(
+            &mon_secondary,
+            &taskbar_cfg,
+            &[],
+            &[mon_primary.hmonitor_raw, mon_secondary.hmonitor_raw],
+            140.0,
+            sec_plan_enabled.desired_right_dip,
+        );
+        let sec_layout = compute_monitor_layout(
+            &mon_secondary,
+            &taskbar_cfg,
+            140.0,
+            sec_center.desired_center_dip,
+            sec_plan_enabled.desired_right_dip,
+        );
+        let sec_right = sec_layout.right.expect("secondary right segment exists");
+        assert!(!sec_layout.center.intersects(&sec_right));
+        assert!(sec_layout.center.right <= sec_right.left);
     }
 }

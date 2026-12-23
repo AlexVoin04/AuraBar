@@ -16,21 +16,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, IsWindowVisible, PostMessageW, CHILDID_SELF, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
-    GW_OWNER, OBJID_WINDOW, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
+    GWL_STYLE, GW_OWNER, OBJID_WINDOW, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 use crate::shyness::occlusion::{
     is_classic_start_class, is_shell_overlay_host_exe, is_task_view_window,
     probe_foreground_shell_overlay, ShellOverlayWindowInfo,
 };
+use crate::win32::failsafe::{
+    is_native_tray_probe_active, is_overflow_donor_active, is_shell_tray_hit_test_active,
+    is_shell_tray_wake_active, primary_taskbar_hwnd_raw,
+};
 use crate::win32::window_util::{
     display_name_from_path, is_window_cloaked, normalize_launch_id, process_image_path,
     read_window_app_properties, resolve_launch_command_fs, window_class_name, window_process_id,
     window_title,
 };
-use crate::win32::WM_APP_WIN_EVENT;
+use crate::win32::{TRAY_EVENT_PINNED_CHANGED, WM_APP_TRAY_EVENT, WM_APP_WIN_EVENT};
 
 const MAX_QUEUED_EVENTS: usize = 512;
 
@@ -98,6 +103,7 @@ pub struct TrackerDelta {
 thread_local! {
     static WIN_EVENT_TARGET_HWND: Cell<isize> = const { Cell::new(0) };
     static WIN_EVENT_POSTED: Cell<bool> = const { Cell::new(false) };
+    static PINNED_TRAY_EVENT_POSTED: Cell<bool> = const { Cell::new(false) };
     static NATIVE_TASKBAR_RESUPPRESSED: Cell<bool> = const { Cell::new(false) };
     static WIN_EVENT_QUEUE: RefCell<VecDeque<RawWinEvent>> = const { RefCell::new(VecDeque::new()) };
 }
@@ -122,6 +128,7 @@ impl WinEventHooks {
     fn install(coordinator_hwnd: HWND) -> Self {
         WIN_EVENT_TARGET_HWND.with(|c| c.set(coordinator_hwnd.0 as isize));
         WIN_EVENT_POSTED.with(|c| c.set(false));
+        PINNED_TRAY_EVENT_POSTED.with(|c| c.set(false));
         NATIVE_TASKBAR_RESUPPRESSED.with(|c| c.set(false));
         WIN_EVENT_QUEUE.with(|q| q.borrow_mut().clear());
 
@@ -161,6 +168,7 @@ impl Drop for WinEventHooks {
         }
         WIN_EVENT_TARGET_HWND.with(|c| c.set(0));
         WIN_EVENT_POSTED.with(|c| c.set(false));
+        PINNED_TRAY_EVENT_POSTED.with(|c| c.set(false));
         NATIVE_TASKBAR_RESUPPRESSED.with(|c| c.set(false));
         WIN_EVENT_QUEUE.with(|q| q.borrow_mut().clear());
     }
@@ -175,6 +183,37 @@ unsafe extern "system" fn win_event_proc(
     _event_thread: u32,
     _event_time: u32,
 ) {
+    let hwnd_raw = hwnd.0 as isize;
+    let target_raw = WIN_EVENT_TARGET_HWND.with(Cell::get);
+    if target_raw == 0 {
+        return;
+    }
+
+    // Lightweight event-driven trigger for Shell_TrayWnd child create/destroy changes
+    // (0% CPU when idle; skipped during AuraBar's own tray probes/RMB phases).
+    if matches!(event, EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY)
+        && !hwnd.is_invalid()
+        && !PINNED_TRAY_EVENT_POSTED.with(Cell::get)
+        && !is_native_tray_probe_active()
+        && !is_shell_tray_wake_active()
+        && !is_shell_tray_hit_test_active()
+        && !is_overflow_donor_active()
+    {
+        let tray_raw = primary_taskbar_hwnd_raw();
+        if tray_raw != 0
+            && (hwnd_raw == tray_raw || GetAncestor(hwnd, GA_ROOT).0 as isize == tray_raw)
+        {
+            PINNED_TRAY_EVENT_POSTED.with(|f| f.set(true));
+            let target = HWND(target_raw as *mut _);
+            let _ = PostMessageW(
+                Some(target),
+                WM_APP_TRAY_EVENT,
+                WPARAM(TRAY_EVENT_PINNED_CHANGED),
+                LPARAM(0),
+            );
+        }
+    }
+
     let is_system = matches!(
         event,
         EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND
@@ -184,12 +223,6 @@ unsafe extern "system" fn win_event_proc(
             return;
         }
     } else if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || hwnd.is_invalid() {
-        return;
-    }
-
-    let hwnd_raw = hwnd.0 as isize;
-    let target_raw = WIN_EVENT_TARGET_HWND.with(Cell::get);
-    if target_raw == 0 {
         return;
     }
 
@@ -539,6 +572,11 @@ impl WindowTracker {
     /// inside `win_event_proc` since the previous drain.
     pub fn take_native_taskbar_resuppressed() -> bool {
         NATIVE_TASKBAR_RESUPPRESSED.with(|f| f.replace(false))
+    }
+
+    /// Resets the coalescing latch for `Shell_TrayWnd` create/destroy pinned-tray notifications.
+    pub fn clear_pinned_tray_event_posted() {
+        PINNED_TRAY_EVENT_POSTED.with(|f| f.set(false));
     }
 
     /// Performs a full `EnumWindows` scan while preserving existing window ordering.

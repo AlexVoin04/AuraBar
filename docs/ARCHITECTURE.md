@@ -118,13 +118,15 @@ AuraBar/
     │   ├── occlusion.rs                # Оценка перекрытия taskbar_zone (DWMWA_EXTENDED_FRAME_BOUNDS) и детекция Task View (Win+Tab)
     │   └── trigger.rs                  # EdgeTriggerWindow: 2px невидимое (alpha=1) окно-триггер у нижнего края монитора
     ├── tray/
-    │   ├── mod.rs                      # TrayService (координация подмодулей, снапшот, подсказки)
+    │   ├── mod.rs                      # TrayService (координация подмодулей, снапшот, кэш визуалов закреплённых значков, подсказки)
     │   ├── clock.rs                    # Локальные часы/дата, выровненный по границе минуты/секунды таймер
     │   ├── volume.rs                   # CoreAudio (IAudioEndpointVolumeCallback + IMMNotificationClient, колесо, mute)
     │   ├── network.rs                  # INetworkListManagerEvents + GetIfEntry2 + wlanapi (Ethernet / Wi-Fi / Offline)
     │   ├── layout_lang.rs              # GetKeyboardLayout для last_foreground_hwnd (с поддержкой UWP CoreWindow) и переключение
-    │   ├── overflow.rs                 # Гибридный UIA-мост ^ (Вариант А: нативный overflow, Вариант Б: Fluent-меню)
-    │   ├── items.rs                    # Чистая DIP-раскладка и hit-testing элементов правого сегмента
+    │   ├── overflow.rs                 # Гибридный UIA-мост ^ (режимы native и grid), прямое чтение MainTray из Shell_TrayWnd, 3-фазный RMB и атомарный LMB
+    │   ├── overflow_popup.rs           # Компактная тёмная Fluent-сетка скрытых значков (Direct2D + DWM Acrylic + pixel snapping)
+    │   ├── pinned.rs                   # Событийный watcher HKCU\Control Panel\NotifyIconSettings (RegNotifyChangeKeyValue), PinnedMenuMonitor и дедупликация grid
+    │   ├── items.rs                    # Чистая DIP-раскладка ([ ^ ] [ Pinned_0..N ] [ Громкость ] ... [ Колокольчик ]) и hit-testing правого сегмента
     │   └── tooltip.rs                  # Тёмная Fluent-подсказка (Direct2D + DirectWrite + DWM Acrylic, NOACTIVATE/TRANSPARENT)
     ├── start_menu/
     │   └── mod.rs                      # Заготовка Этапа 4 (двухколоночное меню «Пуск», .lnk/UWP, питание)
@@ -203,6 +205,22 @@ stateDiagram-v2
   - **Резолв имени приложения и команды запуска (`jumplist.rs`, `win32/window_util.rs`):**
     - `App Display Name`: приоритетная цепочка `PKEY_AppUserModel_RelaunchDisplayNameResource` (через `SHLoadIndirectString`) -> UWP `IShellItem` (`SIGDN_NORMALDISPLAY`) -> версия PE (`FileDescription` / `ProductName` через `GetFileVersionInfoW` / `VerQueryValueW`) -> имя исполняемого файла.
     - Спец-резолв для Git Bash / MSYS2 Mintty: для процессов `...\usr\bin\mintty.exe` автоматически определяется `..\..\git-bash.exe`, чтобы закрепление, объединение с pinned-элементом, запуск нового окна и Jump List работали корректно.
+
+### Закреплённые значки трея на правом сегменте (`src/tray/pinned.rs`, `src/tray/overflow.rs`, `src/tray/items.rs`)
+
+- **Чтение без пробуждения overflow:** поскольку штатная `Shell_TrayWnd` постоянно жива (`visible=true, alpha=0`), закреплённые значки (`AutomationId == "NotifyItemIcon"`) читаются напрямую из `Shell_TrayWnd` в порядке слева направо по `BoundingRectangle.left` (с ограничением `max_pinned_icons`, по умолчанию `8`, допустимо `0..=16`) — без вызова `Chevron.Invoke()` и без обращения к `TopLevelWindowForOverflowXamlIsland`. Поддерживаются как именованные, так и безымянные (`Name == ""`) значки; иконки `16×16 DIP` резолвятся и кэшируются через `IconCache` (`NotifyIconSettings` → `IconSnapshot` → `ExecutablePath` → `AUMID` → запущенные процессы → `PrintWindow` crop) и отрисовываются с pixel snapping (`snap_icon_rect_dip`).
+- **Событийная синхронизация (0% CPU в простое):**
+  - `NotifyIconSettingsWatcher` (`src/tray/pinned.rs`) открывает `HKCU\Control Panel\NotifyIconSettings` с `KEY_NOTIFY` и в выделенном блокирующемся потоке вызывает `RegNotifyChangeKeyValue(..., fAsynchronous = true)` + `WaitForMultipleObjects(&[stop_event, reg_event], false, INFINITE)` (завершается чисто по `stop_event` в `Drop`).
+  - Дополнительно пересинхронизация инициируется по `EVENT_OBJECT_CREATE`/`DESTROY` на `Shell_TrayWnd` (пропуская собственные пробы `AuraBar`), при `TaskbarCreated`, `WM_DISPLAYCHANGE`, `WM_POWERBROADCAST`, а также при открытии/закрытии `^`.
+  - Все триггеры отправляют `WM_APP_TRAY_EVENT(TRAY_EVENT_PINNED_CHANGED)` на UI-поток координатора и схлопываются Win32-таймером дебаунса (`TIMER_PINNED_TRAY_DEBOUNCE = 280 мс`); перерасчёт ширины правого сегмента (`sync_windows`) выполняется только при изменении количества значков, а при обновлении текста/битмапа перерисовывается только снапшот правого сегмента.
+- **Интеграция с `overflow_mode = "native"` и `"grid"`:**
+  - В режиме `"native"` закреплённые значки отображаются на правом сегменте рядом с `^`, а `^` открывает нативное окно `TopLevelWindowForOverflowXamlIsland`.
+  - В режиме `"grid"` при `show_pinned_icons = true` (и наличии хотя бы одного правого сегмента с закреплёнными значками) первые `max_pinned_icons` `MainTray`-значков не дублируются в сетке `^` (`select_main_tray_items_for_overflow_grid`), тогда как `MainTray`-значки сверх `max_pinned_icons` попадают в сетку `^`, чтобы ни один значок не потерялся. При `show_pinned_icons = false` сетка объединяет и `Overflow`, и `MainTray`.
+- **Интерактивность и `uiAccess` (`ZBID_UIACCESS`):**
+  - **Hover (~450 мс):** показывает `AuraBarTooltipWindow` с полным многострочным `Name` из UIA.
+  - **ЛКМ:** сначала пробует UIA `Invoke` / `DoDefaultAction` (с fallback-поиском в `Shell_TrayWnd`), при отказе выполняет чистый атомарный проброс ЛКМ (`LWA_ALPHA = 1` на `Shell_TrayWnd`, временный `WS_EX_TRANSPARENT` + `HWND_NOTOPMOST` на правом сегменте, `WindowFromPoint`, `SendInput(LEFTDOWN/LEFTUP)`, мгновенное восстановление курсора, click-through и `alpha = 0`).
+  - **ПКМ:** запускает отлаженный 3-фазный `MainTray` RMB-диспатч в `Shell_TrayWnd` и временную сессию `PinnedContextMenuSession` (`PinnedMenuMonitor` + условный watchdog `120 мс`, активные только пока открыто меню): удерживает панель видимой через `LockChanged(true)`, временно опускает сегменты в `HWND_NOTOPMOST` (чтобы `ZBID_UIACCESS` не перекрывал сторонние меню вроде `360 Total Security`), выполняет отложенную уборку `alpha = 0` + `dismiss_explorer_tooltips`, а после закрытия меню снимает хук, выключает watchdog, вызывает `LockChanged(false)` и возвращает `HWND_TOPMOST`.
+  - В контекстном меню ПКМ по `^` и пустой области правого сегмента доступен пункт **«Значки области уведомлений»** (`ms-settings:taskbar`).
 
 ---
 

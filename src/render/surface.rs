@@ -32,6 +32,7 @@ use crate::taskbar::items::{
 use crate::taskbar::layout::SegmentKind;
 use crate::tray::items::{TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
 use crate::tray::network::NetworkKind;
+use crate::tray::overflow_popup::snap_icon_rect_dip;
 use crate::tray::volume::VolumeIconState;
 use crate::win32::dpi::dpi_to_scale;
 
@@ -696,6 +697,26 @@ impl SegmentSurface {
         self.ensure_text_formats(ctx, metrics.font_size_dip);
         let stroke = self.ensure_round_stroke(ctx);
 
+        // Lazily upload/reuse GPU bitmaps for pinned tray icons before BeginDraw.
+        let mut pinned_bitmaps: Vec<Option<ID2D1Bitmap>> =
+            Vec::with_capacity(snapshot.pinned_icons.len());
+        let mut active_pinned_keys: HashSet<IconKey> = HashSet::new();
+        for pin in &snapshot.pinned_icons {
+            let bmp = pin.icon.as_ref().and_then(|img| {
+                let key = IconKey::Tray(pin.key.clone());
+                active_pinned_keys.insert(key.clone());
+                let ci = CachedIcon {
+                    key,
+                    version: pin.icon_version,
+                    image: std::rc::Rc::clone(img),
+                };
+                self.get_or_create_bitmap(&rt, &ci)
+            });
+            pinned_bitmaps.push(bmp);
+        }
+        self.bitmap_cache
+            .retain(|k, _| active_pinned_keys.contains(k));
+
         let clear_color = compute_clear_color(appearance);
         let scale = dpi_to_scale(self.dpi as u32);
         let width_dip = self.width_px as f32 / scale;
@@ -747,6 +768,11 @@ impl SegmentSurface {
         } else {
             rgba_f(0.0, 0.0, 0.0, 0.07)
         };
+        let fallback_bg = if dark {
+            rgba_f(1.0, 1.0, 1.0, 0.14)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.11)
+        };
 
         let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
 
@@ -778,6 +804,7 @@ impl SegmentSurface {
             let brush_hover = rt.CreateSolidColorBrush(&hover_bg, None).ok();
             let brush_press = rt.CreateSolidColorBrush(&press_bg, None).ok();
             let brush_active = rt.CreateSolidColorBrush(&active_bg, None).ok();
+            let brush_fallback = rt.CreateSolidColorBrush(&fallback_bg, None).ok();
 
             for (idx, item) in items.iter().enumerate() {
                 let [l, t, r, b] = item.rect_dip;
@@ -791,7 +818,7 @@ impl SegmentSurface {
                     TrayItemKind::Clock | TrayItemKind::Notifications => {
                         snapshot.active_notifications
                     }
-                    TrayItemKind::KeyboardLayout => false,
+                    TrayItemKind::PinnedIcon(_) | TrayItemKind::KeyboardLayout => false,
                 };
 
                 let bg_brush = if is_pressed {
@@ -840,6 +867,50 @@ impl SegmentSurface {
                                 fg,
                                 stroke.as_ref(),
                             );
+                        }
+                    }
+                    TrayItemKind::PinnedIcon(pin_idx) => {
+                        let snapped = snap_icon_rect_dip(item.rect_dip, 16.0, scale);
+                        let pin_rect = D2D_RECT_F {
+                            left: snapped[0],
+                            top: snapped[1],
+                            right: snapped[2],
+                            bottom: snapped[3],
+                        };
+                        if let Some(bmp) = pinned_bitmaps.get(pin_idx).and_then(|o| o.as_ref()) {
+                            rt.DrawBitmap(
+                                bmp,
+                                Some(&pin_rect),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                        } else if let Some(fb) = brush_fallback.as_ref() {
+                            let badge = D2D1_ROUNDED_RECT {
+                                rect: pin_rect,
+                                radiusX: 3.5,
+                                radiusY: 3.5,
+                            };
+                            rt.FillRoundedRectangle(&badge, fb);
+                            if let (Some(fmt), Some(fg)) =
+                                (self.badge_fmt.as_ref(), brush_fg.as_ref())
+                            {
+                                let initial: String = snapshot
+                                    .pinned_icons
+                                    .get(pin_idx)
+                                    .and_then(|p| p.label.trim().chars().next())
+                                    .map(|c| c.to_uppercase().collect())
+                                    .unwrap_or_else(|| "•".to_string());
+                                let utf16: Vec<u16> = initial.encode_utf16().collect();
+                                rt.DrawText(
+                                    &utf16,
+                                    fmt,
+                                    &pin_rect,
+                                    fg,
+                                    text_opts,
+                                    DWRITE_MEASURING_MODE_NATURAL,
+                                );
+                            }
                         }
                     }
                     TrayItemKind::Volume => {

@@ -989,6 +989,11 @@ pub fn is_overflow_donor_active() -> bool {
     OVERFLOW_DONOR_ACTIVE.load(Ordering::SeqCst)
 }
 
+/// Returns the cached raw `HWND` of `Shell_TrayWnd` (`0` if not recorded).
+pub fn primary_taskbar_hwnd_raw() -> isize {
+    PRIMARY_TASKBAR_HWND.load(Ordering::SeqCst)
+}
+
 /// Allocation-free collection of `Shell_TrayWnd` (`is_primary = true`) and all
 /// `Shell_SecondaryTrayWnd` (`is_primary = false`) handles.
 fn collect_native_taskbars() -> ([(HWND, bool); MAX_TASKBAR_WINDOWS], usize) {
