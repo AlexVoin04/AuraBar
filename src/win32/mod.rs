@@ -91,6 +91,10 @@ pub const TRAY_EVENT_AUDIO_DEVICE_CHANGED: usize = 2;
 /// `WM_APP_TRAY_EVENT` payload: network connectivity changed via `INetworkListManagerEvents`.
 pub const TRAY_EVENT_NETWORK_CHANGED: usize = 3;
 
+/// Extra info tag attached to AuraBar's synthetic `SendInput` mouse events so own windows
+/// can recognize and ignore self-injected clicks via `GetMessageExtraInfo()`.
+pub const AURABAR_SYNTHETIC_INPUT_TAG: usize = 0x4155_5241;
+
 /// Encodes a Rust `&str` as a null-terminated UTF-16 buffer for Win32 `*W` APIs.
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

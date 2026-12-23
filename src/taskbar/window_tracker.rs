@@ -92,11 +92,13 @@ pub struct TrackerDelta {
     pub minimize_changed: bool,
     pub cloak_changed: bool,
     pub show_or_hide_changed: bool,
+    pub native_taskbar_resuppressed: bool,
 }
 
 thread_local! {
     static WIN_EVENT_TARGET_HWND: Cell<isize> = const { Cell::new(0) };
     static WIN_EVENT_POSTED: Cell<bool> = const { Cell::new(false) };
+    static NATIVE_TASKBAR_RESUPPRESSED: Cell<bool> = const { Cell::new(false) };
     static WIN_EVENT_QUEUE: RefCell<VecDeque<RawWinEvent>> = const { RefCell::new(VecDeque::new()) };
 }
 
@@ -120,6 +122,7 @@ impl WinEventHooks {
     fn install(coordinator_hwnd: HWND) -> Self {
         WIN_EVENT_TARGET_HWND.with(|c| c.set(coordinator_hwnd.0 as isize));
         WIN_EVENT_POSTED.with(|c| c.set(false));
+        NATIVE_TASKBAR_RESUPPRESSED.with(|c| c.set(false));
         WIN_EVENT_QUEUE.with(|q| q.borrow_mut().clear());
 
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -158,6 +161,7 @@ impl Drop for WinEventHooks {
         }
         WIN_EVENT_TARGET_HWND.with(|c| c.set(0));
         WIN_EVENT_POSTED.with(|c| c.set(false));
+        NATIVE_TASKBAR_RESUPPRESSED.with(|c| c.set(false));
         WIN_EVENT_QUEUE.with(|q| q.borrow_mut().clear());
     }
 }
@@ -186,6 +190,19 @@ unsafe extern "system" fn win_event_proc(
     let hwnd_raw = hwnd.0 as isize;
     let target_raw = WIN_EVENT_TARGET_HWND.with(Cell::get);
     if target_raw == 0 {
+        return;
+    }
+
+    if matches!(
+        event,
+        EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_OBJECT_LOCATIONCHANGE
+    ) && crate::win32::failsafe::handle_native_taskbar_win_event(hwnd)
+    {
+        NATIVE_TASKBAR_RESUPPRESSED.with(|f| f.set(true));
+        if !WIN_EVENT_POSTED.with(|flag| flag.replace(true)) {
+            let target = HWND(target_raw as *mut _);
+            let _ = PostMessageW(Some(target), WM_APP_WIN_EVENT, WPARAM(0), LPARAM(0));
+        }
         return;
     }
 
@@ -512,6 +529,12 @@ impl WindowTracker {
     pub fn drain_queued_events() -> Vec<RawWinEvent> {
         WIN_EVENT_POSTED.with(|flag| flag.set(false));
         WIN_EVENT_QUEUE.with(|q| q.borrow_mut().drain(..).collect())
+    }
+
+    /// Returns and clears whether a native taskbar window was reactively re-suppressed
+    /// inside `win_event_proc` since the previous drain.
+    pub fn take_native_taskbar_resuppressed() -> bool {
+        NATIVE_TASKBAR_RESUPPRESSED.with(|f| f.replace(false))
     }
 
     /// Performs a full `EnumWindows` scan while preserving existing window ordering.

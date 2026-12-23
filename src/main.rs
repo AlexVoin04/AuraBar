@@ -12,7 +12,7 @@ use aurabar::config::{default_config_path, AuraConfig};
 use aurabar::render::RenderContext;
 use aurabar::taskbar::layout::compute_monitor_layout;
 use aurabar::taskbar::stage1_desired_widths;
-use aurabar::tray::overflow::dump_tray_uia_report;
+use aurabar::tray::overflow::{dump_tray_uia_report, dump_tray_uia_report_open};
 use aurabar::win32::dpi::init_dpi_awareness;
 use aurabar::win32::failsafe::{
     install_console_ctrl_handler, install_panic_hook, restore_native_taskbar_force,
@@ -27,6 +27,7 @@ struct CliArgs {
     restore: bool,
     check_env: bool,
     dump_tray_uia: bool,
+    dump_tray_uia_open: bool,
     no_hide_native: bool,
     config_path: Option<PathBuf>,
 }
@@ -37,6 +38,7 @@ fn parse_args() -> Result<CliArgs, String> {
         restore: false,
         check_env: false,
         dump_tray_uia: false,
+        dump_tray_uia_open: false,
         no_hide_native: false,
         config_path: None,
     };
@@ -48,6 +50,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--restore" => parsed.restore = true,
             "--check-env" => parsed.check_env = true,
             "--dump-tray-uia" => parsed.dump_tray_uia = true,
+            "--dump-tray-uia-open" => parsed.dump_tray_uia_open = true,
             "--no-hide-native" => parsed.no_hide_native = true,
             "--config" => {
                 let Some(path) = iter.next() else {
@@ -71,12 +74,13 @@ USAGE:
   aurabar.exe [OPTIONS]
 
 OPTIONS:
-  --check-env       Run read-only environment check (DPI, monitors, config, Direct2D/DirectWrite)
-  --dump-tray-uia   Read-only diagnostic dump of Shell_TrayWnd, overflow windows, and UIA tray tree
-  --restore         Force-restore the native Windows taskbar (Shell_TrayWnd / Secondary) and exit
-  --no-hide-native  Run AuraBar without hiding the native Windows taskbar (dev mode)
-  --config <PATH>   Use a custom config.toml path instead of %APPDATA%\\AuraBar\\config.toml
-  -h, --help        Show this help message
+  --check-env           Run read-only environment check (DPI, monitors, config, Direct2D/DirectWrite)
+  --dump-tray-uia       Read-only diagnostic dump of Shell_TrayWnd, overflow windows, and UIA tray tree
+  --dump-tray-uia-open  Invoke chevron for 150ms, dump open overflow UIA tree, and close it back
+  --restore             Force-restore the native Windows taskbar (Shell_TrayWnd / Secondary) and exit
+  --no-hide-native      Run AuraBar without hiding the native Windows taskbar (dev mode)
+  --config <PATH>       Use a custom config.toml path instead of %APPDATA%\\AuraBar\\config.toml
+  -h, --help            Show this help message
 
 EMERGENCY HOTKEY:
   Ctrl + Alt + Shift + Backspace  Restore native Windows taskbar and exit immediately",
@@ -103,10 +107,15 @@ fn attach_parent_console_if_needed() {
 #[cfg(debug_assertions)]
 fn attach_parent_console_if_needed() {}
 
-fn run_dump_tray_uia() -> Result<(), Box<dyn std::error::Error>> {
+fn run_dump_tray_uia(open_overflow: bool) -> Result<(), Box<dyn std::error::Error>> {
     init_dpi_awareness();
     let _com = ComGuard::init_sta()?;
-    print!("{}", dump_tray_uia_report());
+    let report = if open_overflow {
+        dump_tray_uia_report_open()
+    } else {
+        dump_tray_uia_report()
+    };
+    print!("{report}");
     Ok(())
 }
 
@@ -237,7 +246,7 @@ fn init_tracing() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args().map_err(|msg| format!("{msg}\nRun with --help for usage."))?;
-    if args.help || args.check_env || args.dump_tray_uia {
+    if args.help || args.check_env || args.dump_tray_uia || args.dump_tray_uia_open {
         attach_parent_console_if_needed();
     }
     if args.help {
@@ -245,8 +254,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    if args.dump_tray_uia {
-        return run_dump_tray_uia();
+    if args.dump_tray_uia || args.dump_tray_uia_open {
+        return run_dump_tray_uia(args.dump_tray_uia_open);
     }
 
     init_tracing();

@@ -23,8 +23,9 @@ use crate::shyness::trigger::drain_trigger_events;
 use crate::taskbar::segment::drain_segment_events;
 use crate::taskbar::window_tracker::WindowTracker;
 use crate::taskbar::{
-    show_fluent_popup_menu, show_overflow_grid_popup, PendingPopup, TaskbarManager, TIMER_CLOCK,
-    TIMER_KEYBOARD_LAYOUT_POLL, TIMER_LAYOUT_SWITCH_VERIFY, TIMER_OCCLUSION_DEBOUNCE,
+    show_fluent_popup_menu, show_overflow_grid_popup, OverflowGridAction, PendingPopup,
+    TaskbarManager, TIMER_CLOCK, TIMER_KEYBOARD_LAYOUT_POLL, TIMER_LAYOUT_SWITCH_VERIFY,
+    TIMER_OCCLUSION_DEBOUNCE, TIMER_OVERFLOW_DONOR_CLEANUP, TIMER_OVERFLOW_RMB_STAGE,
     TIMER_OVERFLOW_VERIFY, TIMER_OVERFLOW_WAKE_GUARD, TIMER_OVERLAY_REPOSITION_VERIFY,
     TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_TOOLTIP,
 };
@@ -195,6 +196,8 @@ impl Drop for AppCoordinator {
             let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_TOOLTIP);
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_VERIFY);
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_WAKE_GUARD);
+            let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_RMB_STAGE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_DONOR_CLEANUP);
             if IsWindow(Some(self.hwnd)).as_bool() {
                 let raw = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0)
                     as *mut RefCell<CoordinatorState>;
@@ -243,12 +246,38 @@ unsafe fn present_popup_outside_borrow(
     // RefCell borrow is strictly dropped across the popup's modal loop.
     let chosen = match &popup {
         PendingPopup::Menu(m) | PendingPopup::OverflowList(m) => show_fluent_popup_menu(m),
-        PendingPopup::OverflowGrid(g) => show_overflow_grid_popup(g),
+        PendingPopup::OverflowGrid(g) => show_overflow_grid_popup(g, |action| {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                match action {
+                    OverflowGridAction::RightClick {
+                        index,
+                        cursor_x,
+                        cursor_y,
+                    } => {
+                        state
+                            .taskbar_manager
+                            .begin_overflow_right_click(index, cursor_x, cursor_y);
+                    }
+                    OverflowGridAction::ContextMenuModeChanged { active } => {
+                        state
+                            .taskbar_manager
+                            .set_overflow_context_menu_active(active);
+                    }
+                    OverflowGridAction::ExternalMenuStarted => {
+                        state.taskbar_manager.finish_overflow_donor_cleanup();
+                    }
+                }
+            }
+        }),
     };
     let mut should_exit = false;
     if let Ok(mut state) = cell.try_borrow_mut() {
         state.popup_menu_open = false;
         if is_overflow {
+            state
+                .taskbar_manager
+                .set_overflow_context_menu_active(false);
+            state.taskbar_manager.finish_overflow_donor_cleanup();
             state
                 .taskbar_manager
                 .set_fallback_overflow_active(hmon, false);
@@ -440,9 +469,16 @@ unsafe extern "system" fn coordinator_wnd_proc(
         }
         WM_APP_WIN_EVENT => {
             let events = WindowTracker::drain_queued_events();
+            let native_resuppressed = WindowTracker::take_native_taskbar_resuppressed();
             if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut state) = cell.try_borrow_mut() {
-                    let delta = state.window_tracker.process_events(&events);
+                    let mut delta = state.window_tracker.process_events(&events);
+                    delta.native_taskbar_resuppressed = native_resuppressed;
+                    if delta.native_taskbar_resuppressed {
+                        state
+                            .taskbar_manager
+                            .reassert_topmost_after_native_taskbar_event();
+                    }
                     for destroyed in delta.destroyed_hwnds {
                         state.taskbar_manager.invalidate_icon_hwnd(destroyed);
                     }

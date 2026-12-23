@@ -16,13 +16,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, IsWindow,
-    LoadCursorW, PostMessageW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_CAPTURECHANGED,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetMessageExtraInfo,
+    GetWindowLongPtrW, IsWindow, LoadCursorW, PostMessageW, RegisterClassExW, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{AppearanceConfig, SizePreset};
@@ -35,7 +35,7 @@ use crate::tray::items::{hit_test_tray_item, TrayItemLayout, TrayVisualSnapshot}
 use crate::win32::dpi::{dpi_to_scale, px_to_dip};
 use crate::win32::dwm::apply_segment_backdrop;
 use crate::win32::monitor::RectPx;
-use crate::win32::{WM_APP_DPI_CHANGED, WM_APP_SEGMENT_EVENT};
+use crate::win32::{AURABAR_SYNTHETIC_INPUT_TAG, WM_APP_DPI_CHANGED, WM_APP_SEGMENT_EVENT};
 
 const SEGMENT_CLASS_NAME: PCWSTR = w!("AuraBarSegmentWindow");
 
@@ -521,6 +521,23 @@ impl SegmentWindow {
         }
     }
 
+    pub fn set_notopmost(&self) {
+        if !self.visible {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     pub fn show(&self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -793,6 +810,9 @@ unsafe extern "system" fn segment_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            if unsafe { GetMessageExtraInfo().0 as usize } == AURABAR_SYNTHETIC_INPUT_TAG {
+                return LRESULT(0);
+            }
             let (cx, cy) = client_coords_from_lparam(lparam);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
             let mut captured = false;
@@ -839,6 +859,9 @@ unsafe extern "system" fn segment_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if unsafe { GetMessageExtraInfo().0 as usize } == AURABAR_SYNTHETIC_INPUT_TAG {
+                return LRESULT(0);
+            }
             let (cx, cy) = client_coords_from_lparam(lparam);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
             // Extract pressed item and hit-test BEFORE ReleaseCapture() so synchronous
@@ -938,6 +961,9 @@ unsafe extern "system" fn segment_wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            if unsafe { GetMessageExtraInfo().0 as usize } == AURABAR_SYNTHETIC_INPUT_TAG {
+                return LRESULT(0);
+            }
             let (cx, cy) = client_coords_from_lparam(lparam);
             let (sx, sy) = to_screen_point(hwnd, cx, cy);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;

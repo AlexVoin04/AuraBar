@@ -863,9 +863,14 @@ fn inspect_shell_overlay_hwnd(
         }
         ShellOverlayKind::Search
         | ShellOverlayKind::QuickSettings
-        | ShellOverlayKind::NotificationCenter
-        | ShellOverlayKind::TrayOverflow => {
+        | ShellOverlayKind::NotificationCenter => {
             if cloaked {
+                return None;
+            }
+        }
+        ShellOverlayKind::TrayOverflow => {
+            let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+            if cloaked || unsafe { is_invisible_layered(hwnd, ex_style) } {
                 return None;
             }
         }
@@ -1284,7 +1289,11 @@ unsafe extern "system" fn occlusion_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOO
             if !cloaked_blocked {
                 let detected_overlay = match maybe_kind {
                     Some(ShellOverlayKind::TrayOverflow) => {
-                        if win_rect.width() > 32 && win_rect.height() > 32 {
+                        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                        if !is_invisible_layered(hwnd, ex_style)
+                            && win_rect.width() > 32
+                            && win_rect.height() > 32
+                        {
                             Some(ActiveShellOverlay::TrayOverflow {
                                 hmonitor_raw: hmon_raw,
                             })

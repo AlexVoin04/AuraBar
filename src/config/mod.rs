@@ -339,6 +339,15 @@ pub enum OverflowStyle {
     List,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverflowMode {
+    #[default]
+    #[serde(alias = "custom", alias = "grid", alias = "auto")]
+    Aurabar,
+    Native,
+}
+
 fn default_overflow_icon_size_dip() -> f32 {
     16.0
 }
@@ -360,6 +369,8 @@ pub struct TrayConfig {
     pub clock_show_seconds: bool,
     pub volume_wheel_step: f32,
     pub padding: SizePreset,
+    #[serde(default)]
+    pub overflow_mode: OverflowMode,
     #[serde(default)]
     pub overflow_style: OverflowStyle,
     #[serde(default)]
@@ -383,6 +394,7 @@ impl Default for TrayConfig {
             clock_show_seconds: false,
             volume_wheel_step: 0.02,
             padding: SizePreset::M,
+            overflow_mode: OverflowMode::Aurabar,
             overflow_style: OverflowStyle::Grid,
             overflow_ignore: Vec::new(),
             overflow_icon_size_dip: default_overflow_icon_size_dip(),
@@ -620,15 +632,17 @@ enabled = true
         assert!(partial_tray.tray.clock_show_seconds);
         assert!((partial_tray.tray.volume_wheel_step - 0.05).abs() < 1e-6);
         assert_eq!(partial_tray.tray.padding, SizePreset::S);
+        assert_eq!(partial_tray.tray.overflow_mode, OverflowMode::Aurabar);
         assert_eq!(partial_tray.tray.overflow_style, OverflowStyle::Grid);
         assert!(partial_tray.tray.overflow_ignore.is_empty());
         assert!((partial_tray.tray.overflow_icon_size_dip - 16.0).abs() < 1e-6);
         assert!((partial_tray.tray.overflow_tile_size_dip - 34.0).abs() < 1e-6);
 
         let custom_overflow = AuraConfig::load_from_str(
-            "[tray]\noverflow_style = \"list\"\noverflow_ignore = [\"Foo\", \"Bar\"]\noverflow_icon_size_dip = 20.0\noverflow_tile_size_dip = 24.0\n",
+            "[tray]\noverflow_mode = \"native\"\noverflow_style = \"list\"\noverflow_ignore = [\"Foo\", \"Bar\"]\noverflow_icon_size_dip = 20.0\noverflow_tile_size_dip = 24.0\n",
         )
         .expect("parse custom tray overflow config");
+        assert_eq!(custom_overflow.tray.overflow_mode, OverflowMode::Native);
         assert_eq!(custom_overflow.tray.overflow_style, OverflowStyle::List);
         assert_eq!(
             custom_overflow.tray.overflow_ignore,
@@ -636,6 +650,10 @@ enabled = true
         );
         assert!((custom_overflow.tray.overflow_icon_size_dip - 20.0).abs() < 1e-6);
         assert!((custom_overflow.tray.overflow_tile_size_dip - 28.0).abs() < 1e-6);
+
+        let aurabar_mode = AuraConfig::load_from_str("[tray]\noverflow_mode = \"aurabar\"\n")
+            .expect("parse aurabar overflow_mode");
+        assert_eq!(aurabar_mode.tray.overflow_mode, OverflowMode::Aurabar);
     }
 
     #[test]
