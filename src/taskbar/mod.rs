@@ -70,18 +70,23 @@ use crate::taskbar::window_tracker::TrackedWindow;
 use crate::tray::items::{build_right_items, TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
 use crate::tray::layout_lang::{fallback_switch_with_win_space, request_layout_switch};
 use crate::tray::overflow::{
-    dismiss_and_hide_all_overflow_donors, dismiss_native_overflow, is_native_overflow_visible,
+    cleanup_overflow_donors_after_rmb, dismiss_and_hide_all_overflow_donors,
+    dismiss_explorer_tooltips, dismiss_native_overflow, is_native_overflow_visible,
     log_tray_donor_states, prepare_all_overflow_donors_invisibly, probe_overflow_window_status,
     restore_all_overflow_donors_visible_for_native, should_invoke_chevron_to_open,
     should_retry_partial_overflow_hydration, PendingOverflowAnchor, RightClickDispatchOutcome,
-    SnapshotCommitDecision,
+    RmbDispatchAction, RmbDispatchEvent, RmbDispatchFsm, RmbDonorKind, SnapshotCommitDecision,
+    OVERFLOW_RMB_OPEN_MAX_ATTEMPTS,
 };
-use crate::tray::overflow_popup::{is_overflow_grid_open, update_active_overflow_grid_items};
+use crate::tray::overflow_popup::{
+    close_active_overflow_grid, is_overflow_grid_open, notify_overflow_grid_rmb_injected,
+    update_active_overflow_grid_items,
+};
 use crate::tray::TrayService;
 use crate::win32::dpi::dip_to_px;
 use crate::win32::failsafe::{
-    is_overflow_donor_active, is_shell_tray_wake_active, sleep_shell_tray_after_overflow_wake,
-    wake_shell_tray_invisibly,
+    is_overflow_donor_active, is_shell_tray_hit_test_active, is_shell_tray_wake_active,
+    set_shell_tray_hit_testable, sleep_shell_tray_after_overflow_wake, wake_shell_tray_invisibly,
 };
 use crate::win32::monitor::{enumerate_monitors, MonitorInfo, RectPx};
 use crate::win32::window_util::{
@@ -125,11 +130,15 @@ pub const TIMER_OVERFLOW_VERIFY: usize = 907;
 /// without emitting a matching WinEvent.
 pub const TIMER_OVERFLOW_WAKE_GUARD: usize = 908;
 
-/// Short non-blocking timer staging targeted RMB injection once an overflow donor is ready.
+/// Short non-blocking timer staging Phase 1 open retries and settle delay before Phase 2 RMB injection.
 pub const TIMER_OVERFLOW_RMB_STAGE: usize = 909;
 
-/// Short non-blocking timer hiding and restoring donor window(s) immediately after synthetic RMB.
+/// Delayed non-blocking timer (>= 150ms) hiding and restoring donor window(s) after Phase 2 RMB.
 pub const TIMER_OVERFLOW_DONOR_CLEANUP: usize = 910;
+
+/// Failsafe non-blocking timer (~800ms) auto-resetting stuck `overflow_context_menu_active` and
+/// `ShynessStateMachine` lock if no external context menu opens after Phase 2 RMB.
+pub const TIMER_OVERFLOW_MENU_GUARD: usize = 912;
 
 /// Grace window accounting for Windows 11 light-dismiss triggered before `WM_LBUTTONUP`.
 pub const OVERLAY_LIGHT_DISMISS_GRACE_MS: u64 = 250;
@@ -151,9 +160,6 @@ const OVERFLOW_POPULATE_MAX_RETRIES: u8 = 4;
 const OVERFLOW_NATIVE_OPEN_DELAY_MS: u32 = 30;
 const OVERFLOW_NATIVE_VERIFY_DELAY_MS: u32 = 50;
 const OVERFLOW_NATIVE_MAX_RETRIES: u8 = 6;
-const OVERFLOW_RMB_STAGE_DELAY_MS: u32 = 20;
-const OVERFLOW_RMB_STAGE_MAX_ATTEMPTS: u8 = 4;
-const OVERFLOW_DONOR_CLEANUP_DELAY_MS: u32 = 25;
 const OVERFLOW_WAKE_GUARD_MS: u32 = 400;
 
 #[derive(Debug, Clone, Copy)]
@@ -174,23 +180,6 @@ enum PendingOverflowPhase {
 struct PendingOverflowState {
     anchor: PendingOverflowAnchor,
     phase: PendingOverflowPhase,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct PendingRmbStage {
-    index: usize,
-    cursor_x: i32,
-    cursor_y: i32,
-    started_at: Instant,
-    attempts_left: u8,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct PendingDonorCleanup {
-    restore_cursor: Option<(i32, i32)>,
-    used_overflow_donor: bool,
-    used_shell_tray_donor: bool,
-    started_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -996,8 +985,9 @@ pub struct TaskbarManager {
     pending_layout_verify_hkl: Option<isize>,
     pending_tooltip: Option<(isize, TrayItemKind)>,
     pending_overflow: Option<PendingOverflowState>,
-    pending_rmb_stage: Option<PendingRmbStage>,
-    pending_donor_cleanup: Option<PendingDonorCleanup>,
+    rmb_fsm: RmbDispatchFsm,
+    rmb_epoch: Instant,
+    rmb_started_at: Option<Instant>,
     overflow_context_menu_active: bool,
     native_overflow_lowering_active: bool,
     fallback_overflow_hmonitor: Option<isize>,
@@ -1037,8 +1027,9 @@ impl TaskbarManager {
             pending_layout_verify_hkl: None,
             pending_tooltip: None,
             pending_overflow: None,
-            pending_rmb_stage: None,
-            pending_donor_cleanup: None,
+            rmb_fsm: RmbDispatchFsm::new(),
+            rmb_epoch: Instant::now(),
+            rmb_started_at: None,
             overflow_context_menu_active: false,
             native_overflow_lowering_active: false,
             fallback_overflow_hmonitor: None,
@@ -1266,11 +1257,37 @@ impl TaskbarManager {
         }
     }
 
+    fn arm_overflow_menu_guard_timer(&self, delay_ms: u32) {
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.coordinator_hwnd),
+                    TIMER_OVERFLOW_MENU_GUARD,
+                    delay_ms.max(1),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn kill_overflow_menu_guard_timer(&self) {
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERFLOW_MENU_GUARD);
+            }
+        }
+    }
+
+    fn rmb_now_ms(&self) -> u64 {
+        self.rmb_epoch.elapsed().as_millis() as u64
+    }
+
     fn sync_overflow_wake_guard(&mut self) {
-        let should_guard = (is_shell_tray_wake_active() || is_overflow_donor_active())
+        let should_guard = (is_shell_tray_wake_active()
+            || is_shell_tray_hit_test_active()
+            || is_overflow_donor_active())
             && self.pending_overflow.is_none()
-            && self.pending_rmb_stage.is_none()
-            && self.pending_donor_cleanup.is_none();
+            && !self.rmb_fsm.is_donor_busy();
         if should_guard && !self.overflow_wake_guard_active {
             self.overflow_wake_guard_active = true;
             if !self.coordinator_hwnd.is_invalid() {
@@ -1295,12 +1312,14 @@ impl TaskbarManager {
 
     fn finish_overflow_wake_if_closed(&mut self) {
         if self.pending_overflow.is_none()
-            && self.pending_rmb_stage.is_none()
-            && self.pending_donor_cleanup.is_none()
-            && (is_shell_tray_wake_active() || is_overflow_donor_active())
+            && !self.rmb_fsm.is_donor_busy()
+            && (is_shell_tray_wake_active()
+                || is_shell_tray_hit_test_active()
+                || is_overflow_donor_active())
             && !is_native_overflow_visible()
         {
             dismiss_and_hide_all_overflow_donors();
+            set_shell_tray_hit_testable(false);
             sleep_shell_tray_after_overflow_wake();
         }
         self.sync_overflow_wake_guard();
@@ -1556,13 +1575,14 @@ impl TaskbarManager {
                 let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERFLOW_WAKE_GUARD);
                 let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERFLOW_RMB_STAGE);
                 let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERFLOW_DONOR_CLEANUP);
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERFLOW_MENU_GUARD);
             }
         }
         self.layout_poll_active = false;
         self.pending_layout_verify_hkl = None;
         self.pending_overflow = None;
-        self.pending_rmb_stage = None;
-        self.pending_donor_cleanup = None;
+        self.rmb_fsm = RmbDispatchFsm::new();
+        self.rmb_started_at = None;
         self.overflow_context_menu_active = false;
         self.native_overflow_lowering_active = false;
         self.overflow_was_open_on_press = false;
@@ -1682,7 +1702,8 @@ impl TaskbarManager {
     }
 
     /// Toggles `overflow_context_menu_active`: cancels taskbar tooltips and temporarily lowers
-    /// the active monitor's segments from `HWND_TOPMOST` so external tray context menus stay on top.
+    /// AuraBar segments from `HWND_TOPMOST` so donor windows (`Shell_TrayWnd` / overflow island)
+    /// and external tray context menus sit reliably on top (including under `uiAccess="true"`).
     pub fn set_overflow_context_menu_active(&mut self, active: bool) {
         if self.overflow_context_menu_active == active {
             return;
@@ -1691,18 +1712,8 @@ impl TaskbarManager {
         debug!(active, "Updated overflow_context_menu_active");
         if active {
             self.cancel_tooltip();
-            if let Some(hmon) = self.fallback_overflow_hmonitor {
-                if let Some(tb) = self
-                    .monitors
-                    .iter()
-                    .find(|m| m.monitor.hmonitor_raw == hmon)
-                {
-                    tb.set_notopmost();
-                }
-            } else {
-                for tb in &self.monitors {
-                    tb.set_notopmost();
-                }
+            for tb in &self.monitors {
+                tb.set_notopmost();
             }
         } else if !self.native_overflow_lowering_active {
             for tb in &self.monitors {
@@ -1717,145 +1728,290 @@ impl TaskbarManager {
         }
     }
 
+    fn perform_rmb_donor_cleanup(
+        &mut self,
+        donor_kind: RmbDonorKind,
+        restore_cursor: Option<(i32, i32)>,
+        send_inactive: bool,
+    ) {
+        if let Some((rx, ry)) = restore_cursor {
+            let mut cur = POINT::default();
+            if unsafe { GetCursorPos(&mut cur).is_ok() }
+                && ((cur.x - rx).abs() > 2 || (cur.y - ry).abs() > 2)
+            {
+                let inside_tray = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                        windows::core::w!("Shell_TrayWnd"),
+                        windows::core::PCWSTR::null(),
+                    )
+                }
+                .ok()
+                .filter(|h| !h.is_invalid())
+                .is_some_and(|tray| {
+                    let mut r = windows::Win32::Foundation::RECT::default();
+                    let got_rect = unsafe { GetWindowRect(tray, &mut r).is_ok() };
+                    got_rect
+                        && cur.x >= r.left
+                        && cur.x < r.right
+                        && cur.y >= r.top
+                        && cur.y < r.bottom
+                });
+                if inside_tray {
+                    unsafe {
+                        let _ = SetCursorPos(rx, ry);
+                    }
+                }
+            }
+        }
+
+        let used_overflow_donor = donor_kind == RmbDonorKind::Overflow;
+        let used_shell_tray_donor = donor_kind == RmbDonorKind::MainTray;
+
+        if used_overflow_donor || is_overflow_donor_active() {
+            cleanup_overflow_donors_after_rmb(send_inactive);
+        }
+        if used_shell_tray_donor || is_shell_tray_hit_test_active() || is_shell_tray_wake_active() {
+            set_shell_tray_hit_testable(false);
+            sleep_shell_tray_after_overflow_wake();
+            dismiss_explorer_tooltips();
+        }
+        let duration_ms = self
+            .rmb_started_at
+            .map_or(0, |s| s.elapsed().as_millis());
+        debug!(
+            duration_ms,
+            used_overflow_donor,
+            used_shell_tray_donor,
+            send_inactive,
+            "Phase 3: finished overflow RMB donor cleanup"
+        );
+        log_tray_donor_states("rmb_after");
+    }
+
+    fn reset_stuck_overflow_context_menu(&mut self) {
+        debug!(
+            was_active = self.overflow_context_menu_active,
+            fallback_hmon = ?self.fallback_overflow_hmonitor,
+            "Auto-resetting stuck overflow_context_menu_active after 800ms menu guard timeout"
+        );
+        self.set_overflow_context_menu_active(false);
+        if let Some(hmon) = self.fallback_overflow_hmonitor {
+            self.set_monitor_lock(hmon, false);
+            self.refresh_pointer_presence(hmon);
+        } else {
+            let coord = self.coordinator_hwnd;
+            for tb in &mut self.monitors {
+                if tb.popup_locked {
+                    tb.set_popup_lock(coord, false);
+                }
+            }
+        }
+        close_active_overflow_grid();
+    }
+
+    fn execute_rmb_actions(&mut self, actions: Vec<RmbDispatchAction>) {
+        for action in actions {
+            match action {
+                RmbDispatchAction::ArmStageTimer { delay_ms } => {
+                    self.arm_overflow_rmb_stage_timer(delay_ms);
+                }
+                RmbDispatchAction::CancelStageTimer => {
+                    self.kill_overflow_rmb_stage_timer();
+                }
+                RmbDispatchAction::RetryOpenOverflowDonor {
+                    index,
+                    cursor_x,
+                    cursor_y,
+                    is_final_attempt,
+                } => {
+                    let outcome = self.tray.overflow.dispatch_right_click_open_retry(
+                        index,
+                        cursor_x,
+                        cursor_y,
+                        is_final_attempt,
+                    );
+                    self.apply_rmb_dispatch_outcome(index, cursor_x, cursor_y, outcome);
+                }
+                RmbDispatchAction::ExecutePhase2Inject {
+                    index,
+                    cursor_x,
+                    cursor_y,
+                    donor_kind,
+                    donor_hwnd_raw,
+                    local_center,
+                } => {
+                    let outcome = self.tray.overflow.dispatch_right_click_inject(
+                        index,
+                        cursor_x,
+                        cursor_y,
+                        donor_kind,
+                        donor_hwnd_raw,
+                        local_center,
+                    );
+                    self.apply_rmb_dispatch_outcome(index, cursor_x, cursor_y, outcome);
+                }
+                RmbDispatchAction::ArmCleanupTimer { delay_ms } => {
+                    self.arm_overflow_donor_cleanup_timer(delay_ms);
+                }
+                RmbDispatchAction::CancelCleanupTimer => {
+                    self.kill_overflow_donor_cleanup_timer();
+                }
+                RmbDispatchAction::ArmMenuGuardTimer { delay_ms } => {
+                    self.arm_overflow_menu_guard_timer(delay_ms);
+                }
+                RmbDispatchAction::CancelMenuGuardTimer => {
+                    self.kill_overflow_menu_guard_timer();
+                }
+                RmbDispatchAction::CleanupDonor {
+                    donor_kind,
+                    restore_cursor,
+                    send_inactive,
+                } => {
+                    self.perform_rmb_donor_cleanup(donor_kind, restore_cursor, send_inactive);
+                }
+                RmbDispatchAction::ResetStuckContextMenu => {
+                    self.reset_stuck_overflow_context_menu();
+                }
+            }
+        }
+        self.sync_overflow_wake_guard();
+    }
+
     fn apply_rmb_dispatch_outcome(
         &mut self,
         index: usize,
         cursor_x: i32,
         cursor_y: i32,
-        started_at: Instant,
-        next_attempts_left: u8,
         outcome: RightClickDispatchOutcome,
     ) {
+        let now_ms = self.rmb_now_ms();
         match outcome {
             RightClickDispatchOutcome::CompletedNoCleanupNeeded => {
-                self.pending_rmb_stage = None;
-                self.pending_donor_cleanup = None;
-                self.kill_overflow_rmb_stage_timer();
-                self.kill_overflow_donor_cleanup_timer();
+                let pre_fg = unsafe { GetForegroundWindow() }.0 as isize;
+                notify_overflow_grid_rmb_injected(pre_fg);
+                let actions = self
+                    .rmb_fsm
+                    .handle_event(RmbDispatchEvent::ImmediatePostCompleted { now_ms });
+                self.execute_rmb_actions(actions);
                 debug!(
                     index,
-                    duration_ms = started_at.elapsed().as_millis(),
-                    "Overflow RMB completed immediately (no donor cleanup needed)"
+                    duration_ms = self.rmb_started_at.map_or(0, |s| s.elapsed().as_millis()),
+                    "Overflow RMB completed via classic PostMessage (800ms menu guard armed)"
                 );
                 log_tray_donor_states("rmb_after");
             }
-            RightClickDispatchOutcome::InjectedNeedsDonorCleanup {
-                restore_cursor,
-                used_overflow_donor,
-                used_shell_tray_donor,
-            } => {
-                self.pending_rmb_stage = None;
-                self.kill_overflow_rmb_stage_timer();
-                self.pending_donor_cleanup = Some(PendingDonorCleanup {
-                    restore_cursor,
-                    used_overflow_donor,
-                    used_shell_tray_donor,
-                    started_at,
-                });
-                self.arm_overflow_donor_cleanup_timer(OVERFLOW_DONOR_CLEANUP_DELAY_MS);
+            RightClickDispatchOutcome::AwaitingOverflowDonorOpen => {
+                if !matches!(
+                    self.rmb_fsm.phase(),
+                    crate::tray::overflow::RmbDispatchPhase::Phase1AwaitingOpen { .. }
+                ) {
+                    let actions = self
+                        .rmb_fsm
+                        .handle_event(RmbDispatchEvent::BeginAwaitingOpen {
+                            index,
+                            cursor_x,
+                            cursor_y,
+                            max_attempts: OVERFLOW_RMB_OPEN_MAX_ATTEMPTS,
+                        });
+                    self.execute_rmb_actions(actions);
+                } else {
+                    self.arm_overflow_rmb_stage_timer(
+                        crate::tray::overflow::OVERFLOW_RMB_OPEN_RETRY_DELAY_MS,
+                    );
+                }
             }
-            RightClickDispatchOutcome::AwaitingOverflowDonorReady => {
-                self.pending_rmb_stage = Some(PendingRmbStage {
-                    index,
-                    cursor_x,
-                    cursor_y,
-                    started_at,
-                    attempts_left: next_attempts_left,
-                });
-                self.arm_overflow_rmb_stage_timer(OVERFLOW_RMB_STAGE_DELAY_MS);
+            RightClickDispatchOutcome::PreparedAwaitingSettle {
+                donor_kind,
+                donor_hwnd_raw,
+                local_center,
+            } => {
+                let actions = self
+                    .rmb_fsm
+                    .handle_event(RmbDispatchEvent::DonorPreparedForSettle {
+                        index,
+                        cursor_x,
+                        cursor_y,
+                        donor_kind,
+                        donor_hwnd_raw,
+                        local_center,
+                    });
+                self.execute_rmb_actions(actions);
+            }
+            RightClickDispatchOutcome::InjectedNeedsDonorCleanup {
+                donor_kind,
+                restore_cursor,
+                pre_inject_fg_raw,
+            } => {
+                notify_overflow_grid_rmb_injected(pre_inject_fg_raw);
+                let actions = self
+                    .rmb_fsm
+                    .handle_event(RmbDispatchEvent::InjectionCompleted {
+                        donor_kind,
+                        restore_cursor,
+                        now_ms,
+                    });
+                self.execute_rmb_actions(actions);
             }
             RightClickDispatchOutcome::Failed => {
-                self.pending_rmb_stage = None;
-                self.pending_donor_cleanup = None;
-                self.kill_overflow_rmb_stage_timer();
-                self.kill_overflow_donor_cleanup_timer();
-                dismiss_and_hide_all_overflow_donors();
-                sleep_shell_tray_after_overflow_wake();
+                let actions = self.rmb_fsm.handle_event(RmbDispatchEvent::Abort);
+                self.execute_rmb_actions(actions);
+                if is_overflow_donor_active() {
+                    cleanup_overflow_donors_after_rmb(true);
+                }
+                if is_shell_tray_hit_test_active() || is_shell_tray_wake_active() {
+                    set_shell_tray_hit_testable(false);
+                    sleep_shell_tray_after_overflow_wake();
+                }
                 debug!(
                     index,
-                    duration_ms = started_at.elapsed().as_millis(),
-                    "Overflow RMB dispatch failed; donors restored"
+                    duration_ms = self.rmb_started_at.map_or(0, |s| s.elapsed().as_millis()),
+                    "Overflow RMB dispatch failed; donors restored and context-menu state reset"
                 );
+                self.reset_stuck_overflow_context_menu();
                 log_tray_donor_states("rmb_after");
             }
         }
         self.sync_overflow_wake_guard();
     }
 
-    /// Starts a non-blocking targeted right-click on a cached overflow icon entry.
+    /// Starts the non-blocking 3-phase targeted right-click on a cached overflow icon entry.
     pub fn begin_overflow_right_click(&mut self, index: usize, cursor_x: i32, cursor_y: i32) {
         self.cancel_tooltip();
         self.finish_overflow_donor_cleanup();
-        let started_at = Instant::now();
+        self.rmb_started_at = Some(Instant::now());
         log_tray_donor_states("rmb_before");
         let outcome = self
             .tray
             .overflow
             .dispatch_right_click_start(index, cursor_x, cursor_y);
-        self.apply_rmb_dispatch_outcome(
-            index,
-            cursor_x,
-            cursor_y,
-            started_at,
-            OVERFLOW_RMB_STAGE_MAX_ATTEMPTS,
-            outcome,
-        );
+        self.apply_rmb_dispatch_outcome(index, cursor_x, cursor_y, outcome);
+    }
+
+    /// Called when an external context menu genuinely opened (`EVENT_SYSTEM_MENUPOPUPSTART` or
+    /// verified new external popup/foreground after Phase 2 injection): cancels the 160ms cleanup
+    /// timer early with `send_inactive = false` and disarms the 800ms menu guard.
+    pub fn on_overflow_external_menu_started(&mut self) {
+        let actions = self
+            .rmb_fsm
+            .handle_event(RmbDispatchEvent::MenuPopupStarted);
+        self.execute_rmb_actions(actions);
     }
 
     /// Immediately hides/restores any active overflow or `Shell_TrayWnd` donor windows and
-    /// clears pending RMB staging timers.
+    /// cancels pending RMB staging, cleanup, and menu-guard timers.
     pub fn finish_overflow_donor_cleanup(&mut self) {
-        self.kill_overflow_rmb_stage_timer();
-        self.kill_overflow_donor_cleanup_timer();
-        self.pending_rmb_stage = None;
+        let had_active_fsm = self.rmb_fsm.is_active();
+        let actions = self.rmb_fsm.handle_event(RmbDispatchEvent::Abort);
+        self.execute_rmb_actions(actions);
 
-        if let Some(cleanup) = self.pending_donor_cleanup.take() {
-            if let Some((rx, ry)) = cleanup.restore_cursor {
-                let mut cur = POINT::default();
-                if unsafe { GetCursorPos(&mut cur).is_ok() }
-                    && ((cur.x - rx).abs() > 2 || (cur.y - ry).abs() > 2)
-                {
-                    let inside_tray = unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::FindWindowW(
-                            windows::core::w!("Shell_TrayWnd"),
-                            windows::core::PCWSTR::null(),
-                        )
-                    }
-                    .ok()
-                    .filter(|h| !h.is_invalid())
-                    .is_some_and(|tray| {
-                        let mut r = windows::Win32::Foundation::RECT::default();
-                        let got_rect = unsafe { GetWindowRect(tray, &mut r).is_ok() };
-                        got_rect
-                            && cur.x >= r.left
-                            && cur.x < r.right
-                            && cur.y >= r.top
-                            && cur.y < r.bottom
-                    });
-                    if inside_tray {
-                        unsafe {
-                            let _ = SetCursorPos(rx, ry);
-                        }
-                    }
-                }
-            }
-            if cleanup.used_overflow_donor || is_overflow_donor_active() {
-                dismiss_and_hide_all_overflow_donors();
-            }
-            if cleanup.used_shell_tray_donor || is_shell_tray_wake_active() {
-                sleep_shell_tray_after_overflow_wake();
-            }
-            debug!(
-                duration_ms = cleanup.started_at.elapsed().as_millis(),
-                used_overflow_donor = cleanup.used_overflow_donor,
-                used_shell_tray_donor = cleanup.used_shell_tray_donor,
-                "Finished overflow RMB donor cleanup"
-            );
-            log_tray_donor_states("rmb_after");
-        } else if self.pending_overflow.is_none()
-            && (is_overflow_donor_active() || is_shell_tray_wake_active())
+        if !had_active_fsm
+            && self.pending_overflow.is_none()
+            && (is_overflow_donor_active()
+                || is_shell_tray_hit_test_active()
+                || is_shell_tray_wake_active())
         {
-            dismiss_and_hide_all_overflow_donors();
+            cleanup_overflow_donors_after_rmb(true);
+            set_shell_tray_hit_testable(false);
             sleep_shell_tray_after_overflow_wake();
             log_tray_donor_states("rmb_after_defensive");
         }
@@ -1984,9 +2140,9 @@ impl TaskbarManager {
                 phase: PendingOverflowPhase::AwaitPopulation { .. },
                 ..
             })
-        ) || self.pending_rmb_stage.is_some()
+        ) || self.rmb_fsm.is_preparing_overflow_donor()
         {
-            prepare_all_overflow_donors_invisibly(self.pending_rmb_stage.is_some());
+            prepare_all_overflow_donors_invisibly(self.rmb_fsm.is_preparing_overflow_donor());
         }
 
         if self.active_overlay != eval.active_overlay {
@@ -2082,8 +2238,7 @@ impl TaskbarManager {
             }
         }
         if self.pending_overflow.is_none()
-            && self.pending_rmb_stage.is_none()
-            && self.pending_donor_cleanup.is_none()
+            && !self.rmb_fsm.is_donor_busy()
             && !matches!(self.active_overlay, ActiveShellOverlay::TrayOverflow { .. })
         {
             self.finish_overflow_wake_if_closed();
@@ -2476,33 +2631,33 @@ impl TaskbarManager {
         }
         if timer_id == TIMER_OVERFLOW_RMB_STAGE {
             self.kill_overflow_rmb_stage_timer();
-            let Some(stage) = self.pending_rmb_stage.take() else {
-                self.sync_overflow_wake_guard();
-                return (true, None);
-            };
-            let is_final = stage.attempts_left <= 1;
-            let outcome = self.tray.overflow.dispatch_right_click_stage_retry(
-                stage.index,
-                stage.cursor_x,
-                stage.cursor_y,
-                is_final,
-            );
-            self.apply_rmb_dispatch_outcome(
-                stage.index,
-                stage.cursor_x,
-                stage.cursor_y,
-                stage.started_at,
-                stage.attempts_left.saturating_sub(1),
-                outcome,
-            );
+            let actions = self
+                .rmb_fsm
+                .handle_event(RmbDispatchEvent::StageTimerFired);
+            self.execute_rmb_actions(actions);
             return (true, None);
         }
         if timer_id == TIMER_OVERFLOW_DONOR_CLEANUP {
-            self.finish_overflow_donor_cleanup();
+            let now_ms = self.rmb_now_ms();
+            let actions = self
+                .rmb_fsm
+                .handle_event(RmbDispatchEvent::CleanupTimerFired { now_ms });
+            self.execute_rmb_actions(actions);
+            return (true, None);
+        }
+        if timer_id == TIMER_OVERFLOW_MENU_GUARD {
+            let now_ms = self.rmb_now_ms();
+            let actions = self
+                .rmb_fsm
+                .handle_event(RmbDispatchEvent::MenuGuardTimerFired { now_ms });
+            self.execute_rmb_actions(actions);
             return (true, None);
         }
         if timer_id == TIMER_OVERFLOW_WAKE_GUARD {
-            if !is_shell_tray_wake_active() && !is_overflow_donor_active() {
+            if !is_shell_tray_wake_active()
+                && !is_shell_tray_hit_test_active()
+                && !is_overflow_donor_active()
+            {
                 self.overflow_wake_guard_active = false;
                 if !coord.is_invalid() {
                     unsafe {
@@ -2510,11 +2665,11 @@ impl TaskbarManager {
                     }
                 }
             } else if self.pending_overflow.is_none()
-                && self.pending_rmb_stage.is_none()
-                && self.pending_donor_cleanup.is_none()
+                && !self.rmb_fsm.is_donor_busy()
                 && !is_native_overflow_visible()
             {
                 dismiss_and_hide_all_overflow_donors();
+                set_shell_tray_hit_testable(false);
                 sleep_shell_tray_after_overflow_wake();
                 self.overflow_wake_guard_active = false;
                 if !coord.is_invalid() {
@@ -3589,6 +3744,7 @@ impl TaskbarManager {
                 if right_click {
                     let mut pt = POINT::default();
                     let _ = unsafe { GetCursorPos(&mut pt) };
+                    self.set_overflow_context_menu_active(true);
                     self.begin_overflow_right_click(index, pt.x, pt.y);
                 } else {
                     let _ = self.tray.overflow.invoke_fallback_icon(index, false);

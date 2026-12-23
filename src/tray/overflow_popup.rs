@@ -46,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND,
     EVENT_SYSTEM_MENUPOPUPSTART, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, HWND_NOTOPMOST,
     HWND_TOPMOST, IDC_ARROW, MSG, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_SHOW,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW,
     WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN,
     WM_NCRBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
@@ -83,10 +83,11 @@ const TIMER_OVERFLOW_TOOLTIP: usize = 1;
 const OVERFLOW_TOOLTIP_DELAY_MS: u32 = 280;
 const TIMER_CONTEXT_MENU_WATCHDOG: usize = 2;
 const CONTEXT_MENU_WATCHDOG_MS: u32 = 120;
-pub const AWAITING_MENU_TIMEOUT_MS: u64 = 1200;
+pub const AWAITING_MENU_TIMEOUT_MS: u64 = 800;
 const MENU_OPEN_MIN_GRACE_MS: u64 = 200;
 const WM_APP_CTX_MENU_EVENT: u32 = WM_APP + 20;
 const WM_APP_OVERFLOW_GRID_UPDATE: u32 = WM_APP + 21;
+const WM_APP_OVERFLOW_RMB_INJECTED: u32 = WM_APP + 22;
 const MAX_CTX_MENU_EVENTS: usize = 128;
 
 /// Live actions emitted by the open overflow grid popup without closing its modal loop.
@@ -210,6 +211,17 @@ impl OverflowContextMenuFsm {
         match self.phase {
             ContextMenuPhase::MenuOpen { menu_hwnd_raw, .. } => menu_hwnd_raw,
             _ => 0,
+        }
+    }
+
+    /// Resets the `AwaitingMenu` entry timestamp once Phase 2 `SendInput` has actually executed,
+    /// so the 800ms menu timeout is measured strictly from injection rather than Phase 1 prep.
+    pub fn reset_awaiting_timer(&mut self, now_ms: u64) {
+        if let ContextMenuPhase::AwaitingMenu { tile_idx, .. } = self.phase {
+            self.phase = ContextMenuPhase::AwaitingMenu {
+                tile_idx,
+                entered_at_ms: now_ms,
+            };
         }
     }
 
@@ -572,6 +584,42 @@ thread_local! {
 /// Returns `true` when an AuraBar overflow grid popup is currently open.
 pub fn is_overflow_grid_open() -> bool {
     ACTIVE_OVERFLOW_GRID_HWND.with(Cell::get) != 0
+}
+
+/// Notifies an open (hidden) AuraBar overflow grid popup that Phase 2 RMB injection just ran,
+/// passing the foreground HWND captured immediately prior to `SendInput` so pre-existing
+/// background windows are never mistaken for a newly opened context menu.
+pub fn notify_overflow_grid_rmb_injected(pre_inject_fg_raw: isize) {
+    let raw = ACTIVE_OVERFLOW_GRID_HWND.with(Cell::get);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut _);
+    if !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        unsafe {
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_APP_OVERFLOW_RMB_INJECTED,
+                WPARAM(0),
+                LPARAM(pre_inject_fg_raw),
+            );
+        }
+    }
+}
+
+/// Asynchronously closes an open AuraBar overflow grid popup (e.g. when the 800ms menu guard
+/// expires without an external context menu opening).
+pub fn close_active_overflow_grid() {
+    let raw = ACTIVE_OVERFLOW_GRID_HWND.with(Cell::get);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut _);
+    if !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// Replaces items inside an already-open AuraBar overflow grid popup asynchronously (e.g.
@@ -1068,6 +1116,9 @@ struct OverflowPopupState {
     context_menu_fsm: OverflowContextMenuFsm,
     ctx_menu_hooks: Option<CtxMenuWinEventHooks>,
     ctx_menu_watchdog_armed: bool,
+    pre_grid_fg_raw: isize,
+    pre_inject_fg_raw: isize,
+    rmb_injected: bool,
     started_at: Instant,
     mouse_tracking: bool,
     ready_for_deactivate: bool,
@@ -1508,10 +1559,12 @@ unsafe fn apply_deferred_grid_effects(
             DeferredGridEffect::EnterContextMenu => {
                 debug!(
                     hwnd = format_args!("0x{:X}", hwnd.0 as isize),
-                    "Entering overflow grid context_menu_active mode"
+                    "Entering overflow grid context_menu_active mode (hiding grid SW_HIDE before RMB)"
                 );
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.cancel_tooltip();
+                    st.rmb_injected = false;
+                    st.pre_inject_fg_raw = 0;
                     if st.ctx_menu_hooks.is_none() {
                         st.ctx_menu_hooks = Some(CtxMenuWinEventHooks::install(hwnd));
                     }
@@ -1526,6 +1579,9 @@ unsafe fn apply_deferred_grid_effects(
                     }
                 }
                 reset_escape_and_enter_latches();
+                // Strictly hide the AuraBar overflow grid BEFORE Phase 1/2 RMB dispatch so
+                // neither regular nor ZBID_UIACCESS hit-testing can intercept SendInput.
+                let _ = ShowWindow(hwnd, SW_HIDE);
                 let _ = SetWindowPos(
                     hwnd,
                     Some(HWND_NOTOPMOST),
@@ -1544,9 +1600,14 @@ unsafe fn apply_deferred_grid_effects(
                 );
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.stop_context_menu_tracking();
+                    st.rmb_injected = false;
+                    st.pre_inject_fg_raw = 0;
                     st.ready_for_deactivate = false;
                 }
                 emit_grid_action(OverflowGridAction::ContextMenuModeChanged { active: false });
+                if !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
                 let _ = SetWindowPos(
                     hwnd,
                     Some(HWND_TOPMOST),
@@ -1712,10 +1773,12 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                         } else {
                             false
                         };
-                        let fg_is_our_grid = GetForegroundWindow() == hwnd;
+                        let fg_is_our_grid = IsWindowVisible(hwnd).as_bool()
+                            && GetForegroundWindow() == hwnd;
                         let mut pt = POINT::default();
                         let has_cursor = GetCursorPos(&mut pt).is_ok();
-                        let cursor_in_grid = has_cursor
+                        let cursor_in_grid = IsWindowVisible(hwnd).as_bool()
+                            && has_cursor
                             && read_rect_if_nonempty(hwnd).is_some_and(|b| {
                                 pt.x >= b.left
                                     && pt.x < b.right
@@ -1796,6 +1859,19 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_OVERFLOW_RMB_INJECTED => {
+            let ptr =
+                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverflowPopupState>;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    let now_ms = st.now_ms();
+                    st.rmb_injected = true;
+                    st.pre_inject_fg_raw = lparam.0;
+                    st.context_menu_fsm.reset_awaiting_timer(now_ms);
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_CTX_MENU_EVENT => {
             let events = drain_ctx_menu_events();
             let ptr =
@@ -1814,7 +1890,8 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                             let now_ms = st.now_ms();
                             let mut pt = POINT::default();
                             let has_cursor = GetCursorPos(&mut pt).is_ok();
-                            let cursor_in_grid = has_cursor
+                            let cursor_in_grid = IsWindowVisible(hwnd).as_bool()
+                                && has_cursor
                                 && read_rect_if_nonempty(hwnd).is_some_and(|b| {
                                     pt.x >= b.left
                                         && pt.x < b.right
@@ -1864,7 +1941,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                                     push_fsm_action(&mut effects, act);
                                 }
                                 EVENT_SYSTEM_FOREGROUND => {
-                                    if ev_hwnd.is_invalid() {
+                                    if ev_hwnd.is_invalid() || !st.rmb_injected {
                                         continue;
                                     }
                                     if ev_hwnd != hwnd && is_ignored_menu_tracker_class(&cls) {
@@ -1875,11 +1952,22 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                                         window_process_id(ev_hwnd) == st.our_pid;
                                     let is_popup_or_menu_like =
                                         !is_our_grid && is_window_popup_or_menu_like(ev_hwnd, &cls);
-                                    let window_rect = read_rect_if_nonempty(ev_hwnd);
+                                    let is_preexisting_bg = (ev.hwnd_raw == st.pre_grid_fg_raw
+                                        || ev.hwnd_raw == st.pre_inject_fg_raw)
+                                        && !is_popup_or_menu_like;
                                     let was_awaiting = matches!(
                                         st.context_menu_fsm.phase(),
                                         ContextMenuPhase::AwaitingMenu { .. }
                                     );
+                                    if was_awaiting && is_preexisting_bg {
+                                        debug!(
+                                            hwnd = format_args!("0x{:X}", ev.hwnd_raw),
+                                            class = %cls,
+                                            "Ignored pre-existing background foreground window while awaiting tray context menu"
+                                        );
+                                        continue;
+                                    }
+                                    let window_rect = read_rect_if_nonempty(ev_hwnd);
                                     let act = st.context_menu_fsm.handle_event(
                                         ContextMenuEvent::ExternalForegroundOrPopupShown {
                                             hwnd_raw: ev.hwnd_raw,
@@ -1902,6 +1990,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                                 }
                                 EVENT_OBJECT_SHOW => {
                                     if ev_hwnd.is_invalid()
+                                        || !st.rmb_injected
                                         || ev_hwnd == hwnd
                                         || is_ignored_menu_tracker_class(&cls)
                                     {
@@ -2384,6 +2473,7 @@ where
     popup_appearance.show_border = true;
     popup_appearance.corner_radius_dip = 8.0;
 
+    let pre_grid_fg_raw = unsafe { GetForegroundWindow() }.0 as isize;
     let tooltip = FluentTooltip::new(Rc::clone(&grid.render_ctx));
     let state = Box::new(RefCell::new(OverflowPopupState {
         hwnd,
@@ -2409,6 +2499,9 @@ where
         context_menu_fsm: OverflowContextMenuFsm::new(),
         ctx_menu_hooks: None,
         ctx_menu_watchdog_armed: false,
+        pre_grid_fg_raw,
+        pre_inject_fg_raw: 0,
+        rmb_injected: false,
         started_at: Instant::now(),
         mouse_tracking: false,
         ready_for_deactivate: false,

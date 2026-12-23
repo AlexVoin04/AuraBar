@@ -27,9 +27,9 @@ use crate::taskbar::window_tracker::WindowTracker;
 use crate::taskbar::{
     show_fluent_popup_menu, show_overflow_grid_popup, OverflowGridAction, PendingPopup,
     TaskbarManager, TIMER_CLOCK, TIMER_KEYBOARD_LAYOUT_POLL, TIMER_LAYOUT_SWITCH_VERIFY,
-    TIMER_OCCLUSION_DEBOUNCE, TIMER_OVERFLOW_DONOR_CLEANUP, TIMER_OVERFLOW_RMB_STAGE,
-    TIMER_OVERFLOW_VERIFY, TIMER_OVERFLOW_WAKE_GUARD, TIMER_OVERLAY_REPOSITION_VERIFY,
-    TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_TOOLTIP,
+    TIMER_OCCLUSION_DEBOUNCE, TIMER_OVERFLOW_DONOR_CLEANUP, TIMER_OVERFLOW_MENU_GUARD,
+    TIMER_OVERFLOW_RMB_STAGE, TIMER_OVERFLOW_VERIFY, TIMER_OVERFLOW_WAKE_GUARD,
+    TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_TOOLTIP,
 };
 use crate::win32::app_visibility::AppVisibilityMonitor;
 use crate::win32::failsafe::{
@@ -207,6 +207,7 @@ impl Drop for AppCoordinator {
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_WAKE_GUARD);
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_RMB_STAGE);
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_DONOR_CLEANUP);
+            let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_MENU_GUARD);
             let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_REAPPLY);
             if IsWindow(Some(self.hwnd)).as_bool() {
                 let raw = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0)
@@ -280,7 +281,7 @@ unsafe fn present_popup_outside_borrow(
                             .set_overflow_context_menu_active(active);
                     }
                     OverflowGridAction::ExternalMenuStarted => {
-                        state.taskbar_manager.finish_overflow_donor_cleanup();
+                        state.taskbar_manager.on_overflow_external_menu_started();
                     }
                 }
             }

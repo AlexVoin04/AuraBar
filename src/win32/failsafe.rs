@@ -6,9 +6,9 @@ use tracing::{debug, info, warn};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, RedrawWindow, HDC, HMONITOR,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
-    RDW_UPDATENOW,
+    CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow,
+    RedrawWindow, SetWindowRgn, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SPIF_SENDCHANGE,
     SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
-    WM_MOUSEMOVE, WM_QUIT, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    WM_MOUSEMOVE, WM_QUIT, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
 };
 
 use crate::win32::monitor::RectPx;
@@ -476,6 +476,7 @@ static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static NATIVE_TRAY_PROBE_DEPTH: AtomicU32 = AtomicU32::new(0);
 
 static SHELL_TRAY_WAKE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SHELL_TRAY_HIT_TEST_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SHELL_TRAY_WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHELL_TRAY_WOKE_BRIDGE_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHELL_TRAY_ORIG_EXSTYLE: AtomicIsize = AtomicIsize::new(0);
@@ -491,6 +492,7 @@ static SHELL_TRAY_ORIG_HEIGHT: AtomicI32 = AtomicI32::new(0);
 
 static OVERFLOW_DONOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static OVERFLOW_DONOR_HWND: AtomicIsize = AtomicIsize::new(0);
+static OVERFLOW_DONOR_HAS_CUSTOM_RGN: AtomicBool = AtomicBool::new(false);
 static OVERFLOW_DONOR_ORIG_EXSTYLE: AtomicIsize = AtomicIsize::new(0);
 static OVERFLOW_DONOR_ORIG_HAD_LAYERED_ATTRS: AtomicBool = AtomicBool::new(false);
 static OVERFLOW_DONOR_ORIG_COLORKEY: AtomicU32 = AtomicU32::new(0);
@@ -550,9 +552,27 @@ pub fn compute_wake_ex_style(orig_ex: isize) -> isize {
     compute_suppressed_taskbar_ex_style(orig_ex)
 }
 
-/// Pure helper computing the temporary extended window style for an invisible (`LWA_ALPHA = 0`)
-/// overflow donor window. Always sets `WS_EX_LAYERED`; clears `WS_EX_TRANSPARENT` only when
-/// `hit_testable` is `true` so a synthetic right-click can reach the icon.
+/// Opacity used for passive click-through donor suppression (`WS_EX_TRANSPARENT` set).
+pub const DONOR_PASS_THROUGH_ALPHA: u8 = 0;
+
+/// Minimum non-zero opacity used when a donor window (`Shell_TrayWnd` or overflow island)
+/// must accept `WindowFromPoint` / `SendInput` hit-testing while remaining visually invisible.
+/// `LWA_ALPHA = 0` is strictly forbidden during hit-test because Windows passes clicks through.
+pub const DONOR_HIT_TEST_ALPHA: u8 = 1;
+
+/// Pure helper computing the `LWA_ALPHA` byte for a donor window.
+/// Never returns `0` when `hit_testable == true`.
+pub fn compute_donor_lwa_alpha(hit_testable: bool) -> u8 {
+    if hit_testable {
+        DONOR_HIT_TEST_ALPHA
+    } else {
+        DONOR_PASS_THROUGH_ALPHA
+    }
+}
+
+/// Pure helper computing the temporary extended window style for an invisible donor window.
+/// Always sets `WS_EX_LAYERED`; clears `WS_EX_TRANSPARENT` only when `hit_testable` is `true`
+/// so a synthetic right-click can reach the icon.
 pub fn compute_donor_ex_style(orig_ex: isize, hit_testable: bool) -> isize {
     let with_layered = orig_ex | (WS_EX_LAYERED.0 as isize);
     if hit_testable {
@@ -562,10 +582,19 @@ pub fn compute_donor_ex_style(orig_ex: isize, hit_testable: bool) -> isize {
     }
 }
 
+/// Pure helper deciding whether reactive WinEvent taskbar suppression may rewrite `LWA_ALPHA`
+/// back to `0` on `Shell_TrayWnd`. Returns `false` while `Shell_TrayWnd` is armed for a
+/// hit-testable RMB click (`LWA_ALPHA = 1`, no `WS_EX_TRANSPARENT`).
+pub fn should_reactive_probe_force_zero_alpha(shell_tray_hit_test_active: bool) -> bool {
+    !shell_tray_hit_test_active
+}
+
 /// Pure helper deciding whether `--restore` / emergency cleanup should strip `WS_EX_LAYERED`
-/// and `WS_EX_TRANSPARENT` left behind with `LWA_ALPHA == 0` after an unclean exit.
+/// and `WS_EX_TRANSPARENT` left behind with `LWA_ALPHA <= 1` after an unclean exit.
 pub fn should_force_strip_layered_ex_style(cur_ex: isize, lwa_flags: u32, alpha: u8) -> bool {
-    ((cur_ex as u32) & WS_EX_LAYERED.0) != 0 && (lwa_flags & LWA_ALPHA.0) != 0 && alpha == 0
+    ((cur_ex as u32) & WS_EX_LAYERED.0) != 0
+        && (lwa_flags & LWA_ALPHA.0) != 0
+        && alpha <= DONOR_HIT_TEST_ALPHA
 }
 
 /// Pure helper removing temporary `WS_EX_LAYERED | WS_EX_TRANSPARENT` bits.
@@ -707,9 +736,12 @@ pub fn is_applying_work_area() -> bool {
     APPLYING_WORK_AREA.load(Ordering::SeqCst)
 }
 
-/// Returns `true` while `Shell_TrayWnd` is temporarily allowed to wake invisibly for tray probes.
+/// Returns `true` while `Shell_TrayWnd` is temporarily allowed to wake invisibly for tray probes
+/// or armed as a hit-testable RMB donor (`LWA_ALPHA = 1`).
 pub fn is_native_tray_probe_active() -> bool {
-    NATIVE_TRAY_PROBE_DEPTH.load(Ordering::SeqCst) > 0 || SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst)
+    NATIVE_TRAY_PROBE_DEPTH.load(Ordering::SeqCst) > 0
+        || SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst)
+        || SHELL_TRAY_HIT_TEST_ACTIVE.load(Ordering::SeqCst)
 }
 
 /// Marks the start of an explicit native tray probe so reactive WinEvent hiding stands down
@@ -754,6 +786,12 @@ pub fn enter_native_tray_probe() -> NativeTrayProbeGuard {
 /// Returns `true` while `Shell_TrayWnd` is temporarily woken invisibly for tray overflow.
 pub fn is_shell_tray_wake_active() -> bool {
     SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// Returns `true` while `Shell_TrayWnd` is temporarily hit-testable (`LWA_ALPHA = 1`, no
+/// `WS_EX_TRANSPARENT`) for a `MainTray` right-click.
+pub fn is_shell_tray_hit_test_active() -> bool {
+    SHELL_TRAY_HIT_TEST_ACTIVE.load(Ordering::SeqCst)
 }
 
 /// Returns `true` while an overflow flyout donor window is temporarily layered invisibly.
@@ -1322,8 +1360,14 @@ pub fn handle_native_taskbar_win_event(hwnd: HWND) -> bool {
 
     record_original_taskbar_style_once(hwnd);
 
+    if is_primary && !should_reactive_probe_force_zero_alpha(SHELL_TRAY_HIT_TEST_ACTIVE.load(Ordering::SeqCst)) {
+        // Shell_TrayWnd is actively armed for MainTray RMB hit-testing (LWA_ALPHA = 1, no
+        // WS_EX_TRANSPARENT). Stand down completely so reactive WinEvents cannot roll it back.
+        return false;
+    }
+
     if is_native_tray_probe_active() {
-        // Keep alpha=0 enforced even during an active probe so Shell_TrayWnd never flashes.
+        // Keep alpha=0 enforced even during a passive probe so Shell_TrayWnd never flashes.
         unsafe {
             let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             if ((cur_ex as u32) & WS_EX_LAYERED.0) == 0 {
@@ -1383,12 +1427,13 @@ pub fn wake_shell_tray_invisibly() -> bool {
 
     if SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst) {
         if SHELL_TRAY_WAKE_HWND.load(Ordering::SeqCst) == tray_raw {
+            let alpha = compute_donor_lwa_alpha(SHELL_TRAY_HIT_TEST_ACTIVE.load(Ordering::SeqCst));
             unsafe {
                 let cur_ex = GetWindowLongPtrW(tray, GWL_EXSTYLE);
                 if ((cur_ex as u32) & WS_EX_LAYERED.0) == 0 {
                     let _ = SetWindowLongPtrW(tray, GWL_EXSTYLE, cur_ex | (WS_EX_LAYERED.0 as isize));
                 }
-                let _ = SetLayeredWindowAttributes(tray, COLORREF(0), 0, LWA_ALPHA);
+                let _ = SetLayeredWindowAttributes(tray, COLORREF(0), alpha, LWA_ALPHA);
                 if !IsWindowVisible(tray).as_bool() {
                     let _ = ShowWindow(tray, SW_SHOWNOACTIVATE);
                 }
@@ -1650,24 +1695,37 @@ pub fn set_shell_tray_transparent(transparent: bool) {
     }
 }
 
-/// Toggles `WS_EX_TRANSPARENT` on an invisibly woken `Shell_TrayWnd` (while keeping
-/// `WS_EX_LAYERED` + `LWA_ALPHA == 0` so it remains 100% invisible). When `hit_testable` is
-/// `true`, raises it to `HWND_TOPMOST` without activating so synthetic clicks land cleanly.
+/// Toggles `WS_EX_TRANSPARENT` and `LWA_ALPHA` (`1` when hit-testable, `0` when click-through)
+/// on `Shell_TrayWnd`. When `hit_testable` is `true`, blocks reactive WinEvent rollback via
+/// `SHELL_TRAY_HIT_TEST_ACTIVE`, strips `WS_EX_TRANSPARENT`, sets `LWA_ALPHA = 1` (never `0`),
+/// and raises `Shell_TrayWnd` to `HWND_TOPMOST` without activating so synthetic clicks land cleanly.
 pub fn set_shell_tray_hit_testable(hit_testable: bool) {
+    if !hit_testable {
+        SHELL_TRAY_HIT_TEST_ACTIVE.store(false, Ordering::SeqCst);
+    }
     if !TASKBAR_HIDDEN.load(Ordering::SeqCst) && !SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst) {
+        if hit_testable {
+            SHELL_TRAY_HIT_TEST_ACTIVE.store(false, Ordering::SeqCst);
+        }
         return;
     }
     let Some(tray) = primary_taskbar_hwnd() else {
+        SHELL_TRAY_HIT_TEST_ACTIVE.store(false, Ordering::SeqCst);
         return;
     };
     record_original_taskbar_style_once(tray);
+    if hit_testable {
+        // Assert guard BEFORE mutating styles/Z-order so WinEvents cannot roll alpha back to 0.
+        SHELL_TRAY_HIT_TEST_ACTIVE.store(true, Ordering::SeqCst);
+    }
+    let alpha = compute_donor_lwa_alpha(hit_testable);
     unsafe {
         let cur_ex = GetWindowLongPtrW(tray, GWL_EXSTYLE);
         let next_ex = compute_donor_ex_style(cur_ex, hit_testable);
         if next_ex != cur_ex {
             let _ = SetWindowLongPtrW(tray, GWL_EXSTYLE, next_ex);
         }
-        let _ = SetLayeredWindowAttributes(tray, COLORREF(0), 0, LWA_ALPHA);
+        let _ = SetLayeredWindowAttributes(tray, COLORREF(0), alpha, LWA_ALPHA);
         if hit_testable {
             let _ = SetWindowPos(
                 tray,
@@ -1676,34 +1734,53 @@ pub fn set_shell_tray_hit_testable(hit_testable: bool) {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
     }
+    debug!(
+        hwnd = format_args!("0x{:X}", tray.0 as isize),
+        hit_testable,
+        alpha,
+        "Updated Shell_TrayWnd hit-testable donor state"
+    );
 }
 
 /// Prepares an overflow donor window (`TopLevelWindowForOverflowXamlIsland` /
-/// `NotifyIconOverflowWindow`) invisibly (`LWA_ALPHA = 0`) with panic-safe original style
-/// and `RECT` metadata saved before any mutation.
+/// `NotifyIconOverflowWindow`) invisibly with panic-safe original style and `RECT` metadata saved
+/// before any mutation.
+///
+/// Uses `LWA_ALPHA = 1` (NEVER `0`) when `hit_testable == true` so Windows does not pass
+/// `WindowFromPoint` / `SendInput` clicks through the donor window.
 pub fn prepare_overflow_donor_invisibly(hwnd: HWND, hit_testable: bool) -> bool {
     if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
         return false;
     }
     let hwnd_raw = hwnd.0 as isize;
+    let alpha = compute_donor_lwa_alpha(hit_testable);
 
     if OVERFLOW_DONOR_ACTIVE.load(Ordering::SeqCst) {
         let saved_raw = OVERFLOW_DONOR_HWND.load(Ordering::SeqCst);
         if saved_raw == hwnd_raw {
             unsafe {
+                if OVERFLOW_DONOR_HAS_CUSTOM_RGN.swap(false, Ordering::SeqCst) {
+                    let _ = SetWindowRgn(hwnd, None, false);
+                }
                 let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                 let next_ex = compute_donor_ex_style(cur_ex, hit_testable);
                 if next_ex != cur_ex {
                     let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
                 }
-                if SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).is_err() {
+                if SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA).is_err() {
                     return false;
                 }
             }
+            debug!(
+                hwnd = format_args!("0x{hwnd_raw:X}"),
+                hit_testable,
+                alpha,
+                "Updated active overflow donor layered state"
+            );
             return true;
         }
         // Restore and hide previous donor before tracking a different window handle.
@@ -1734,6 +1811,7 @@ pub fn prepare_overflow_donor_invisibly(hwnd: HWND, hit_testable: bool) -> bool 
 
     // Persist metadata and active flag BEFORE mutating window styles (panic-safe).
     OVERFLOW_DONOR_HWND.store(hwnd_raw, Ordering::SeqCst);
+    OVERFLOW_DONOR_HAS_CUSTOM_RGN.store(false, Ordering::SeqCst);
     OVERFLOW_DONOR_ORIG_EXSTYLE.store(orig_ex, Ordering::SeqCst);
     OVERFLOW_DONOR_ORIG_HAD_LAYERED_ATTRS.store(had_attrs, Ordering::SeqCst);
     OVERFLOW_DONOR_ORIG_COLORKEY.store(orig_ck.0, Ordering::SeqCst);
@@ -1749,9 +1827,10 @@ pub fn prepare_overflow_donor_invisibly(hwnd: HWND, hit_testable: bool) -> bool 
     OVERFLOW_DONOR_ACTIVE.store(true, Ordering::SeqCst);
 
     let new_ex = compute_donor_ex_style(orig_ex, hit_testable);
+    let has_noredir = ((orig_ex as u32) & WS_EX_NOREDIRECTIONBITMAP.0) != 0;
     unsafe {
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
-        if let Err(err) = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA) {
+        if let Err(err) = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA) {
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_ex);
             OVERFLOW_DONOR_ACTIVE.store(false, Ordering::SeqCst);
             OVERFLOW_DONOR_HWND.store(0, Ordering::SeqCst);
@@ -1768,9 +1847,67 @@ pub fn prepare_overflow_donor_invisibly(hwnd: HWND, hit_testable: bool) -> bool 
     debug!(
         hwnd = format_args!("0x{hwnd_raw:X}"),
         hit_testable,
+        alpha,
+        has_noredir,
         orig_ex = format_args!("0x{orig_ex:X}"),
         new_ex = format_args!("0x{new_ex:X}"),
-        "Prepared overflow donor invisibly (alpha=0)"
+        "Prepared overflow donor invisibly"
+    );
+    true
+}
+
+/// Fallback hit-test helper for DirectComposition overflow islands (`WS_EX_NOREDIRECTIONBITMAP`)
+/// if `WS_EX_LAYERED` + `LWA_ALPHA = 1` ever misses `WindowFromPoint`: restores original
+/// `GWL_EXSTYLE` (without `WS_EX_LAYERED` / `WS_EX_TRANSPARENT`) and clips the window to a tiny
+/// `2×2` pixel region right at `(local_x, local_y)` via `SetWindowRgn`, keeping the donor
+/// visually imperceptible while guaranteeing hit-test delivery.
+pub fn apply_overflow_donor_hit_test_rgn_fallback(
+    hwnd: HWND,
+    local_x: i32,
+    local_y: i32,
+) -> bool {
+    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return false;
+    }
+    let hwnd_raw = hwnd.0 as isize;
+    if !OVERFLOW_DONOR_ACTIVE.load(Ordering::SeqCst)
+        || OVERFLOW_DONOR_HWND.load(Ordering::SeqCst) != hwnd_raw
+    {
+        return false;
+    }
+    let orig_ex = OVERFLOW_DONOR_ORIG_EXSTYLE.load(Ordering::SeqCst);
+    let clean_ex = orig_ex & !(WS_EX_TRANSPARENT.0 as isize);
+    unsafe {
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, clean_ex);
+        let hrgn = CreateRectRgn(
+            local_x.saturating_sub(1),
+            local_y.saturating_sub(1),
+            local_x.saturating_add(1),
+            local_y.saturating_add(1),
+        );
+        if hrgn.is_invalid() {
+            return false;
+        }
+        if SetWindowRgn(hwnd, Some(hrgn), false) == 0 {
+            let _ = DeleteObject(hrgn.into());
+            return false;
+        }
+        OVERFLOW_DONOR_HAS_CUSTOM_RGN.store(true, Ordering::SeqCst);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        );
+    }
+    debug!(
+        hwnd = format_args!("0x{hwnd_raw:X}"),
+        local_center = ?(local_x, local_y),
+        ex_style = format_args!("0x{clean_ex:X}"),
+        "Applied 2x2 SetWindowRgn hit-test fallback on overflow donor"
     );
     true
 }
@@ -1781,6 +1918,7 @@ pub fn restore_and_hide_overflow_donor(hwnd_opt: Option<HWND>, send_inactive: bo
     let mut restored_raw = 0isize;
     if OVERFLOW_DONOR_ACTIVE.swap(false, Ordering::SeqCst) {
         let saved_raw = OVERFLOW_DONOR_HWND.swap(0, Ordering::SeqCst);
+        let had_custom_rgn = OVERFLOW_DONOR_HAS_CUSTOM_RGN.swap(false, Ordering::SeqCst);
         let orig_ex = OVERFLOW_DONOR_ORIG_EXSTYLE.load(Ordering::SeqCst);
         let had_attrs = OVERFLOW_DONOR_ORIG_HAD_LAYERED_ATTRS.swap(false, Ordering::SeqCst);
         let orig_ck = OVERFLOW_DONOR_ORIG_COLORKEY.load(Ordering::SeqCst);
@@ -1809,8 +1947,11 @@ pub fn restore_and_hide_overflow_donor(hwnd_opt: Option<HWND>, send_inactive: bo
                         LPARAM(0),
                     );
                 }
-                // Hide FIRST while alpha == 0 so there is zero flash and no residual hover target.
+                // Hide FIRST while alpha <= 1 (or 2x2 region) so there is zero flash and no residual hover target.
                 let _ = ShowWindow(target, SW_HIDE);
+                if had_custom_rgn {
+                    let _ = SetWindowRgn(target, None, false);
+                }
             }
             if has_rect {
                 restore_saved_window_rect(target, orig_left, orig_top, orig_width, orig_height);
@@ -1885,6 +2026,7 @@ pub fn restore_overflow_donor_visible_for_native(hwnd: HWND) {
         && OVERFLOW_DONOR_ACTIVE.swap(false, Ordering::SeqCst)
     {
         let _ = OVERFLOW_DONOR_HWND.swap(0, Ordering::SeqCst);
+        let had_custom_rgn = OVERFLOW_DONOR_HAS_CUSTOM_RGN.swap(false, Ordering::SeqCst);
         let orig_ex = OVERFLOW_DONOR_ORIG_EXSTYLE.load(Ordering::SeqCst);
         let had_attrs = OVERFLOW_DONOR_ORIG_HAD_LAYERED_ATTRS.swap(false, Ordering::SeqCst);
         let orig_ck = OVERFLOW_DONOR_ORIG_COLORKEY.load(Ordering::SeqCst);
@@ -1892,6 +2034,9 @@ pub fn restore_overflow_donor_visible_for_native(hwnd: HWND) {
         let orig_flags = OVERFLOW_DONOR_ORIG_LWA_FLAGS.load(Ordering::SeqCst);
         let _ = OVERFLOW_DONOR_ORIG_HAS_RECT.swap(false, Ordering::SeqCst);
         unsafe {
+            if had_custom_rgn {
+                let _ = SetWindowRgn(hwnd, None, false);
+            }
             if ((orig_ex as u32) & WS_EX_LAYERED.0) != 0 {
                 let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_ex);
                 if had_attrs {
@@ -1929,7 +2074,13 @@ pub fn restore_overflow_donor_visible_for_native(hwnd: HWND) {
 /// XAML UIA tree stays alive) and preserves `SAVED_TASKBARS` until exit/restore.
 pub fn sleep_shell_tray_after_overflow_wake() {
     hide_woke_xaml_bridge_if_any();
+    let was_hit_test = SHELL_TRAY_HIT_TEST_ACTIVE.swap(false, Ordering::SeqCst);
     if !SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst) {
+        if was_hit_test && TASKBAR_HIDDEN.load(Ordering::SeqCst) {
+            if let Some(tray) = primary_taskbar_hwnd() {
+                suppress_native_taskbar_hwnd(tray, true);
+            }
+        }
         return;
     }
     let Some(tray) = primary_taskbar_hwnd() else {
@@ -2054,11 +2205,15 @@ fn restore_native_taskbars_inner(
     force_strip_untracked: bool,
 ) {
     NATIVE_TRAY_PROBE_DEPTH.store(0, Ordering::SeqCst);
+    SHELL_TRAY_HIT_TEST_ACTIVE.store(false, Ordering::SeqCst);
     let _ = SHELL_TRAY_WOKE_BRIDGE_HWND.swap(0, Ordering::SeqCst);
     restore_and_hide_overflow_donor(None, true);
     if force_strip_untracked {
         let (donors, donor_count) = collect_overflow_donor_windows();
         for &hwnd in &donors[..donor_count] {
+            unsafe {
+                let _ = SetWindowRgn(hwnd, None, false);
+            }
             strip_zero_alpha_layered_style(hwnd);
         }
     }
@@ -2108,6 +2263,7 @@ fn restore_native_taskbars_inner(
 /// console signal handlers, `WM_QUERYENDSESSION`, `WM_ENDSESSION`, and `Drop`.
 pub fn restore_native_taskbar_emergency() {
     NATIVE_TRAY_PROBE_DEPTH.store(0, Ordering::SeqCst);
+    SHELL_TRAY_HIT_TEST_ACTIVE.store(false, Ordering::SeqCst);
     restore_and_hide_overflow_donor(None, true);
     if TASKBAR_HIDDEN.swap(false, Ordering::SeqCst) {
         let was_releasing = RELEASE_WORK_AREA.swap(false, Ordering::SeqCst);
@@ -2129,6 +2285,7 @@ pub fn restore_native_taskbar_emergency() {
 /// `SPI_SETWORKAREA` + `SPIF_SENDCHANGE` (used by the `--restore` CLI recovery command).
 pub fn restore_native_taskbar_force() {
     NATIVE_TRAY_PROBE_DEPTH.store(0, Ordering::SeqCst);
+    SHELL_TRAY_HIT_TEST_ACTIVE.store(false, Ordering::SeqCst);
     TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
     RELEASE_WORK_AREA.store(false, Ordering::SeqCst);
     restore_native_taskbars_inner(true, true, true);
@@ -2267,6 +2424,49 @@ mod tests {
         assert_ne!((donor_hit as u32) & WS_EX_LAYERED.0, 0);
         assert_eq!((donor_hit as u32) & WS_EX_TRANSPARENT.0, 0);
         assert_ne!((donor_hit as u32) & WS_EX_TOPMOST.0, 0);
+    }
+
+    #[test]
+    fn donor_hit_test_forbids_zero_alpha_and_blocks_reactive_rollback() {
+        // Active hit-test clicks MUST NEVER use LWA_ALPHA = 0 (Windows passes clicks through alpha=0).
+        let active_alpha = compute_donor_lwa_alpha(true);
+        assert_ne!(active_alpha, 0);
+        assert_eq!(active_alpha, DONOR_HIT_TEST_ALPHA);
+        assert_eq!(compute_donor_lwa_alpha(false), 0);
+
+        // Real TopLevelWindowForOverflowXamlIsland style (0x200088 = WS_EX_NOREDIRECTIONBITMAP | TOOLWINDOW | TOPMOST).
+        let overflow_orig: isize = 0x200088;
+        let overflow_hit = compute_donor_ex_style(overflow_orig, true);
+        assert_ne!((overflow_hit as u32) & WS_EX_LAYERED.0, 0);
+        assert_eq!((overflow_hit as u32) & WS_EX_TRANSPARENT.0, 0);
+        assert_ne!((overflow_hit as u32) & WS_EX_NOREDIRECTIONBITMAP.0, 0);
+
+        // Real Shell_TrayWnd suppressed style (0x800A8 = LAYERED | TOOLWINDOW | TRANSPARENT | TOPMOST).
+        let shell_tray_suppressed: isize = 0x800A8;
+        let shell_tray_hit = compute_donor_ex_style(shell_tray_suppressed, true);
+        assert_ne!((shell_tray_hit as u32) & WS_EX_LAYERED.0, 0);
+        assert_eq!((shell_tray_hit as u32) & WS_EX_TRANSPARENT.0, 0);
+
+        // Reactive WinEvent probe MUST NOT rewrite Shell_TrayWnd back to alpha=0 during hit-test.
+        assert!(!should_reactive_probe_force_zero_alpha(true));
+        assert!(should_reactive_probe_force_zero_alpha(false));
+
+        // Crash recovery strips both alpha=0 and leftover alpha=1 layered states, but keeps opaque 255.
+        assert!(should_force_strip_layered_ex_style(
+            shell_tray_hit,
+            LWA_ALPHA.0,
+            DONOR_HIT_TEST_ALPHA
+        ));
+        assert!(should_force_strip_layered_ex_style(
+            shell_tray_suppressed,
+            LWA_ALPHA.0,
+            0
+        ));
+        assert!(!should_force_strip_layered_ex_style(
+            shell_tray_hit,
+            LWA_ALPHA.0,
+            255
+        ));
     }
 
     #[test]
