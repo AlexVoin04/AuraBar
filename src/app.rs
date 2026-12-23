@@ -25,8 +25,8 @@ use crate::taskbar::window_tracker::WindowTracker;
 use crate::taskbar::{
     show_fluent_popup_menu, PendingPopupMenu, TaskbarManager, TIMER_CLOCK,
     TIMER_KEYBOARD_LAYOUT_POLL, TIMER_LAYOUT_SWITCH_VERIFY, TIMER_OCCLUSION_DEBOUNCE,
-    TIMER_OVERFLOW_VERIFY, TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_SYSTEM_OVERLAY_SWITCH,
-    TIMER_TRAY_TOOLTIP,
+    TIMER_OVERFLOW_VERIFY, TIMER_OVERFLOW_WAKE_GUARD, TIMER_OVERLAY_REPOSITION_VERIFY,
+    TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_TOOLTIP,
 };
 use crate::win32::app_visibility::AppVisibilityMonitor;
 use crate::win32::failsafe::{
@@ -194,6 +194,7 @@ impl Drop for AppCoordinator {
             let _ = KillTimer(Some(self.hwnd), TIMER_LAYOUT_SWITCH_VERIFY);
             let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_TOOLTIP);
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_VERIFY);
+            let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_WAKE_GUARD);
             if IsWindow(Some(self.hwnd)).as_bool() {
                 let raw = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0)
                     as *mut RefCell<CoordinatorState>;

@@ -64,6 +64,7 @@ const IGNORED_OCCLUSION_CLASSES: &[&str] = &[
     "AuraBarTooltipWindow",
     "ControlCenterWindow",
     "TopLevelWindowForOverflowXamlIsland",
+    "NotifyIconOverflowWindow",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,9 +234,12 @@ pub fn is_control_center_class(class_name: &str) -> bool {
     class_name == "ControlCenterWindow"
 }
 
-/// Returns `true` for the Windows 11 hidden tray overflow XAML island window class.
+/// Returns `true` for the Windows 11 / classic hidden tray overflow flyout window classes.
 pub fn is_tray_overflow_class(class_name: &str) -> bool {
-    class_name == "TopLevelWindowForOverflowXamlIsland"
+    matches!(
+        class_name,
+        "TopLevelWindowForOverflowXamlIsland" | "NotifyIconOverflowWindow"
+    )
 }
 
 /// Returns `true` for Windows shell overlay host processes (`StartMenuExperienceHost.exe`,
@@ -991,7 +995,10 @@ pub fn find_shell_overlay_window(
             w!("Windows.UI.Core.CoreWindow"),
             w!("XamlExplorerHostIslandWindow"),
         ],
-        ShellOverlayKind::TrayOverflow => &[w!("TopLevelWindowForOverflowXamlIsland")],
+        ShellOverlayKind::TrayOverflow => &[
+            w!("TopLevelWindowForOverflowXamlIsland"),
+            w!("NotifyIconOverflowWindow"),
+        ],
     };
 
     let mut best: Option<(i64, ShellOverlayWindowInfo)> = None;
@@ -1573,6 +1580,15 @@ pub fn evaluate_monitors_occlusion_with_hints_and_pending(
                 active_overlay = ActiveShellOverlay::Start {
                     hmonitor_raw: fallback_start_hmonitor_raw,
                 };
+            }
+        }
+
+        if !active_overlay.is_active() {
+            if let Some(found) =
+                find_shell_overlay_window(ShellOverlayKind::TrayOverflow, launcher_visible)
+            {
+                active_overlay = found.overlay;
+                ctx.overlay = Some(found);
             }
         }
     }
@@ -2470,12 +2486,31 @@ mod tests {
             is_tool_or_noactivate: true,
             is_foreground: false,
         };
-        let eval_ov = resolve_monitors_occlusion(&targets, &[ov, max_primary]);
+        let eval_ov = resolve_monitors_occlusion(&targets, &[ov, max_primary.clone()]);
         assert_eq!(
             eval_ov.active_overlay,
             ActiveShellOverlay::TrayOverflow { hmonitor_raw: 1 }
         );
         assert!(eval_ov.per_monitor[0].is_none());
+
+        // Classic / StartAllBack NotifyIconOverflowWindow is also treated as TrayOverflow.
+        let classic_ov = WindowSnapshot {
+            hwnd_raw: 0x704,
+            class_name: "NotifyIconOverflowWindow".to_string(),
+            title: String::new(),
+            exe_path: Some(r"C:\Windows\explorer.exe".to_string()),
+            rect: RectPx::new(1650, 900, 1850, 1018),
+            is_zoomed: false,
+            monitor_raw: 1,
+            is_tool_or_noactivate: true,
+            is_foreground: false,
+        };
+        let eval_classic_ov = resolve_monitors_occlusion(&targets, &[classic_ov, max_primary]);
+        assert_eq!(
+            eval_classic_ov.active_overlay,
+            ActiveShellOverlay::TrayOverflow { hmonitor_raw: 1 }
+        );
+        assert!(eval_classic_ov.per_monitor[0].is_none());
 
         // RightEdge alignment on negative-origin secondary monitor.
         let moved = reposition_overlay_rect_aligned(

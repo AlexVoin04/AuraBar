@@ -48,6 +48,7 @@ const IGNORED_TASKBAR_CLASSES: &[&str] = &[
     "AuraBarTooltipWindow",
     "ControlCenterWindow",
     "TopLevelWindowForOverflowXamlIsland",
+    "NotifyIconOverflowWindow",
     "Windows.UI.Core.CoreWindow",
     "Shell_InputSwitchTopLevelWindow",
     "MultitaskingViewFrame",

@@ -12,6 +12,7 @@ use aurabar::config::{default_config_path, AuraConfig};
 use aurabar::render::RenderContext;
 use aurabar::taskbar::layout::compute_monitor_layout;
 use aurabar::taskbar::stage1_desired_widths;
+use aurabar::tray::overflow::dump_tray_uia_report;
 use aurabar::win32::dpi::init_dpi_awareness;
 use aurabar::win32::failsafe::{
     install_console_ctrl_handler, install_panic_hook, restore_native_taskbar_force,
@@ -25,6 +26,7 @@ struct CliArgs {
     help: bool,
     restore: bool,
     check_env: bool,
+    dump_tray_uia: bool,
     no_hide_native: bool,
     config_path: Option<PathBuf>,
 }
@@ -34,6 +36,7 @@ fn parse_args() -> Result<CliArgs, String> {
         help: false,
         restore: false,
         check_env: false,
+        dump_tray_uia: false,
         no_hide_native: false,
         config_path: None,
     };
@@ -44,6 +47,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--help" | "-h" => parsed.help = true,
             "--restore" => parsed.restore = true,
             "--check-env" => parsed.check_env = true,
+            "--dump-tray-uia" => parsed.dump_tray_uia = true,
             "--no-hide-native" => parsed.no_hide_native = true,
             "--config" => {
                 let Some(path) = iter.next() else {
@@ -68,6 +72,7 @@ USAGE:
 
 OPTIONS:
   --check-env       Run read-only environment check (DPI, monitors, config, Direct2D/DirectWrite)
+  --dump-tray-uia   Read-only diagnostic dump of Shell_TrayWnd, overflow windows, and UIA tray tree
   --restore         Force-restore the native Windows taskbar (Shell_TrayWnd / Secondary) and exit
   --no-hide-native  Run AuraBar without hiding the native Windows taskbar (dev mode)
   --config <PATH>   Use a custom config.toml path instead of %APPDATA%\\AuraBar\\config.toml
@@ -77,6 +82,32 @@ EMERGENCY HOTKEY:
   Ctrl + Alt + Shift + Backspace  Restore native Windows taskbar and exit immediately",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(not(debug_assertions))]
+fn attach_parent_console_if_needed() {
+    use windows::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+    };
+    unsafe {
+        let needs_attach = match GetStdHandle(STD_OUTPUT_HANDLE) {
+            Ok(h) => h.is_invalid() || h.0.is_null(),
+            Err(_) => true,
+        };
+        if needs_attach {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn attach_parent_console_if_needed() {}
+
+fn run_dump_tray_uia() -> Result<(), Box<dyn std::error::Error>> {
+    init_dpi_awareness();
+    let _com = ComGuard::init_sta()?;
+    print!("{}", dump_tray_uia_report());
+    Ok(())
 }
 
 struct ComGuard {
@@ -206,9 +237,16 @@ fn init_tracing() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args().map_err(|msg| format!("{msg}\nRun with --help for usage."))?;
+    if args.help || args.check_env || args.dump_tray_uia {
+        attach_parent_console_if_needed();
+    }
     if args.help {
         print_usage();
         return Ok(());
+    }
+
+    if args.dump_tray_uia {
+        return run_dump_tray_uia();
     }
 
     init_tracing();
