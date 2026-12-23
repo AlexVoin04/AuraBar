@@ -56,12 +56,12 @@ const OVERFLOW_POPUP_CLASS_NAME: PCWSTR = w!("AuraBarOverflowPopupWindow");
 static REGISTER_OVERFLOW_POPUP_CLASS: Once = Once::new();
 
 pub const GRID_MAX_COLS: usize = 4;
-pub const TILE_SIZE_DIP: f32 = 40.0;
-pub const TILE_ICON_SIZE_DIP: f32 = 22.0;
-pub const TILE_GAP_DIP: f32 = 4.0;
-pub const WINDOW_PAD_DIP: f32 = 8.0;
-const EMPTY_WIDTH_DIP: f32 = 184.0;
-const EMPTY_HEIGHT_DIP: f32 = 44.0;
+pub const TILE_SIZE_DIP: f32 = 34.0;
+pub const TILE_ICON_SIZE_DIP: f32 = 16.0;
+pub const TILE_GAP_DIP: f32 = 3.0;
+pub const WINDOW_PAD_DIP: f32 = 6.0;
+const EMPTY_WIDTH_DIP: f32 = 176.0;
+const EMPTY_HEIGHT_DIP: f32 = 40.0;
 const POPUP_GAP_ABOVE_BAR_DIP: f32 = 8.0;
 const POPUP_MONITOR_MARGIN_DIP: f32 = 6.0;
 const TIMER_OVERFLOW_TOOLTIP: usize = 1;
@@ -80,6 +80,8 @@ pub struct PendingOverflowGrid {
     pub dpi: u32,
     pub anchor_center_x: i32,
     pub anchor_top_y: i32,
+    pub icon_size_dip: f32,
+    pub tile_size_dip: f32,
     pub appearance: AppearanceConfig,
     pub render_ctx: Rc<RenderContext>,
     pub items: Vec<OverflowGridItem>,
@@ -94,8 +96,16 @@ pub struct OverflowGridLayout {
     pub tile_rects_dip: Vec<[f32; 4]>,
 }
 
-/// Computes a compact 4-column Fluent tile grid layout in DIP.
+/// Computes a compact 4-column Fluent tile grid layout in DIP using the default tile size (`34 DIP`).
 pub fn compute_overflow_grid_layout(item_count: usize) -> OverflowGridLayout {
+    compute_overflow_grid_layout_with_tile_size(item_count, TILE_SIZE_DIP)
+}
+
+/// Computes a compact 4-column Fluent tile grid layout in DIP for a configurable `tile_size_dip`.
+pub fn compute_overflow_grid_layout_with_tile_size(
+    item_count: usize,
+    tile_size_dip: f32,
+) -> OverflowGridLayout {
     if item_count == 0 {
         return OverflowGridLayout {
             cols: 0,
@@ -106,20 +116,27 @@ pub fn compute_overflow_grid_layout(item_count: usize) -> OverflowGridLayout {
         };
     }
 
+    let tile_size = if tile_size_dip.is_finite() {
+        tile_size_dip.clamp(24.0, 48.0)
+    } else {
+        TILE_SIZE_DIP
+    };
     let cols = item_count.min(GRID_MAX_COLS);
     let rows = item_count.div_ceil(GRID_MAX_COLS);
-    let width_dip =
-        WINDOW_PAD_DIP * 2.0 + cols as f32 * TILE_SIZE_DIP + (cols.saturating_sub(1)) as f32 * TILE_GAP_DIP;
-    let height_dip =
-        WINDOW_PAD_DIP * 2.0 + rows as f32 * TILE_SIZE_DIP + (rows.saturating_sub(1)) as f32 * TILE_GAP_DIP;
+    let width_dip = WINDOW_PAD_DIP * 2.0
+        + cols as f32 * tile_size
+        + (cols.saturating_sub(1)) as f32 * TILE_GAP_DIP;
+    let height_dip = WINDOW_PAD_DIP * 2.0
+        + rows as f32 * tile_size
+        + (rows.saturating_sub(1)) as f32 * TILE_GAP_DIP;
 
     let mut tile_rects_dip = Vec::with_capacity(item_count);
     for idx in 0..item_count {
         let col = idx % GRID_MAX_COLS;
         let row = idx / GRID_MAX_COLS;
-        let left = WINDOW_PAD_DIP + col as f32 * (TILE_SIZE_DIP + TILE_GAP_DIP);
-        let top = WINDOW_PAD_DIP + row as f32 * (TILE_SIZE_DIP + TILE_GAP_DIP);
-        tile_rects_dip.push([left, top, left + TILE_SIZE_DIP, top + TILE_SIZE_DIP]);
+        let left = WINDOW_PAD_DIP + col as f32 * (tile_size + TILE_GAP_DIP);
+        let top = WINDOW_PAD_DIP + row as f32 * (tile_size + TILE_GAP_DIP);
+        tile_rects_dip.push([left, top, left + tile_size, top + tile_size]);
     }
 
     OverflowGridLayout {
@@ -129,6 +146,28 @@ pub fn compute_overflow_grid_layout(item_count: usize) -> OverflowGridLayout {
         height_dip,
         tile_rects_dip,
     }
+}
+
+/// Computes an icon destination rectangle centered inside `tile` and snapped to whole physical
+/// pixels at `scale` so 16 DIP icons render crisp without bilinear blurring.
+pub fn snap_icon_rect_dip(tile: [f32; 4], icon_size_dip: f32, scale: f32) -> [f32; 4] {
+    let eff_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let [l, t, r, b] = tile;
+    let tile_w = (r - l).max(1.0);
+    let tile_h = (b - t).max(1.0);
+    let eff_icon_dip = icon_size_dip.clamp(1.0, tile_w.min(tile_h));
+    let icon_px = (eff_icon_dip * eff_scale).round().max(1.0);
+    let snapped_size_dip = icon_px / eff_scale;
+
+    let raw_left = l + (tile_w - snapped_size_dip) * 0.5;
+    let raw_top = t + (tile_h - snapped_size_dip) * 0.5;
+    let left = (raw_left * eff_scale).round() / eff_scale;
+    let top = (raw_top * eff_scale).round() / eff_scale;
+    [left, top, left + snapped_size_dip, top + snapped_size_dip]
 }
 
 /// Returns the tile index containing `(x_dip, y_dip)`, or `None` for padding/gaps/outside.
@@ -277,6 +316,7 @@ struct OverflowPopupState {
     dpi: u32,
     width_px: u32,
     height_px: u32,
+    icon_size_dip: f32,
     appearance: AppearanceConfig,
     render_ctx: Rc<RenderContext>,
     items: Vec<OverflowGridItem>,
@@ -408,7 +448,8 @@ impl OverflowPopupState {
             self.target = Some(rt);
         }
         if self.badge_fmt.is_none() {
-            self.badge_fmt = self.render_ctx.create_badge_text_format(11.5).ok();
+            let badge_font = (self.icon_size_dip * 0.62).clamp(9.0, 14.0);
+            self.badge_fmt = self.render_ctx.create_badge_text_format(badge_font).ok();
         }
         if self.empty_fmt.is_none() {
             let fmt = self.render_ctx.create_text_format(12.0).ok();
@@ -587,13 +628,13 @@ impl OverflowPopupState {
                         rt.FillRoundedRectangle(&pill, bg_brush);
                     }
 
-                    let icon_left = l + ((r - l) - TILE_ICON_SIZE_DIP) * 0.5;
-                    let icon_top = t + ((b - t) - TILE_ICON_SIZE_DIP) * 0.5;
+                    let [il, it, ir, ib] =
+                        snap_icon_rect_dip([l, t, r, b], self.icon_size_dip, scale);
                     let icon_rect = D2D_RECT_F {
-                        left: icon_left,
-                        top: icon_top,
-                        right: icon_left + TILE_ICON_SIZE_DIP,
-                        bottom: icon_top + TILE_ICON_SIZE_DIP,
+                        left: il,
+                        top: it,
+                        right: ir,
+                        bottom: ib,
                     };
 
                     if let Some(bmp) = bitmaps.get(idx).and_then(|o| o.as_ref()) {
@@ -607,8 +648,8 @@ impl OverflowPopupState {
                     } else if let Some(fb) = brush_fallback.as_ref() {
                         let badge = D2D1_ROUNDED_RECT {
                             rect: icon_rect,
-                            radiusX: 5.0,
-                            radiusY: 5.0,
+                            radiusX: 4.0,
+                            radiusY: 4.0,
                         };
                         rt.FillRoundedRectangle(&badge, fb);
                         if let (Some(fmt), Some(tb)) = (self.badge_fmt.as_ref(), brush_text.as_ref())
@@ -1032,7 +1073,17 @@ pub fn show_overflow_grid_popup(grid: &PendingOverflowGrid) -> Option<PopupMenuC
 
     let eff_dpi = grid.dpi.max(96);
     let scale = dpi_to_scale(eff_dpi);
-    let layout = compute_overflow_grid_layout(grid.items.len());
+    let eff_icon_size = if grid.icon_size_dip.is_finite() {
+        grid.icon_size_dip.clamp(12.0, 28.0)
+    } else {
+        TILE_ICON_SIZE_DIP
+    };
+    let eff_tile_size = if grid.tile_size_dip.is_finite() {
+        grid.tile_size_dip.clamp((eff_icon_size + 8.0).max(24.0), 48.0)
+    } else {
+        TILE_SIZE_DIP.max(eff_icon_size + 8.0)
+    };
+    let layout = compute_overflow_grid_layout_with_tile_size(grid.items.len(), eff_tile_size);
     let rect = compute_overflow_popup_rect(
         grid.monitor_bounds,
         grid.anchor_center_x,
@@ -1074,6 +1125,7 @@ pub fn show_overflow_grid_popup(grid: &PendingOverflowGrid) -> Option<PopupMenuC
         dpi: eff_dpi,
         width_px: rect.width().max(1) as u32,
         height_px: rect.height().max(1) as u32,
+        icon_size_dip: eff_icon_size,
         appearance: popup_appearance.clone(),
         render_ctx: Rc::clone(&grid.render_ctx),
         items: grid.items.clone(),
@@ -1178,41 +1230,41 @@ mod tests {
         let one = compute_overflow_grid_layout(1);
         assert_eq!(one.cols, 1);
         assert_eq!(one.rows, 1);
-        assert_eq!(one.width_dip, 56.0);
-        assert_eq!(one.height_dip, 56.0);
-        assert_eq!(hit_test_overflow_grid_tile(&one, 28.0, 28.0), Some(0));
-        assert_eq!(hit_test_overflow_grid_tile(&one, 4.0, 28.0), None);
+        assert_eq!(one.width_dip, 46.0); // 6*2 + 34
+        assert_eq!(one.height_dip, 46.0);
+        assert_eq!(hit_test_overflow_grid_tile(&one, 23.0, 23.0), Some(0));
+        assert_eq!(hit_test_overflow_grid_tile(&one, 4.0, 23.0), None);
 
         let two = compute_overflow_grid_layout(2);
         assert_eq!(two.cols, 2);
         assert_eq!(two.rows, 1);
-        assert_eq!(two.width_dip, 100.0);
-        assert_eq!(two.height_dip, 56.0);
+        assert_eq!(two.width_dip, 83.0); // 6*2 + 34*2 + 3
+        assert_eq!(two.height_dip, 46.0);
 
         let three = compute_overflow_grid_layout(3);
         assert_eq!(three.cols, 3);
         assert_eq!(three.rows, 1);
-        assert_eq!(three.width_dip, 144.0);
+        assert_eq!(three.width_dip, 120.0); // 6*2 + 34*3 + 3*2
 
         let four = compute_overflow_grid_layout(4);
         assert_eq!(four.cols, 4);
         assert_eq!(four.rows, 1);
-        assert_eq!(four.width_dip, 188.0);
-        assert_eq!(four.height_dip, 56.0);
+        assert_eq!(four.width_dip, 157.0); // 6*2 + 34*4 + 3*3
+        assert_eq!(four.height_dip, 46.0);
 
         let five = compute_overflow_grid_layout(5);
         assert_eq!(five.cols, 4);
         assert_eq!(five.rows, 2);
-        assert_eq!(five.width_dip, 188.0);
-        assert_eq!(five.height_dip, 100.0);
-        // Tile 0: [8..48, 8..48], gap [48..52], Tile 1: [52..92, 8..48], Tile 4: [8..48, 52..92]
-        assert_eq!(hit_test_overflow_grid_tile(&five, 8.0, 8.0), Some(0));
-        assert_eq!(hit_test_overflow_grid_tile(&five, 47.9, 47.9), Some(0));
-        assert_eq!(hit_test_overflow_grid_tile(&five, 49.0, 20.0), None);
-        assert_eq!(hit_test_overflow_grid_tile(&five, 52.0, 20.0), Some(1));
-        assert_eq!(hit_test_overflow_grid_tile(&five, 20.0, 49.0), None);
-        assert_eq!(hit_test_overflow_grid_tile(&five, 20.0, 52.0), Some(4));
-        assert_eq!(hit_test_overflow_grid_tile(&five, 60.0, 60.0), None);
+        assert_eq!(five.width_dip, 157.0);
+        assert_eq!(five.height_dip, 83.0); // 6*2 + 34*2 + 3
+        // Tile 0: [6..40, 6..40], gap [40..43], Tile 1: [43..77, 6..40], Tile 4: [6..40, 43..77]
+        assert_eq!(hit_test_overflow_grid_tile(&five, 6.0, 6.0), Some(0));
+        assert_eq!(hit_test_overflow_grid_tile(&five, 39.9, 39.9), Some(0));
+        assert_eq!(hit_test_overflow_grid_tile(&five, 41.0, 20.0), None);
+        assert_eq!(hit_test_overflow_grid_tile(&five, 43.0, 20.0), Some(1));
+        assert_eq!(hit_test_overflow_grid_tile(&five, 20.0, 41.0), None);
+        assert_eq!(hit_test_overflow_grid_tile(&five, 20.0, 43.0), Some(4));
+        assert_eq!(hit_test_overflow_grid_tile(&five, 50.0, 50.0), None);
 
         let eight = compute_overflow_grid_layout(8);
         assert_eq!(eight.cols, 4);
@@ -1220,7 +1272,27 @@ mod tests {
         let nine = compute_overflow_grid_layout(9);
         assert_eq!(nine.cols, 4);
         assert_eq!(nine.rows, 3);
-        assert_eq!(nine.height_dip, 144.0);
+        assert_eq!(nine.height_dip, 120.0); // 6*2 + 34*3 + 3*2
+
+        // Custom tile size layout (e.g. 40 DIP tiles).
+        let custom = compute_overflow_grid_layout_with_tile_size(4, 40.0);
+        assert_eq!(custom.width_dip, 181.0); // 6*2 + 40*4 + 3*3
+        assert_eq!(custom.height_dip, 52.0); // 6*2 + 40
+
+        // Pixel snapping aligns icon coordinates and size to exact physical pixels.
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let tile = [6.0, 6.0, 40.0, 40.0];
+            let snapped = snap_icon_rect_dip(tile, 16.0, scale);
+            for coord in snapped {
+                let px = coord * scale;
+                assert!(
+                    (px - px.round()).abs() < 1e-4,
+                    "Expected whole physical pixel at scale {scale}, got {px} (coord={coord})"
+                );
+            }
+            assert!(((snapped[2] - snapped[0]) * scale - (16.0 * scale).round()).abs() < 1e-4);
+            assert!(((snapped[3] - snapped[1]) * scale - (16.0 * scale).round()).abs() < 1e-4);
+        }
 
         // Keyboard movement on 5-item ragged 4-column grid.
         assert_eq!(move_grid_selection(None, 5, 4, 1, 0), Some(0));

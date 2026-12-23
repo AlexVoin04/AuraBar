@@ -58,6 +58,17 @@ impl AuraConfig {
         }
         self.tray.volume_wheel_step = self.tray.volume_wheel_step.clamp(0.01, 0.20);
 
+        if !self.tray.overflow_icon_size_dip.is_finite() {
+            self.tray.overflow_icon_size_dip = 16.0;
+        }
+        self.tray.overflow_icon_size_dip = self.tray.overflow_icon_size_dip.clamp(12.0, 28.0);
+
+        if !self.tray.overflow_tile_size_dip.is_finite() {
+            self.tray.overflow_tile_size_dip = 34.0;
+        }
+        let min_tile_size = (self.tray.overflow_icon_size_dip + 8.0).max(24.0);
+        self.tray.overflow_tile_size_dip = self.tray.overflow_tile_size_dip.clamp(min_tile_size, 48.0);
+
         self.start_menu.max_pinned_items = self.start_menu.max_pinned_items.clamp(1, 20);
     }
 
@@ -328,6 +339,14 @@ pub enum OverflowStyle {
     List,
 }
 
+fn default_overflow_icon_size_dip() -> f32 {
+    16.0
+}
+
+fn default_overflow_tile_size_dip() -> f32 {
+    34.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrayConfig {
@@ -345,6 +364,10 @@ pub struct TrayConfig {
     pub overflow_style: OverflowStyle,
     #[serde(default)]
     pub overflow_ignore: Vec<String>,
+    #[serde(default = "default_overflow_icon_size_dip")]
+    pub overflow_icon_size_dip: f32,
+    #[serde(default = "default_overflow_tile_size_dip")]
+    pub overflow_tile_size_dip: f32,
 }
 
 impl Default for TrayConfig {
@@ -362,6 +385,8 @@ impl Default for TrayConfig {
             padding: SizePreset::M,
             overflow_style: OverflowStyle::Grid,
             overflow_ignore: Vec::new(),
+            overflow_icon_size_dip: default_overflow_icon_size_dip(),
+            overflow_tile_size_dip: default_overflow_tile_size_dip(),
         }
     }
 }
@@ -540,8 +565,31 @@ mod tests {
         assert!((cfg.tray.volume_wheel_step - 0.01).abs() < 1e-6);
 
         cfg.tray.volume_wheel_step = f32::NAN;
+        cfg.tray.overflow_icon_size_dip = 4.0;
+        cfg.tray.overflow_tile_size_dip = 10.0;
         cfg.validate();
         assert!((cfg.tray.volume_wheel_step - 0.02).abs() < 1e-6);
+        assert!((cfg.tray.overflow_icon_size_dip - 12.0).abs() < 1e-6);
+        assert!((cfg.tray.overflow_tile_size_dip - 24.0).abs() < 1e-6);
+
+        // Tile size must always stay >= icon_size + 8.0 and <= 48.0.
+        cfg.tray.overflow_icon_size_dip = 24.0;
+        cfg.tray.overflow_tile_size_dip = 26.0;
+        cfg.validate();
+        assert!((cfg.tray.overflow_icon_size_dip - 24.0).abs() < 1e-6);
+        assert!((cfg.tray.overflow_tile_size_dip - 32.0).abs() < 1e-6);
+
+        cfg.tray.overflow_icon_size_dip = 99.0;
+        cfg.tray.overflow_tile_size_dip = 99.0;
+        cfg.validate();
+        assert!((cfg.tray.overflow_icon_size_dip - 28.0).abs() < 1e-6);
+        assert!((cfg.tray.overflow_tile_size_dip - 48.0).abs() < 1e-6);
+
+        cfg.tray.overflow_icon_size_dip = f32::NAN;
+        cfg.tray.overflow_tile_size_dip = f32::INFINITY;
+        cfg.validate();
+        assert!((cfg.tray.overflow_icon_size_dip - 16.0).abs() < 1e-6);
+        assert!((cfg.tray.overflow_tile_size_dip - 34.0).abs() < 1e-6);
     }
 
     #[test]
@@ -574,9 +622,11 @@ enabled = true
         assert_eq!(partial_tray.tray.padding, SizePreset::S);
         assert_eq!(partial_tray.tray.overflow_style, OverflowStyle::Grid);
         assert!(partial_tray.tray.overflow_ignore.is_empty());
+        assert!((partial_tray.tray.overflow_icon_size_dip - 16.0).abs() < 1e-6);
+        assert!((partial_tray.tray.overflow_tile_size_dip - 34.0).abs() < 1e-6);
 
         let custom_overflow = AuraConfig::load_from_str(
-            "[tray]\noverflow_style = \"list\"\noverflow_ignore = [\"Foo\", \"Bar\"]\n",
+            "[tray]\noverflow_style = \"list\"\noverflow_ignore = [\"Foo\", \"Bar\"]\noverflow_icon_size_dip = 20.0\noverflow_tile_size_dip = 24.0\n",
         )
         .expect("parse custom tray overflow config");
         assert_eq!(custom_overflow.tray.overflow_style, OverflowStyle::List);
@@ -584,6 +634,8 @@ enabled = true
             custom_overflow.tray.overflow_ignore,
             vec!["Foo".to_string(), "Bar".to_string()]
         );
+        assert!((custom_overflow.tray.overflow_icon_size_dip - 20.0).abs() < 1e-6);
+        assert!((custom_overflow.tray.overflow_tile_size_dip - 28.0).abs() < 1e-6);
     }
 
     #[test]

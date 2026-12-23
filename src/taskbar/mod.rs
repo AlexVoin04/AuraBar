@@ -1851,6 +1851,8 @@ impl TaskbarManager {
                 dpi: anchor.dpi,
                 anchor_center_x: anchor.anchor_center_x,
                 anchor_top_y: anchor.anchor_top_y,
+                icon_size_dip: self.config.tray.overflow_icon_size_dip,
+                tile_size_dip: self.config.tray.overflow_tile_size_dip,
                 appearance: self.config.appearance.clone(),
                 render_ctx: Rc::clone(&self.render_ctx),
                 items: resolved,
