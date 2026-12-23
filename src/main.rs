@@ -198,6 +198,29 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
             mon.scale * 100.0,
             mon.refresh_hz
         );
+        println!(
+            "        rcMonitor: ({}, {}) -> ({}, {}) [{}x{}]",
+            mon.bounds.left,
+            mon.bounds.top,
+            mon.bounds.right,
+            mon.bounds.bottom,
+            mon.bounds.width(),
+            mon.bounds.height()
+        );
+        println!(
+            "        rcWork   : ({}, {}) -> ({}, {}) [{}x{}]{}",
+            mon.work_area.left,
+            mon.work_area.top,
+            mon.work_area.right,
+            mon.work_area.bottom,
+            mon.work_area.width(),
+            mon.work_area.height(),
+            if mon.work_area == mon.bounds {
+                " (full monitor)"
+            } else {
+                ""
+            }
+        );
         if let Some(left) = layout.left {
             println!(
                 "        left   : ({}, {}) -> ({}, {}) [{}x{}]",
@@ -261,8 +284,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     init_tracing();
 
     if args.restore {
+        init_dpi_awareness();
         restore_native_taskbar_force();
-        info!("Force-restored native Windows taskbars");
+        info!("Force-restored native Windows taskbars and work areas");
         return Ok(());
     }
 

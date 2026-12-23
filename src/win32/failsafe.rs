@@ -5,32 +5,39 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64
 use tracing::{debug, info, warn};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow,
-    RedrawWindow, SetWindowRgn, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
+    RedrawWindow, SetWindowRgn, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
+    RDW_UPDATENOW,
 };
 use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
     CTRL_SHUTDOWN_EVENT,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_BACK,
 };
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, FindWindowExW, FindWindowW, GetClassNameW, GetLayeredWindowAttributes,
-    GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, PostMessageW, PostThreadMessageW,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    GWL_EXSTYLE, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SPIF_SENDCHANGE,
-    SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
-    WM_MOUSEMOVE, WM_QUIT, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
+    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
+    GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, PostThreadMessageW,
+    SendNotifyMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
+    SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_MOUSEMOVE,
+    WM_QUIT, WM_SETTINGCHANGE, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
 };
 
 use crate::win32::monitor::RectPx;
+use crate::win32::{wide_slice_to_string, WM_APP_WORK_AREA_VERIFY};
 
 pub const EMERGENCY_HOTKEY_ID: i32 = 0xA0BA;
 
@@ -38,7 +45,9 @@ const MAX_TASKBAR_WINDOWS: usize = 16;
 const MAX_OVERFLOW_DONOR_WINDOWS: usize = 16;
 const MAX_WORK_AREA_MONITORS: usize = 16;
 const SAVED_SLOT_CLAIMING: isize = -1;
-const WORK_AREA_REAPPLY_COOLDOWN_MS: u64 = 250;
+const WORK_AREA_MIN_REAPPLY_INTERVAL_MS: u64 = 120;
+const WORK_AREA_REAPPLY_BURST_WINDOW_MS: u64 = 5_000;
+const WORK_AREA_MAX_REAPPLY_ATTEMPTS: u32 = 5;
 const OVERFLOW_DONOR_CLASSES: &[PCWSTR] = &[
     w!("TopLevelWindowForOverflowXamlIsland"),
     w!("NotifyIconOverflowWindow"),
@@ -471,6 +480,9 @@ static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static RELEASE_WORK_AREA: AtomicBool = AtomicBool::new(false);
 static APPLYING_WORK_AREA: AtomicBool = AtomicBool::new(false);
 static LAST_WORK_AREA_APPLY_TICK: AtomicU64 = AtomicU64::new(0);
+static WORK_AREA_BURST_WINDOW_START: AtomicU64 = AtomicU64::new(0);
+static WORK_AREA_BURST_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+static WORK_AREA_RATE_LIMIT_WARNED: AtomicBool = AtomicBool::new(false);
 static COORDINATOR_HWND: AtomicIsize = AtomicIsize::new(0);
 static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static NATIVE_TRAY_PROBE_DEPTH: AtomicU32 = AtomicU32::new(0);
@@ -710,6 +722,184 @@ pub fn compute_uncollapsed_tray_rect(tray_rect: RectPx, monitor_bounds: RectPx) 
     RectPx::new(left, top, left + w, top + h)
 }
 
+/// Pure predicate returning `true` when a monitor's work area (`work_rect`) is shrunk
+/// relative to its full monitor bounds (`mon_rect`) and needs `SPI_SETWORKAREA` expansion.
+pub fn monitor_work_area_needs_release(mon_rect: RectPx, work_rect: RectPx) -> bool {
+    mon_rect.width() > 0 && mon_rect.height() > 0 && work_rect != mon_rect
+}
+
+/// Decision returned by [`WorkAreaReapplyLimiter::evaluate_attempt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkAreaReapplyDecision {
+    /// Proceed with `SPI_SETWORKAREA(..., fWinIni = 0)`.
+    Allow,
+    /// Skip because the minimum spacing since the last attempt has not elapsed yet.
+    Cooldown,
+    /// Skip because the burst attempt cap was reached (prevents infinite reapply loops).
+    RateLimited,
+}
+
+/// Pure, deterministic rollback-reapply rate limiter preventing infinite `SPI_SETWORKAREA`
+/// loops when `explorer.exe` or the OS repeatedly resets `rcWork`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkAreaReapplyLimiter {
+    pub window_start_ms: u64,
+    pub last_attempt_ms: u64,
+    pub attempts_in_window: u32,
+    pub min_interval_ms: u64,
+    pub burst_window_ms: u64,
+    pub max_attempts: u32,
+}
+
+impl Default for WorkAreaReapplyLimiter {
+    fn default() -> Self {
+        Self::new(
+            WORK_AREA_MIN_REAPPLY_INTERVAL_MS,
+            WORK_AREA_REAPPLY_BURST_WINDOW_MS,
+            WORK_AREA_MAX_REAPPLY_ATTEMPTS,
+        )
+    }
+}
+
+impl WorkAreaReapplyLimiter {
+    pub const fn new(min_interval_ms: u64, burst_window_ms: u64, max_attempts: u32) -> Self {
+        Self {
+            window_start_ms: 0,
+            last_attempt_ms: 0,
+            attempts_in_window: 0,
+            min_interval_ms,
+            burst_window_ms,
+            max_attempts,
+        }
+    }
+
+    /// Evaluates whether a rollback detected on at least one monitor (`any_monitor_shrunk`)
+    /// may trigger another `SPI_SETWORKAREA` attempt at timestamp `now_ms`.
+    /// When `any_monitor_shrunk == false`, clears the burst counter and returns `Cooldown` (no-op).
+    pub fn evaluate_attempt(
+        &mut self,
+        now_ms: u64,
+        any_monitor_shrunk: bool,
+    ) -> WorkAreaReapplyDecision {
+        if !any_monitor_shrunk {
+            self.on_verified_clean();
+            return WorkAreaReapplyDecision::Cooldown;
+        }
+        if self.last_attempt_ms != 0
+            && now_ms.saturating_sub(self.last_attempt_ms) < self.min_interval_ms
+        {
+            return WorkAreaReapplyDecision::Cooldown;
+        }
+        if self.window_start_ms == 0
+            || now_ms.saturating_sub(self.window_start_ms) >= self.burst_window_ms
+        {
+            self.window_start_ms = now_ms;
+            self.attempts_in_window = 0;
+        }
+        if self.attempts_in_window >= self.max_attempts {
+            return WorkAreaReapplyDecision::RateLimited;
+        }
+        self.attempts_in_window += 1;
+        self.last_attempt_ms = now_ms;
+        WorkAreaReapplyDecision::Allow
+    }
+
+    /// Marks that all monitors verified `rcWork == rcMonitor`, resetting the burst attempt budget.
+    pub fn on_verified_clean(&mut self) {
+        self.window_start_ms = 0;
+        self.attempts_in_window = 0;
+    }
+
+    /// Fully resets cooldown and burst state (used on startup, `WM_DISPLAYCHANGE`, `TaskbarCreated`, exit).
+    pub fn reset(&mut self) {
+        self.window_start_ms = 0;
+        self.last_attempt_ms = 0;
+        self.attempts_in_window = 0;
+    }
+}
+
+/// Pure helper computing the flicker-free target window `RECT` for an already-maximized
+/// (`IsZoomed`) window whose visible frame (`extended_frame_rect`, or `win_rect` fallback)
+/// is still clipped to the old taskbar work area after `rcWork` expanded to `monitor_rect`.
+///
+/// Preserves the window's own invisible DWM resize-border overhang (`win_rect` vs `ext_rect`)
+/// so left/top/right edges never shift inward, and returns `None` if the window already covers
+/// `monitor_rect` or is too small to be a monitor-filling maximized window.
+pub fn compute_maximized_window_target_rect(
+    monitor_rect: RectPx,
+    win_rect: RectPx,
+    extended_frame_rect: Option<RectPx>,
+) -> Option<RectPx> {
+    if monitor_rect.width() <= 0
+        || monitor_rect.height() <= 0
+        || win_rect.width() <= 0
+        || win_rect.height() <= 0
+    {
+        return None;
+    }
+
+    const COVER_TOL: i32 = 2;
+    const MAX_BORDER_INSET: i32 = 32;
+
+    let ext = extended_frame_rect
+        .filter(|r| r.width() > 0 && r.height() > 0)
+        .unwrap_or(win_rect);
+
+    if !ext.intersects(&monitor_rect) {
+        return None;
+    }
+    if ext.width() < monitor_rect.width() / 2 || ext.height() < monitor_rect.height() / 2 {
+        return None;
+    }
+
+    let already_covers = ext.left <= monitor_rect.left + COVER_TOL
+        && ext.top <= monitor_rect.top + COVER_TOL
+        && ext.right >= monitor_rect.right - COVER_TOL
+        && ext.bottom >= monitor_rect.bottom - COVER_TOL;
+    if already_covers {
+        return None;
+    }
+
+    let (inset_left, inset_top, inset_right, inset_bottom) =
+        if let Some(e) = extended_frame_rect.filter(|r| r.width() > 0 && r.height() > 0) {
+            (
+                (e.left - win_rect.left).clamp(0, MAX_BORDER_INSET),
+                (e.top - win_rect.top).clamp(0, MAX_BORDER_INSET),
+                (win_rect.right - e.right).clamp(0, MAX_BORDER_INSET),
+                (win_rect.bottom - e.bottom).clamp(0, MAX_BORDER_INSET),
+            )
+        } else {
+            let l = (monitor_rect.left - win_rect.left).clamp(0, MAX_BORDER_INSET);
+            let t = (monitor_rect.top - win_rect.top).clamp(0, MAX_BORDER_INSET);
+            let r = (win_rect.right - monitor_rect.right).clamp(0, MAX_BORDER_INSET);
+            (l, t, r, t)
+        };
+
+    let target = RectPx::new(
+        monitor_rect.left - inset_left,
+        monitor_rect.top - inset_top,
+        monitor_rect.right + inset_right,
+        monitor_rect.bottom + inset_bottom,
+    );
+
+    if target == win_rect {
+        None
+    } else {
+        Some(target)
+    }
+}
+
+/// Summary returned by [`verify_and_reapply_work_areas`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WorkAreaVerifyReport {
+    pub total_monitors: usize,
+    pub shrunk_before: usize,
+    pub updated: usize,
+    pub shrunk_after: usize,
+    pub refreshed_windows: usize,
+    pub rate_limited: bool,
+}
+
 /// Pure guard deciding whether `WM_SETTINGCHANGE` (`wParam == SPI_SETWORKAREA`) should schedule
 /// a debounced re-application of full-monitor work areas.
 pub fn should_reapply_work_area_on_setting_change(
@@ -940,12 +1130,26 @@ pub fn is_windows_autohide_enabled() -> bool {
     (state & ABS_AUTOHIDE) != 0
 }
 
+fn monitor_device_name(hmonitor: HMONITOR) -> String {
+    let mut info_ex = MONITORINFOEXW::default();
+    info_ex.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if unsafe { GetMonitorInfoW(hmonitor, &mut info_ex.monitorInfo).as_bool() } {
+        wide_slice_to_string(&info_ex.szDevice)
+    } else {
+        format!("HMONITOR(0x{:X})", hmonitor.0 as isize)
+    }
+}
+
 fn find_taskbar_rect_for_monitor(
     target_hmon: HMONITOR,
     taskbars: &[(HWND, bool)],
+    require_visible: bool,
 ) -> Option<RectPx> {
     for &(hwnd, _) in taskbars {
         if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            continue;
+        }
+        if require_visible && !unsafe { IsWindowVisible(hwnd).as_bool() } {
             continue;
         }
         let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -962,19 +1166,82 @@ fn find_taskbar_rect_for_monitor(
     None
 }
 
-fn set_monitor_work_area(rect: RectPx) -> bool {
+/// Calls `SystemParametersInfoW(SPI_SETWORKAREA, 0, &rect, flags)` for the monitor matching `rect`.
+///
+/// - `broadcast == false` passes `fWinIni = 0` (`SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)`),
+///   updating Win32k's `rcWork` for that monitor **without** broadcasting `WM_SETTINGCHANGE`
+///   to `explorer.exe` (which would otherwise immediately reset `rcWork.bottom` back to `1032`
+///   for a non-autohide `Shell_TrayWnd`).
+/// - `broadcast == true` passes `SPIF_SENDCHANGE`, used **only** when restoring docked `rcWork`
+///   on exit / panic / Ctrl+C / `WM_ENDSESSION` / emergency hotkey / `--restore`.
+fn set_monitor_work_area(rect: RectPx, broadcast: bool) -> bool {
     if rect.width() <= 0 || rect.height() <= 0 {
         return false;
     }
     let mut win_rect: RECT = rect.into();
+    let flags = if broadcast {
+        SPIF_SENDCHANGE
+    } else {
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)
+    };
     unsafe {
         SystemParametersInfoW(
             SPI_SETWORKAREA,
             0,
             Some((&mut win_rect as *mut RECT).cast::<c_void>()),
-            SPIF_SENDCHANGE,
+            flags,
         )
         .is_ok()
+    }
+}
+
+/// Lock-free, signal-safe reset of the work-area reapply rate limiter.
+pub fn reset_work_area_reapply_limiter() {
+    LAST_WORK_AREA_APPLY_TICK.store(0, Ordering::SeqCst);
+    WORK_AREA_BURST_WINDOW_START.store(0, Ordering::SeqCst);
+    WORK_AREA_BURST_ATTEMPTS.store(0, Ordering::SeqCst);
+    WORK_AREA_RATE_LIMIT_WARNED.store(false, Ordering::SeqCst);
+}
+
+fn mark_work_area_verified_clean() {
+    WORK_AREA_BURST_WINDOW_START.store(0, Ordering::SeqCst);
+    WORK_AREA_BURST_ATTEMPTS.store(0, Ordering::SeqCst);
+    WORK_AREA_RATE_LIMIT_WARNED.store(false, Ordering::SeqCst);
+}
+
+fn try_acquire_work_area_reapply_slot(now_ms: u64, any_monitor_shrunk: bool) -> WorkAreaReapplyDecision {
+    let mut limiter = WorkAreaReapplyLimiter {
+        window_start_ms: WORK_AREA_BURST_WINDOW_START.load(Ordering::SeqCst),
+        last_attempt_ms: LAST_WORK_AREA_APPLY_TICK.load(Ordering::SeqCst),
+        attempts_in_window: WORK_AREA_BURST_ATTEMPTS.load(Ordering::SeqCst),
+        min_interval_ms: WORK_AREA_MIN_REAPPLY_INTERVAL_MS,
+        burst_window_ms: WORK_AREA_REAPPLY_BURST_WINDOW_MS,
+        max_attempts: WORK_AREA_MAX_REAPPLY_ATTEMPTS,
+    };
+    let decision = limiter.evaluate_attempt(now_ms, any_monitor_shrunk);
+    WORK_AREA_BURST_WINDOW_START.store(limiter.window_start_ms, Ordering::SeqCst);
+    LAST_WORK_AREA_APPLY_TICK.store(limiter.last_attempt_ms, Ordering::SeqCst);
+    WORK_AREA_BURST_ATTEMPTS.store(limiter.attempts_in_window, Ordering::SeqCst);
+    if decision == WorkAreaReapplyDecision::Allow {
+        WORK_AREA_RATE_LIMIT_WARNED.store(false, Ordering::SeqCst);
+    }
+    decision
+}
+
+/// Posts `WM_APP_WORK_AREA_VERIFY` to the coordinator window (if alive) so it schedules a
+/// non-blocking `~250ms` verification timer after operations that may wake `explorer.exe`.
+pub fn request_work_area_verify_on_coordinator() {
+    if !is_work_area_release_active() {
+        return;
+    }
+    let raw = COORDINATOR_HWND.load(Ordering::SeqCst);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut _);
+        if !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_WORK_AREA_VERIFY, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 }
 
@@ -983,34 +1250,244 @@ pub fn any_monitor_work_area_needs_release() -> bool {
     let (monitors, count) = collect_monitor_work_areas();
     monitors[..count]
         .iter()
-        .any(|&(_, mon_rect, work_rect)| work_rect != mon_rect)
+        .any(|&(_, mon_rect, work_rect)| monitor_work_area_needs_release(mon_rect, work_rect))
+}
+
+const PROGMAN_W: &[u16] = &[b'P' as u16, b'r' as u16, b'o' as u16, b'g' as u16, b'm' as u16, b'a' as u16, b'n' as u16];
+const WORKERW_W: &[u16] = &[b'W' as u16, b'o' as u16, b'r' as u16, b'k' as u16, b'e' as u16, b'r' as u16, b'W' as u16];
+const MULTITASKING_VIEW_W: &[u16] = &[
+    b'M' as u16, b'u' as u16, b'l' as u16, b't' as u16, b'i' as u16, b't' as u16, b'a' as u16,
+    b's' as u16, b'k' as u16, b'i' as u16, b'n' as u16, b'g' as u16, b'V' as u16, b'i' as u16,
+    b'e' as u16, b'w' as u16, b'F' as u16, b'r' as u16, b'a' as u16, b'm' as u16, b'e' as u16,
+];
+const CORE_WINDOW_W: &[u16] = &[
+    b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, b's' as u16,
+    b'.' as u16, b'U' as u16, b'I' as u16, b'.' as u16, b'C' as u16, b'o' as u16, b'r' as u16,
+    b'e' as u16, b'.' as u16, b'C' as u16, b'o' as u16, b'r' as u16, b'e' as u16, b'W' as u16,
+    b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16,
+];
+
+fn is_shell_excluded_from_maximize_refresh_utf16(cls: &[u16]) -> bool {
+    cls == SHELL_TRAY_W
+        || cls == SHELL_SECONDARY_TRAY_W
+        || cls == PROGMAN_W
+        || cls == WORKERW_W
+        || cls == MULTITASKING_VIEW_W
+        || cls == CORE_WINDOW_W
+}
+
+struct MaximizedRefreshContext {
+    self_pid: u32,
+    explorer_pid: u32,
+    refreshed: usize,
+}
+
+unsafe extern "system" fn refresh_maximized_windows_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut MaximizedRefreshContext);
+    if !IsWindowVisible(hwnd).as_bool()
+        || !IsZoomed(hwnd).as_bool()
+        || IsIconic(hwnd).as_bool()
+    {
+        return BOOL(1);
+    }
+
+    let mut pid = 0u32;
+    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == ctx.self_pid {
+        return BOOL(1);
+    }
+
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        (&mut cloaked as *mut u32).cast::<c_void>(),
+        size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return BOOL(1);
+    }
+
+    let mut cls_buf = [0u16; 64];
+    let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+    if cls_len > 0 && is_shell_excluded_from_maximize_refresh_utf16(&cls_buf[..cls_len]) {
+        return BOOL(1);
+    }
+
+    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        return BOOL(1);
+    }
+    let mon_rect = RectPx::from(mi.rcMonitor);
+    let work_rect = RectPx::from(mi.rcWork);
+    if work_rect != mon_rect {
+        return BOOL(1);
+    }
+
+    let mut win_r = RECT::default();
+    if GetWindowRect(hwnd, &mut win_r).is_err() {
+        return BOOL(1);
+    }
+    let win_rect = RectPx::from(win_r);
+
+    let mut ext_r = RECT::default();
+    let ext_rect = if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        (&mut ext_r as *mut RECT).cast::<c_void>(),
+        size_of::<RECT>() as u32,
+    )
+    .is_ok()
+    {
+        Some(RectPx::from(ext_r))
+    } else {
+        None
+    };
+
+    if let Some(target) = compute_maximized_window_target_rect(mon_rect, win_rect, ext_rect) {
+        // Notify non-Explorer apps asynchronously so Chromium/Electron `ScreenWin` refreshes
+        // its cached display work area WITHOUT ever notifying `explorer.exe`.
+        if ctx.explorer_pid != 0 && pid != 0 && pid != ctx.explorer_pid {
+            let _ = SendNotifyMessageW(
+                hwnd,
+                WM_SETTINGCHANGE,
+                WPARAM(SPI_SETWORKAREA.0 as usize),
+                LPARAM(0),
+            );
+        }
+        // Async reposition preserves WS_MAXIMIZE without unmaximizing/flashing or blocking AuraBar.
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            target.left,
+            target.top,
+            target.width(),
+            target.height(),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+        ctx.refreshed += 1;
+    }
+
+    BOOL(1)
+}
+
+/// Flicker-free expansion of already-maximized (`IsZoomed`) windows whose visible frame is still
+/// clipped to the old taskbar work area after `SPI_SETWORKAREA(..., fWinIni = 0)` freed full
+/// monitor bounds. Never sends `WM_SETTINGCHANGE` to `explorer.exe` and never blocks on hung apps.
+pub fn refresh_maximized_windows_for_full_work_area() -> usize {
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let explorer_pid = primary_taskbar_hwnd()
+        .map(|tray| {
+            let mut pid = 0u32;
+            unsafe {
+                let _ = GetWindowThreadProcessId(tray, Some(&mut pid));
+            }
+            pid
+        })
+        .unwrap_or(0);
+
+    let mut ctx = MaximizedRefreshContext {
+        self_pid,
+        explorer_pid,
+        refreshed: 0,
+    };
+    let ptr = (&mut ctx as *mut MaximizedRefreshContext) as isize;
+    unsafe {
+        let _ = EnumWindows(Some(refresh_maximized_windows_enum_proc), LPARAM(ptr));
+    }
+    if ctx.refreshed > 0 {
+        debug!(
+            refreshed = ctx.refreshed,
+            "Expanded already-maximized windows to full monitor work area without flashing"
+        );
+    }
+    ctx.refreshed
+}
+
+/// Logs actual `GetMonitorInfoW().rcMonitor` and `rcWork` for every connected display and
+/// returns `(total_monitors, shrunk_monitors)`.
+fn log_current_monitor_work_areas(phase: &str, use_info_level: bool) -> (usize, usize) {
+    let (monitors, count) = collect_monitor_work_areas();
+    let mut shrunk = 0usize;
+    for &(hmon, mon_rect, work_rect) in &monitors[..count] {
+        let needs_release = monitor_work_area_needs_release(mon_rect, work_rect);
+        if needs_release {
+            shrunk += 1;
+        }
+        let device = monitor_device_name(hmon);
+        if use_info_level {
+            info!(
+                phase,
+                monitor = %device,
+                hmonitor = format_args!("0x{:X}", hmon.0 as isize),
+                rcMonitor = ?mon_rect,
+                rcWork = ?work_rect,
+                full = !needs_release,
+                "Monitor work area status"
+            );
+        } else {
+            debug!(
+                phase,
+                monitor = %device,
+                hmonitor = format_args!("0x{:X}", hmon.0 as isize),
+                rcMonitor = ?mon_rect,
+                rcWork = ?work_rect,
+                full = !needs_release,
+                "Monitor work area status"
+            );
+        }
+    }
+    (count, shrunk)
 }
 
 /// Saves each monitor's original `rcWork` once and expands its work area to full `rcMonitor`
-/// using `SystemParametersInfoW(SPI_SETWORKAREA, ..., SPIF_SENDCHANGE)` — without enabling
-/// `ABS_AUTOHIDE`, so `Shell_TrayWnd` and its `DesktopWindowContentBridge` stay permanently live.
+/// using `SystemParametersInfoW(SPI_SETWORKAREA, 0, &full_rect, 0)` (explicitly **without**
+/// `SPIF_SENDCHANGE`, so `explorer.exe` does not roll `rcWork.bottom` back to `1032` and
+/// `ABS_AUTOHIDE` is never enabled).
 ///
-/// Returns the number of monitors whose work area was updated.
-fn apply_full_monitor_work_areas(respect_cooldown: bool) -> usize {
+/// Returns `(monitors_updated, rate_limited)`.
+fn apply_full_monitor_work_areas(respect_limiter: bool) -> (usize, bool) {
     let Some(_guard) = WorkAreaApplyGuard::enter() else {
-        return 0;
+        return (0, false);
     };
 
-    if respect_cooldown {
+    let (monitors, mon_count) = collect_monitor_work_areas();
+    let any_shrunk = monitors[..mon_count]
+        .iter()
+        .any(|&(_, mon_rect, cur_work)| monitor_work_area_needs_release(mon_rect, cur_work));
+
+    if respect_limiter {
         let now = unsafe { GetTickCount64() };
-        let prev = LAST_WORK_AREA_APPLY_TICK.load(Ordering::SeqCst);
-        if prev != 0 && now.saturating_sub(prev) < WORK_AREA_REAPPLY_COOLDOWN_MS {
-            return 0;
+        match try_acquire_work_area_reapply_slot(now, any_shrunk) {
+            WorkAreaReapplyDecision::Allow => {}
+            WorkAreaReapplyDecision::Cooldown => return (0, false),
+            WorkAreaReapplyDecision::RateLimited => {
+                if !WORK_AREA_RATE_LIMIT_WARNED.swap(true, Ordering::SeqCst) {
+                    warn!(
+                        max_attempts = WORK_AREA_MAX_REAPPLY_ATTEMPTS,
+                        window_ms = WORK_AREA_REAPPLY_BURST_WINDOW_MS,
+                        "Work area rollback reapply rate-limited to prevent infinite loop"
+                    );
+                }
+                return (0, true);
+            }
         }
+    } else if any_shrunk {
+        LAST_WORK_AREA_APPLY_TICK.store(unsafe { GetTickCount64() }, Ordering::SeqCst);
     }
 
-    let (monitors, mon_count) = collect_monitor_work_areas();
     let (taskbars, tb_count) = collect_native_taskbars();
     let autohide = is_windows_autohide_enabled();
 
     let mut changed = 0usize;
     for &(hmon, mon_rect, cur_work) in &monitors[..mon_count] {
-        let tb_rect = find_taskbar_rect_for_monitor(hmon, &taskbars[..tb_count]);
+        let tb_rect = find_taskbar_rect_for_monitor(hmon, &taskbars[..tb_count], false);
         let orig_work = if cur_work == mon_rect && !autohide {
             compute_default_work_area_for_monitor(mon_rect, tb_rect, false)
         } else {
@@ -1022,39 +1499,97 @@ fn apply_full_monitor_work_areas(respect_cooldown: bool) -> usize {
             orig_work_rect: orig_work,
         });
 
-        if cur_work != mon_rect && set_monitor_work_area(mon_rect) {
+        if monitor_work_area_needs_release(mon_rect, cur_work)
+            && set_monitor_work_area(mon_rect, false)
+        {
             changed += 1;
             debug!(
-                hmonitor = hmon.0 as isize,
+                hmonitor = format_args!("0x{:X}", hmon.0 as isize),
                 prev_work = ?cur_work,
                 new_work = ?mon_rect,
-                "Released monitor work area via SPI_SETWORKAREA"
+                "Released monitor work area via SPI_SETWORKAREA (fWinIni=0)"
             );
         }
     }
 
-    if changed > 0 {
-        LAST_WORK_AREA_APPLY_TICK.store(unsafe { GetTickCount64() }, Ordering::SeqCst);
-    }
-    changed
+    (changed, false)
 }
 
-/// Re-applies full-monitor `SPI_SETWORKAREA` if `explorer.exe` shrank any monitor's `rcWork`
-/// back while AuraBar is running (`WM_SETTINGCHANGE`, `WM_DISPLAYCHANGE`, `TaskbarCreated`).
-/// Returns the number of monitors updated.
-pub fn reapply_full_monitor_work_areas_if_needed() -> usize {
+/// Checks actual `GetMonitorInfoW().rcWork` for all monitors, logs diagnostics, and re-applies
+/// `SPI_SETWORKAREA` with `fWinIni = 0` (guarded against infinite loops) if `explorer.exe`
+/// rolled any monitor back. Also refreshes already-maximized windows when work area expands.
+pub fn verify_and_reapply_work_areas(reason: &str) -> WorkAreaVerifyReport {
     if !is_work_area_release_active() {
-        return 0;
+        return WorkAreaVerifyReport::default();
     }
-    apply_full_monitor_work_areas(true)
+
+    let is_startup = reason == "startup_verify";
+    let (total_monitors, shrunk_before) = log_current_monitor_work_areas(reason, is_startup);
+    if shrunk_before == 0 {
+        mark_work_area_verified_clean();
+        return WorkAreaVerifyReport {
+            total_monitors,
+            shrunk_before: 0,
+            updated: 0,
+            shrunk_after: 0,
+            refreshed_windows: 0,
+            rate_limited: false,
+        };
+    }
+
+    if !is_startup {
+        let _ = log_current_monitor_work_areas(reason, true);
+    }
+
+    let (updated, rate_limited) = apply_full_monitor_work_areas(true);
+    let (_, shrunk_after) = if updated > 0 {
+        log_current_monitor_work_areas("post_reapply", true)
+    } else {
+        (total_monitors, shrunk_before)
+    };
+
+    if updated > 0 && shrunk_after > 0 {
+        warn!(
+            reason,
+            updated,
+            shrunk_after,
+            "SPI_SETWORKAREA(fWinIni=0) did not stick for all monitors — OS/Explorer kept rcWork shrunk"
+        );
+    } else if shrunk_after == 0 {
+        mark_work_area_verified_clean();
+    }
+
+    let refreshed_windows = if updated > 0 && shrunk_after < shrunk_before {
+        refresh_maximized_windows_for_full_work_area()
+    } else {
+        0
+    };
+
+    WorkAreaVerifyReport {
+        total_monitors,
+        shrunk_before,
+        updated,
+        shrunk_after,
+        refreshed_windows,
+        rate_limited,
+    }
+}
+
+/// Re-applies full-monitor `SPI_SETWORKAREA` (`fWinIni = 0`) if `explorer.exe` shrank any
+/// monitor's `rcWork` back while AuraBar is running (`WM_SETTINGCHANGE`, `WM_DISPLAYCHANGE`,
+/// `TaskbarCreated`). Returns the number of monitors updated.
+pub fn reapply_full_monitor_work_areas_if_needed() -> usize {
+    verify_and_reapply_work_areas("reapply").updated
 }
 
 /// Allocation-free, panic/signal-safe restoration of every monitor's `rcWork`.
 /// Uses the exact saved `orig_work_rect` when available; when `recompute_for_unsaved` is `true`
 /// (e.g. `--restore` or after a monitor resolution change), recomputes standard docked `rcWork`
-/// by subtracting each monitor's native taskbar rect and broadcasts `SPIF_SENDCHANGE`.
-fn restore_work_areas(recompute_for_unsaved: bool) {
+/// from the actual visible `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` rect and broadcasts
+/// `SPIF_SENDCHANGE` so Windows and maximized windows immediately restore the taskbar margin.
+fn restore_work_areas(recompute_for_unsaved: bool, force_broadcast: bool) {
     let _guard = WorkAreaApplyGuard::enter();
+    reset_work_area_reapply_limiter();
 
     let (monitors, mon_count) = collect_monitor_work_areas();
     let (taskbars, tb_count) = collect_native_taskbars();
@@ -1073,14 +1608,14 @@ fn restore_work_areas(recompute_for_unsaved: bool) {
         let target_work = if let Some(s) = saved_match {
             s.orig_work_rect
         } else if recompute_for_unsaved {
-            let tb_rect = find_taskbar_rect_for_monitor(hmon, &taskbars[..tb_count]);
+            let tb_rect = find_taskbar_rect_for_monitor(hmon, &taskbars[..tb_count], true);
             compute_default_work_area_for_monitor(mon_rect, tb_rect, autohide)
         } else {
             continue;
         };
 
-        if cur_work != target_work {
-            let _ = set_monitor_work_area(target_work);
+        if cur_work != target_work || force_broadcast {
+            let _ = set_monitor_work_area(target_work, true);
         }
     }
 }
@@ -1295,11 +1830,11 @@ fn suppress_native_taskbar_hwnd(hwnd: HWND, is_primary: bool) {
         if is_primary {
             // Keep primary Shell_TrayWnd `IsWindowVisible == true` so its Windows 11 XAML
             // UIA tree stays permanently alive (25+ descendants) while 100% invisible (alpha=0)
-            // and click-through (WS_EX_TRANSPARENT). Never call SW_HIDE on Shell_TrayWnd.
+            // and click-through (WS_EX_TRANSPARENT). Never call SW_HIDE or SWP_FRAMECHANGED on Shell_TrayWnd.
             if alpha_ok && !IsWindowVisible(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
-        } else {
+        } else if IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
@@ -1388,6 +1923,7 @@ pub fn handle_native_taskbar_win_event(hwnd: HWND) -> bool {
 
 fn hide_native_taskbar(release_work_area: bool) {
     RELEASE_WORK_AREA.store(release_work_area, Ordering::SeqCst);
+    reset_work_area_reapply_limiter();
 
     // Mark hidden BEFORE mutating styles/work-area so even a mid-loop panic restores everything.
     TASKBAR_HIDDEN.store(true, Ordering::SeqCst);
@@ -1397,19 +1933,35 @@ fn hide_native_taskbar(release_work_area: bool) {
         suppress_native_taskbar_hwnd(hwnd, is_primary);
     }
 
-    // Release full-monitor work area via SPI_SETWORKAREA instead of ABS_AUTOHIDE so
-    // Shell_TrayWnd remains in its normal docked rect and DesktopWindowContentBridge stays vis=true.
-    let work_areas_released = if release_work_area {
-        apply_full_monitor_work_areas(false)
+    // Release full-monitor work area via SPI_SETWORKAREA (fWinIni = 0, NO SPIF_SENDCHANGE)
+    // instead of ABS_AUTOHIDE so Shell_TrayWnd stays in its docked rect, DesktopWindowContentBridge
+    // stays vis=true, and explorer.exe is not provoked into resetting rcWork.bottom back to 1032.
+    let (work_areas_released, refreshed_windows) = if release_work_area {
+        let (released, _) = apply_full_monitor_work_areas(false);
+        let (_, shrunk_after) = log_current_monitor_work_areas("startup", true);
+        if shrunk_after > 0 {
+            warn!(
+                released,
+                shrunk_after,
+                "Startup SPI_SETWORKAREA(fWinIni=0) left shrunk monitor(s); deferred verify timer will re-check"
+            );
+        }
+        let refreshed = if released > 0 {
+            refresh_maximized_windows_for_full_work_area()
+        } else {
+            0
+        };
+        (released, refreshed)
     } else {
-        0
+        (0, 0)
     };
 
     info!(
         count,
         release_work_area,
         work_areas_released,
-        "Suppressed native Windows taskbars (primary visible+alpha0+click-through; SPI_SETWORKAREA without ABS_AUTOHIDE)"
+        refreshed_windows,
+        "Suppressed native Windows taskbars (primary visible+alpha0+click-through; SPI_SETWORKAREA fWinIni=0 without ABS_AUTOHIDE)"
     );
 }
 
@@ -2080,6 +2632,7 @@ pub fn sleep_shell_tray_after_overflow_wake() {
             if let Some(tray) = primary_taskbar_hwnd() {
                 suppress_native_taskbar_hwnd(tray, true);
             }
+            request_work_area_verify_on_coordinator();
         }
         return;
     }
@@ -2104,6 +2657,7 @@ pub fn sleep_shell_tray_after_overflow_wake() {
         suppress_native_taskbar_hwnd(tray, true);
         SHELL_TRAY_ORIG_HAD_LAYERED_ATTRS.store(false, Ordering::SeqCst);
         SHELL_TRAY_WAKE_ACTIVE.store(false, Ordering::SeqCst);
+        request_work_area_verify_on_coordinator();
         debug!(
             hwnd = format_args!("0x{:X}", tray.0 as isize),
             "Re-suppressed Shell_TrayWnd (visible=true, alpha=0, click-through) after overflow wake"
@@ -2134,7 +2688,12 @@ pub fn rehide_native_taskbar_if_active() {
     }
 
     if RELEASE_WORK_AREA.load(Ordering::SeqCst) {
-        let _ = apply_full_monitor_work_areas(false);
+        reset_work_area_reapply_limiter();
+        let (released, _) = apply_full_monitor_work_areas(false);
+        let _ = log_current_monitor_work_areas("rehide", released > 0);
+        if released > 0 {
+            let _ = refresh_maximized_windows_for_full_work_area();
+        }
     }
 }
 
@@ -2203,6 +2762,7 @@ fn restore_native_taskbars_inner(
     restore_work_area: bool,
     recompute_work_area_if_unsaved: bool,
     force_strip_untracked: bool,
+    force_work_area_broadcast: bool,
 ) {
     NATIVE_TRAY_PROBE_DEPTH.store(0, Ordering::SeqCst);
     SHELL_TRAY_HIT_TEST_ACTIVE.store(false, Ordering::SeqCst);
@@ -2253,7 +2813,7 @@ fn restore_native_taskbars_inner(
     PRIMARY_TASKBAR_HWND.store(0, Ordering::SeqCst);
 
     if restore_work_area {
-        restore_work_areas(recompute_work_area_if_unsaved);
+        restore_work_areas(recompute_work_area_if_unsaved, force_work_area_broadcast);
     } else {
         SAVED_WORK_AREAS.clear_all();
     }
@@ -2267,7 +2827,7 @@ pub fn restore_native_taskbar_emergency() {
     restore_and_hide_overflow_donor(None, true);
     if TASKBAR_HIDDEN.swap(false, Ordering::SeqCst) {
         let was_releasing = RELEASE_WORK_AREA.swap(false, Ordering::SeqCst);
-        restore_native_taskbars_inner(was_releasing, was_releasing, true);
+        restore_native_taskbars_inner(was_releasing, was_releasing, true, was_releasing);
     } else if SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst) {
         hide_woke_xaml_bridge_if_any();
         if let Some(tray) = primary_taskbar_hwnd() {
@@ -2288,7 +2848,7 @@ pub fn restore_native_taskbar_force() {
     SHELL_TRAY_HIT_TEST_ACTIVE.store(false, Ordering::SeqCst);
     TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
     RELEASE_WORK_AREA.store(false, Ordering::SeqCst);
-    restore_native_taskbars_inner(true, true, true);
+    restore_native_taskbars_inner(true, true, true, true);
 }
 
 /// RAII guard that restores the native Windows taskbar on drop.
@@ -2647,5 +3207,212 @@ mod tests {
         assert!(!should_reapply_work_area_on_setting_change(true, true, spi, true));
         assert!(!should_reapply_work_area_on_setting_change(true, false, spi + 1, true));
         assert!(!should_reapply_work_area_on_setting_change(true, false, spi, false));
+    }
+
+    #[test]
+    fn rollback_detector_and_reapply_loop_protection() {
+        let primary_mon = RectPx::new(0, 0, 1920, 1080);
+        let primary_shrunk = RectPx::new(0, 0, 1920, 1032);
+        let secondary_mon = RectPx::new(-1920, 0, 0, 1080);
+        let secondary_shrunk = RectPx::new(-1920, 0, 0, 1032);
+
+        // Rollback detection checks rcWork != rcMonitor on both primary and negative-origin monitors.
+        assert!(monitor_work_area_needs_release(primary_mon, primary_shrunk));
+        assert!(!monitor_work_area_needs_release(primary_mon, primary_mon));
+        assert!(monitor_work_area_needs_release(
+            secondary_mon,
+            secondary_shrunk
+        ));
+        assert!(!monitor_work_area_needs_release(
+            secondary_mon,
+            secondary_mon
+        ));
+        assert!(!monitor_work_area_needs_release(
+            RectPx::default(),
+            primary_shrunk
+        ));
+
+        // Rate limiter allows up to `max_attempts` spaced by `min_interval_ms`, then stops infinite loops.
+        let mut limiter = WorkAreaReapplyLimiter::new(120, 5_000, 3);
+
+        // No shrunk monitor -> no-op (Cooldown), does not consume budget.
+        assert_eq!(
+            limiter.evaluate_attempt(1_000, false),
+            WorkAreaReapplyDecision::Cooldown
+        );
+        assert_eq!(limiter.attempts_in_window, 0);
+
+        // Attempt 1 allowed.
+        assert_eq!(
+            limiter.evaluate_attempt(1_000, true),
+            WorkAreaReapplyDecision::Allow
+        );
+        // Too soon (< 120ms) -> Cooldown without consuming attempt budget.
+        assert_eq!(
+            limiter.evaluate_attempt(1_050, true),
+            WorkAreaReapplyDecision::Cooldown
+        );
+        assert_eq!(limiter.attempts_in_window, 1);
+
+        // Debounced 250ms retry (>= 120ms) -> Attempt 2 allowed.
+        assert_eq!(
+            limiter.evaluate_attempt(1_250, true),
+            WorkAreaReapplyDecision::Allow
+        );
+        // Attempt 3 allowed.
+        assert_eq!(
+            limiter.evaluate_attempt(1_500, true),
+            WorkAreaReapplyDecision::Allow
+        );
+        // Attempt 4 within burst window -> RateLimited (breaks infinite loop).
+        assert_eq!(
+            limiter.evaluate_attempt(1_750, true),
+            WorkAreaReapplyDecision::RateLimited
+        );
+        assert_eq!(
+            limiter.evaluate_attempt(3_000, true),
+            WorkAreaReapplyDecision::RateLimited
+        );
+
+        // Once the burst window (5_000ms from 1_000 -> 6_000ms) expires, budget resets.
+        assert_eq!(
+            limiter.evaluate_attempt(6_000, true),
+            WorkAreaReapplyDecision::Allow
+        );
+        assert_eq!(limiter.attempts_in_window, 1);
+
+        // Clean verification resets the burst counter immediately.
+        limiter.on_verified_clean();
+        assert_eq!(limiter.attempts_in_window, 0);
+        assert_eq!(
+            limiter.evaluate_attempt(6_250, true),
+            WorkAreaReapplyDecision::Allow
+        );
+
+        // Explicit reset clears both cooldown and burst state (e.g. WM_DISPLAYCHANGE / TaskbarCreated).
+        limiter.reset();
+        assert_eq!(
+            limiter.evaluate_attempt(6_260, true),
+            WorkAreaReapplyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn restore_work_area_calculation_primary_and_negative_secondary_monitors() {
+        // Primary monitor (0, 0) -> (1920, 1080) with bottom 48px Shell_TrayWnd.
+        let mon_primary = RectPx::new(0, 0, 1920, 1080);
+        let tb_primary = RectPx::new(0, 1032, 1920, 1080);
+        assert_eq!(
+            compute_default_work_area_for_monitor(mon_primary, Some(tb_primary), false),
+            RectPx::new(0, 0, 1920, 1032)
+        );
+
+        // Secondary monitor to the LEFT with negative X coordinates: (-1920, 0) -> (0, 1080).
+        let mon_left = RectPx::new(-1920, 0, 0, 1080);
+        let tb_left_bottom = RectPx::new(-1920, 1032, 0, 1080);
+        assert_eq!(
+            compute_default_work_area_for_monitor(mon_left, Some(tb_left_bottom), false),
+            RectPx::new(-1920, 0, 0, 1032)
+        );
+
+        // Secondary monitor with BOTH negative X and negative Y offset: (-1920, -200) -> (0, 880).
+        let mon_neg_xy = RectPx::new(-1920, -200, 0, 880);
+        let tb_neg_xy_bottom = RectPx::new(-1920, 832, 0, 880);
+        assert_eq!(
+            compute_default_work_area_for_monitor(mon_neg_xy, Some(tb_neg_xy_bottom), false),
+            RectPx::new(-1920, -200, 0, 832)
+        );
+
+        // Secondary monitor ABOVE primary: (0, -1080) -> (1920, 0).
+        let mon_above = RectPx::new(0, -1080, 1920, 0);
+        let tb_above_bottom = RectPx::new(0, -48, 1920, 0);
+        assert_eq!(
+            compute_default_work_area_for_monitor(mon_above, Some(tb_above_bottom), false),
+            RectPx::new(0, -1080, 1920, -48)
+        );
+
+        // Secondary monitor to the RIGHT: (1920, 0) -> (3840, 1080).
+        let mon_right = RectPx::new(1920, 0, 3840, 1080);
+        let tb_right_bottom = RectPx::new(1920, 1032, 3840, 1080);
+        assert_eq!(
+            compute_default_work_area_for_monitor(mon_right, Some(tb_right_bottom), false),
+            RectPx::new(1920, 0, 3840, 1032)
+        );
+
+        // Top-docked taskbar on negative-X secondary monitor.
+        assert_eq!(
+            compute_default_work_area_for_monitor(
+                mon_left,
+                Some(RectPx::new(-1920, 0, 0, 48)),
+                false
+            ),
+            RectPx::new(-1920, 48, 0, 1080)
+        );
+
+        // Secondary monitor with no visible Shell_SecondaryTrayWnd (taskbar disabled on secondary).
+        assert_eq!(
+            compute_default_work_area_for_monitor(mon_left, None, false),
+            mon_left
+        );
+        // Taskbar belonging to primary monitor must not shrink negative-X secondary monitor.
+        assert_eq!(
+            compute_default_work_area_for_monitor(mon_left, Some(tb_primary), false),
+            mon_left
+        );
+        // Auto-hide enabled keeps full monitor bounds on secondary monitor too.
+        assert_eq!(
+            compute_default_work_area_for_monitor(mon_left, Some(tb_left_bottom), true),
+            mon_left
+        );
+    }
+
+    #[test]
+    fn maximized_window_target_rect_preserves_dwm_frame_overhang() {
+        // Primary 1920x1080: Chrome/VS Code maximized at old 1032 work area with 8px DWM frame.
+        let mon1 = RectPx::new(0, 0, 1920, 1080);
+        let win1 = RectPx::new(-8, -8, 1928, 1040);
+        let ext1 = RectPx::new(0, 0, 1920, 1032);
+        assert_eq!(
+            compute_maximized_window_target_rect(mon1, win1, Some(ext1)),
+            Some(RectPx::new(-8, -8, 1928, 1088))
+        );
+
+        // Secondary (-1920, 0, 0, 1080): maximized window with 8px DWM frame.
+        let mon2 = RectPx::new(-1920, 0, 0, 1080);
+        let win2 = RectPx::new(-1928, -8, 8, 1040);
+        let ext2 = RectPx::new(-1920, 0, 0, 1032);
+        assert_eq!(
+            compute_maximized_window_target_rect(mon2, win2, Some(ext2)),
+            Some(RectPx::new(-1928, -8, 8, 1088))
+        );
+
+        // Borderless maximized window (zero DWM overhang).
+        let borderless = RectPx::new(0, 0, 1920, 1032);
+        assert_eq!(
+            compute_maximized_window_target_rect(mon1, borderless, Some(borderless)),
+            Some(mon1)
+        );
+
+        // Already covering full 1920x1080 -> None (no redundant SetWindowPos).
+        assert_eq!(
+            compute_maximized_window_target_rect(mon1, RectPx::new(-8, -8, 1928, 1088), Some(mon1)),
+            None
+        );
+
+        // Fallback when DWMWA_EXTENDED_FRAME_BOUNDS is unavailable.
+        assert_eq!(
+            compute_maximized_window_target_rect(mon1, win1, None),
+            Some(RectPx::new(-8, -8, 1928, 1088))
+        );
+
+        // Small non-filling window -> None.
+        assert_eq!(
+            compute_maximized_window_target_rect(
+                mon1,
+                RectPx::new(100, 100, 800, 600),
+                Some(RectPx::new(100, 100, 800, 600))
+            ),
+            None
+        );
     }
 }

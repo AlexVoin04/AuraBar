@@ -37,7 +37,9 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_N, VK_S, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowRect, KillTimer, PostMessageW, SetCursorPos,
@@ -2227,6 +2229,20 @@ impl TaskbarManager {
         }
         self.sync_active_overlay_highlights();
         self.sync_layout_poll_timer();
+    }
+
+    /// Refreshes each monitor's cached `work_area` (`rcWork`) from live `GetMonitorInfoW`.
+    pub fn refresh_monitor_work_areas(&mut self) {
+        for tb in &mut self.monitors {
+            let hmon = HMONITOR(tb.monitor.hmonitor_raw as *mut _);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(hmon, &mut info).as_bool() } {
+                tb.monitor.work_area = RectPx::from(info.rcWork);
+            }
+        }
     }
 
     pub fn evaluate_occlusions(&mut self) {

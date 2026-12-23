@@ -82,6 +82,10 @@ pub const WM_APP_LAUNCHER_VISIBILITY: u32 = WM_APP + 7;
 /// Posted by background CoreAudio / NetworkListManager COM callbacks to the UI coordinator.
 pub const WM_APP_TRAY_EVENT: u32 = WM_APP + 8;
 
+/// Posted by `failsafe` (e.g. after waking/sleeping `Shell_TrayWnd`) to schedule a non-blocking
+/// work-area verification timer on the coordinator window.
+pub const WM_APP_WORK_AREA_VERIFY: u32 = WM_APP + 9;
+
 /// `WM_APP_TRAY_EVENT` payload: default endpoint volume level or mute state changed.
 pub const TRAY_EVENT_VOLUME_CHANGED: usize = 1;
 
