@@ -23,7 +23,7 @@ use crate::shyness::trigger::drain_trigger_events;
 use crate::taskbar::segment::drain_segment_events;
 use crate::taskbar::window_tracker::WindowTracker;
 use crate::taskbar::{
-    show_fluent_popup_menu, PendingPopupMenu, TaskbarManager, TIMER_CLOCK,
+    show_fluent_popup_menu, show_overflow_grid_popup, PendingPopup, TaskbarManager, TIMER_CLOCK,
     TIMER_KEYBOARD_LAYOUT_POLL, TIMER_LAYOUT_SWITCH_VERIFY, TIMER_OCCLUSION_DEBOUNCE,
     TIMER_OVERFLOW_VERIFY, TIMER_OVERFLOW_WAKE_GUARD, TIMER_OVERLAY_REPOSITION_VERIFY,
     TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_TOOLTIP,
@@ -233,22 +233,28 @@ fn rebuild_for_display_or_power(hwnd: HWND, state: &mut CoordinatorState, rehide
     st.taskbar_manager.handle_display_or_power_reset();
 }
 
-unsafe fn present_popup_menu_outside_borrow(
+unsafe fn present_popup_outside_borrow(
     hwnd: HWND,
     cell: &RefCell<CoordinatorState>,
-    menu: PendingPopupMenu,
+    popup: PendingPopup,
 ) -> bool {
-    // RefCell borrow is strictly dropped across the popup menu's modal loop.
-    let chosen = show_fluent_popup_menu(&menu);
+    let hmon = popup.hmonitor_raw();
+    let is_overflow = popup.is_overflow();
+    // RefCell borrow is strictly dropped across the popup's modal loop.
+    let chosen = match &popup {
+        PendingPopup::Menu(m) | PendingPopup::OverflowList(m) => show_fluent_popup_menu(m),
+        PendingPopup::OverflowGrid(g) => show_overflow_grid_popup(g),
+    };
     let mut should_exit = false;
     if let Ok(mut state) = cell.try_borrow_mut() {
         state.popup_menu_open = false;
-        state
-            .taskbar_manager
-            .set_monitor_lock(menu.hmonitor_raw, false);
-        state
-            .taskbar_manager
-            .refresh_pointer_presence(menu.hmonitor_raw);
+        if is_overflow {
+            state
+                .taskbar_manager
+                .set_fallback_overflow_active(hmon, false);
+        }
+        state.taskbar_manager.set_monitor_lock(hmon, false);
+        state.taskbar_manager.refresh_pointer_presence(hmon);
         if let Some(cmd) = chosen {
             let st = &mut *state;
             should_exit = st.taskbar_manager.execute_menu_command(
@@ -256,6 +262,8 @@ unsafe fn present_popup_menu_outside_borrow(
                 &st.config_path,
                 st.window_tracker.windows(),
             );
+        } else if is_overflow {
+            state.taskbar_manager.mark_fallback_overflow_closed(hmon);
         }
     }
     if should_exit {
@@ -525,16 +533,22 @@ unsafe extern "system" fn coordinator_wnd_proc(
             let events = drain_segment_events();
             if let Some(cell) = ptr.as_ref() {
                 for ev in events {
-                    let pending_menu: Option<PendingPopupMenu> = {
+                    let pending_popup: Option<PendingPopup> = {
                         match cell.try_borrow_mut() {
                             Ok(mut state) => {
-                                let menu = state.taskbar_manager.handle_segment_event(ev);
+                                let popup = state.taskbar_manager.handle_segment_event(ev);
                                 if state.popup_menu_open {
                                     None
-                                } else if let Some(m) = menu {
+                                } else if let Some(p) = popup {
+                                    let hmon = p.hmonitor_raw();
                                     state.popup_menu_open = true;
-                                    state.taskbar_manager.set_monitor_lock(m.hmonitor_raw, true);
-                                    Some(m)
+                                    state.taskbar_manager.set_monitor_lock(hmon, true);
+                                    if p.is_overflow() {
+                                        state
+                                            .taskbar_manager
+                                            .set_fallback_overflow_active(hmon, true);
+                                    }
+                                    Some(p)
                                 } else {
                                     None
                                 }
@@ -543,8 +557,8 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         }
                     };
 
-                    if let Some(menu) = pending_menu {
-                        if present_popup_menu_outside_borrow(hwnd, cell, menu) {
+                    if let Some(popup) = pending_popup {
+                        if present_popup_outside_borrow(hwnd, cell, popup) {
                             break;
                         }
                     }
@@ -555,7 +569,7 @@ unsafe extern "system" fn coordinator_wnd_proc(
         WM_TIMER => {
             let timer_id = wparam.0;
             if let Some(cell) = ptr.as_ref() {
-                let pending_menu = {
+                let pending_popup = {
                     if let Ok(mut state) = cell.try_borrow_mut() {
                         if timer_id == TIMER_OCCLUSION_DEBOUNCE {
                             let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION_DEBOUNCE);
@@ -564,14 +578,20 @@ unsafe extern "system" fn coordinator_wnd_proc(
                             None
                         } else {
                             let st = &mut *state;
-                            let (_, menu) =
+                            let (_, popup) =
                                 st.taskbar_manager.handle_timer(timer_id, st.window_tracker.windows());
                             if state.popup_menu_open {
                                 None
-                            } else if let Some(m) = menu {
+                            } else if let Some(p) = popup {
+                                let hmon = p.hmonitor_raw();
                                 state.popup_menu_open = true;
-                                state.taskbar_manager.set_monitor_lock(m.hmonitor_raw, true);
-                                Some(m)
+                                state.taskbar_manager.set_monitor_lock(hmon, true);
+                                if p.is_overflow() {
+                                    state
+                                        .taskbar_manager
+                                        .set_fallback_overflow_active(hmon, true);
+                                }
+                                Some(p)
                             } else {
                                 None
                             }
@@ -580,8 +600,8 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         None
                     }
                 };
-                if let Some(menu) = pending_menu {
-                    let _ = present_popup_menu_outside_borrow(hwnd, cell, menu);
+                if let Some(popup) = pending_popup {
+                    let _ = present_popup_outside_borrow(hwnd, cell, popup);
                 }
             }
             LRESULT(0)

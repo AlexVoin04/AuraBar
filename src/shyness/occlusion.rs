@@ -61,6 +61,7 @@ const IGNORED_OCCLUSION_CLASSES: &[&str] = &[
     "AuraBarCoordinatorWindow",
     "AuraBarEdgeTriggerWindow",
     "AuraBarPopupMenuWindow",
+    "AuraBarOverflowPopupWindow",
     "AuraBarTooltipWindow",
     "ControlCenterWindow",
     "TopLevelWindowForOverflowXamlIsland",

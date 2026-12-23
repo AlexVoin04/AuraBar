@@ -44,7 +44,7 @@ const PAD_X_DIP: f32 = 10.0;
 const PAD_Y_DIP: f32 = 6.0;
 const FONT_SIZE_DIP: f32 = 12.0;
 const LINE_HEIGHT_DIP: f32 = 17.0;
-const MAX_WIDTH_DIP: f32 = 280.0;
+const MAX_WIDTH_DIP: f32 = 360.0;
 const GAP_ABOVE_BAR_DIP: f32 = 8.0;
 const MONITOR_MARGIN_DIP: f32 = 6.0;
 

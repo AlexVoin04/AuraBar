@@ -320,6 +320,14 @@ impl Default for ShynessConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverflowStyle {
+    #[default]
+    Grid,
+    List,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrayConfig {
@@ -333,6 +341,10 @@ pub struct TrayConfig {
     pub clock_show_seconds: bool,
     pub volume_wheel_step: f32,
     pub padding: SizePreset,
+    #[serde(default)]
+    pub overflow_style: OverflowStyle,
+    #[serde(default)]
+    pub overflow_ignore: Vec<String>,
 }
 
 impl Default for TrayConfig {
@@ -348,6 +360,8 @@ impl Default for TrayConfig {
             clock_show_seconds: false,
             volume_wheel_step: 0.02,
             padding: SizePreset::M,
+            overflow_style: OverflowStyle::Grid,
+            overflow_ignore: Vec::new(),
         }
     }
 }
@@ -558,6 +572,18 @@ enabled = true
         assert!(partial_tray.tray.clock_show_seconds);
         assert!((partial_tray.tray.volume_wheel_step - 0.05).abs() < 1e-6);
         assert_eq!(partial_tray.tray.padding, SizePreset::S);
+        assert_eq!(partial_tray.tray.overflow_style, OverflowStyle::Grid);
+        assert!(partial_tray.tray.overflow_ignore.is_empty());
+
+        let custom_overflow = AuraConfig::load_from_str(
+            "[tray]\noverflow_style = \"list\"\noverflow_ignore = [\"Foo\", \"Bar\"]\n",
+        )
+        .expect("parse custom tray overflow config");
+        assert_eq!(custom_overflow.tray.overflow_style, OverflowStyle::List);
+        assert_eq!(
+            custom_overflow.tray.overflow_ignore,
+            vec!["Foo".to_string(), "Bar".to_string()]
+        );
     }
 
     #[test]

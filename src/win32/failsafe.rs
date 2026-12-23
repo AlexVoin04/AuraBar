@@ -310,6 +310,52 @@ fn restore_shell_tray_exstyle_inner(tray: HWND, force_strip_if_zero_alpha: bool)
     }
 }
 
+/// Temporarily clears `WS_EX_TRANSPARENT` on an invisibly woken `Shell_TrayWnd` (while keeping
+/// `WS_EX_LAYERED` + `LWA_ALPHA == 0` so it remains 100% invisible) for the duration of `f`.
+pub fn with_shell_tray_hit_testable<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    struct HitTestGuard {
+        tray: HWND,
+        orig_ex: isize,
+        active: bool,
+    }
+
+    impl Drop for HitTestGuard {
+        fn drop(&mut self) {
+            if self.active && !self.tray.is_invalid() && unsafe { IsWindow(Some(self.tray)).as_bool() } {
+                unsafe {
+                    let _ = SetWindowLongPtrW(self.tray, GWL_EXSTYLE, self.orig_ex);
+                }
+            }
+        }
+    }
+
+    let _guard = if SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst) {
+        primary_taskbar_hwnd().and_then(|tray| {
+            let cur_ex = unsafe { GetWindowLongPtrW(tray, GWL_EXSTYLE) };
+            if ((cur_ex as u32) & WS_EX_TRANSPARENT.0) != 0 {
+                let hit_ex = cur_ex & !(WS_EX_TRANSPARENT.0 as isize);
+                unsafe {
+                    let _ = SetWindowLongPtrW(tray, GWL_EXSTYLE, hit_ex);
+                }
+                Some(HitTestGuard {
+                    tray,
+                    orig_ex: cur_ex,
+                    active: true,
+                })
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    f()
+}
+
 /// Returns `Shell_TrayWnd` to `SW_HIDE` (while still alpha=0 if taskbars are hidden) and
 /// restores its original `GWL_EXSTYLE` after an invisible overflow wake.
 pub fn sleep_shell_tray_after_overflow_wake() {

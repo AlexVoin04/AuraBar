@@ -6,6 +6,26 @@ pub mod segment;
 pub mod window_tracker;
 
 pub use popup_menu::{show_fluent_popup_menu, PendingPopupMenu, PopupMenuCommand};
+pub use crate::tray::overflow_popup::{show_overflow_grid_popup, OverflowGridItem, PendingOverflowGrid};
+
+pub enum PendingPopup {
+    Menu(PendingPopupMenu),
+    OverflowList(PendingPopupMenu),
+    OverflowGrid(PendingOverflowGrid),
+}
+
+impl PendingPopup {
+    pub fn hmonitor_raw(&self) -> isize {
+        match self {
+            Self::Menu(m) | Self::OverflowList(m) => m.hmonitor_raw,
+            Self::OverflowGrid(g) => g.hmonitor_raw,
+        }
+    }
+
+    pub fn is_overflow(&self) -> bool {
+        matches!(self, Self::OverflowList(_) | Self::OverflowGrid(_))
+    }
+}
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -21,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, KillTimer, PostMessageW, SetTimer, WM_CLOSE,
 };
 
-use crate::config::AuraConfig;
+use crate::config::{AuraConfig, OverflowStyle};
 use crate::render::icons::IconCache;
 use crate::render::RenderContext;
 use crate::settings_ui::is_settings_available;
@@ -923,6 +943,7 @@ pub struct TaskbarManager {
     pending_layout_verify_hkl: Option<isize>,
     pending_tooltip: Option<(isize, TrayItemKind)>,
     pending_overflow: Option<PendingOverflowState>,
+    fallback_overflow_hmonitor: Option<isize>,
     overflow_was_open_on_press: bool,
     overflow_wake_guard_active: bool,
     layout_poll_active: bool,
@@ -959,6 +980,7 @@ impl TaskbarManager {
             pending_layout_verify_hkl: None,
             pending_tooltip: None,
             pending_overflow: None,
+            fallback_overflow_hmonitor: None,
             overflow_was_open_on_press: false,
             overflow_wake_guard_active: false,
             layout_poll_active: false,
@@ -1390,8 +1412,16 @@ impl TaskbarManager {
             tb.center.set_active_system_button(active_btn);
             let mon_snap = if self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw)
                 || self.extra_locked_hmonitor_raw == Some(tb.monitor.hmonitor_raw)
+                || self.fallback_overflow_hmonitor == Some(tb.monitor.hmonitor_raw)
             {
-                snap.clone()
+                if self.fallback_overflow_hmonitor == Some(tb.monitor.hmonitor_raw) {
+                    TrayVisualSnapshot {
+                        active_overflow: true,
+                        ..snap.clone()
+                    }
+                } else {
+                    snap.clone()
+                }
             } else {
                 TrayVisualSnapshot {
                     active_quick_settings: false,
@@ -1466,6 +1496,19 @@ impl TaskbarManager {
 
     pub fn reset_overflow_cache(&mut self) {
         self.tray.overflow.reset_cache();
+    }
+
+    pub fn set_fallback_overflow_active(&mut self, hmonitor_raw: isize, active: bool) {
+        self.fallback_overflow_hmonitor = if active { Some(hmonitor_raw) } else { None };
+        self.sync_active_overlay_highlights();
+    }
+
+    pub fn mark_fallback_overflow_closed(&mut self, hmonitor_raw: isize) {
+        self.last_closed_overlay = Some((
+            ActiveShellOverlay::TrayOverflow { hmonitor_raw },
+            Instant::now(),
+        ));
+        self.tray.overflow.clear_fallback_entries();
     }
 
     pub fn handle_tray_event(&mut self, event_code: usize) {
@@ -1743,56 +1786,115 @@ impl TaskbarManager {
         self.sync_layout_poll_timer();
     }
 
-    fn build_fallback_overflow_menu(&mut self, anchor: PendingOverflowAnchor) -> PendingPopupMenu {
-        let icons: Vec<(usize, String, Option<String>)> = self
+    fn build_fallback_overflow_popup(&mut self, anchor: PendingOverflowAnchor) -> PendingPopup {
+        let ignore = self.config.tray.overflow_ignore.clone();
+        let entries: Vec<(
+            usize,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<Vec<u8>>,
+            Option<String>,
+        )> = self
             .tray
             .overflow
-            .collect_fallback_overflow_icons()
+            .collect_fallback_overflow_icons(&ignore)
             .iter()
             .enumerate()
-            .map(|(i, e)| (i, e.name.clone(), e.exe_path.clone()))
+            .map(|(i, e)| {
+                (
+                    i,
+                    e.name.clone(),
+                    e.exe_path.clone(),
+                    e.aumid.clone(),
+                    e.icon_snapshot.clone(),
+                    e.snapshot_cache_key.clone(),
+                )
+            })
             .collect();
 
-        let mut rows = Vec::with_capacity(icons.len() + 1);
-        rows.push(MenuRow::Header("Скрытые значки".to_string()));
-        if icons.is_empty() {
-            rows.push(MenuRow::Item {
-                label: "Нет доступных значков".to_string(),
-                icon: MenuRowIcon::Glyph(MenuGlyph::AppFallback),
-                command: PopupMenuCommand::OpenSettings,
-                checked: false,
-                enabled: false,
-            });
-        } else {
+        let mut resolved = Vec::with_capacity(entries.len());
+        {
             let mut cache = self.icon_cache.borrow_mut();
-            for (index, name, exe_path) in icons {
-                let icon = exe_path
-                    .as_deref()
-                    .and_then(|p| cache.resolve_exe_icon(&self.render_ctx.wic_factory, p))
-                    .map(|ci| MenuRowIcon::Bitmap(ci.image))
-                    .unwrap_or(MenuRowIcon::Glyph(MenuGlyph::AppFallback));
-                rows.push(MenuRow::Item {
-                    label: name,
-                    icon,
-                    command: PopupMenuCommand::InvokeOverflowIcon {
-                        index,
-                        right_click: false,
-                    },
-                    checked: false,
-                    enabled: true,
+            let wic = &self.render_ctx.wic_factory;
+            for (index, name, exe_path, aumid, icon_snapshot, snapshot_cache_key) in entries {
+                let mut image = None;
+                if let Some(bytes) = icon_snapshot.as_deref() {
+                    let key = snapshot_cache_key
+                        .as_deref()
+                        .unwrap_or(name.as_str());
+                    image = cache.resolve_bytes_icon(wic, key, bytes).map(|ci| ci.image);
+                }
+                if image.is_none() {
+                    if let Some(path) = exe_path.as_deref() {
+                        image = cache.resolve_exe_icon(wic, path).map(|ci| ci.image);
+                    }
+                }
+                if image.is_none() {
+                    if let Some(id) = aumid.as_deref() {
+                        let target = format!("shell:AppsFolder\\{id}");
+                        image = cache.resolve_shell_item_icon(wic, &target).map(|ci| ci.image);
+                    }
+                }
+                resolved.push(OverflowGridItem {
+                    index,
+                    name,
+                    icon: image,
                 });
             }
         }
 
-        PendingPopupMenu {
-            hmonitor_raw: anchor.hmonitor_raw,
-            monitor_bounds: anchor.monitor_bounds,
-            dpi: anchor.dpi,
-            anchor_center_x: anchor.anchor_center_x,
-            anchor_top_y: anchor.anchor_top_y,
-            appearance: self.config.appearance.clone(),
-            render_ctx: Rc::clone(&self.render_ctx),
-            rows,
+        match self.config.tray.overflow_style {
+            OverflowStyle::Grid => PendingPopup::OverflowGrid(PendingOverflowGrid {
+                hmonitor_raw: anchor.hmonitor_raw,
+                monitor_bounds: anchor.monitor_bounds,
+                dpi: anchor.dpi,
+                anchor_center_x: anchor.anchor_center_x,
+                anchor_top_y: anchor.anchor_top_y,
+                appearance: self.config.appearance.clone(),
+                render_ctx: Rc::clone(&self.render_ctx),
+                items: resolved,
+            }),
+            OverflowStyle::List => {
+                let mut rows = Vec::with_capacity(resolved.len() + 1);
+                rows.push(MenuRow::Header("Скрытые значки".to_string()));
+                if resolved.is_empty() {
+                    rows.push(MenuRow::Item {
+                        label: "Нет доступных значков".to_string(),
+                        icon: MenuRowIcon::Glyph(MenuGlyph::AppFallback),
+                        command: PopupMenuCommand::OpenSettings,
+                        checked: false,
+                        enabled: false,
+                    });
+                } else {
+                    for item in resolved {
+                        let icon = item
+                            .icon
+                            .map(MenuRowIcon::Bitmap)
+                            .unwrap_or(MenuRowIcon::Glyph(MenuGlyph::AppFallback));
+                        rows.push(MenuRow::Item {
+                            label: item.name,
+                            icon,
+                            command: PopupMenuCommand::InvokeOverflowIcon {
+                                index: item.index,
+                                right_click: false,
+                            },
+                            checked: false,
+                            enabled: true,
+                        });
+                    }
+                }
+                PendingPopup::OverflowList(PendingPopupMenu {
+                    hmonitor_raw: anchor.hmonitor_raw,
+                    monitor_bounds: anchor.monitor_bounds,
+                    dpi: anchor.dpi,
+                    anchor_center_x: anchor.anchor_center_x,
+                    anchor_top_y: anchor.anchor_top_y,
+                    appearance: self.config.appearance.clone(),
+                    render_ctx: Rc::clone(&self.render_ctx),
+                    rows,
+                })
+            }
         }
     }
 
@@ -1800,7 +1902,7 @@ impl TaskbarManager {
         &mut self,
         timer_id: usize,
         windows: &[TrackedWindow],
-    ) -> (bool, Option<PendingPopupMenu>) {
+    ) -> (bool, Option<PendingPopup>) {
         let coord = self.coordinator_hwnd;
         if timer_id == TIMER_CLOCK {
             let changed = self.tray.refresh_clock(self.config.tray.clock_show_seconds);
@@ -1872,7 +1974,7 @@ impl TaskbarManager {
                         self.arm_overflow_verify_timer(OVERFLOW_VERIFY_FIRST_DELAY_MS);
                         return (true, None);
                     }
-                    let menu = self.build_fallback_overflow_menu(pending.anchor);
+                    let menu = self.build_fallback_overflow_popup(pending.anchor);
                     sleep_shell_tray_after_overflow_wake();
                     self.sync_overflow_wake_guard();
                     self.extra_locked_hmonitor_raw = None;
@@ -1904,7 +2006,7 @@ impl TaskbarManager {
                         return (true, None);
                     }
                     // Variant B automatic fallback: collect while Shell_TrayWnd is still awake, then sleep.
-                    let menu = self.build_fallback_overflow_menu(pending.anchor);
+                    let menu = self.build_fallback_overflow_popup(pending.anchor);
                     sleep_shell_tray_after_overflow_wake();
                     self.sync_overflow_wake_guard();
                     self.extra_locked_hmonitor_raw = None;
@@ -2109,9 +2211,9 @@ impl TaskbarManager {
         }
     }
 
-    /// Processes a single UI event from a segment HWND. Returns a `PendingPopupMenu` when a
-    /// click should display the dark Fluent menu outside any `RefCell` borrow.
-    pub fn handle_segment_event(&mut self, event: SegmentUiEvent) -> Option<PendingPopupMenu> {
+    /// Processes a single UI event from a segment HWND. Returns a `PendingPopup` when a
+    /// click should display a dark Fluent menu or overflow grid outside any `RefCell` borrow.
+    pub fn handle_segment_event(&mut self, event: SegmentUiEvent) -> Option<PendingPopup> {
         let coord = self.coordinator_hwnd;
         match event {
             SegmentUiEvent::PointerEnter { hmonitor_raw, kind } => {
@@ -2385,7 +2487,7 @@ impl TaskbarManager {
                                 return None;
                             }
                             // Variant B immediate fallback when native chevron isn't reachable.
-                            let menu = self.build_fallback_overflow_menu(anchor);
+                            let menu = self.build_fallback_overflow_popup(anchor);
                             sleep_shell_tray_after_overflow_wake();
                             self.sync_overflow_wake_guard();
                             self.extra_locked_hmonitor_raw = None;
@@ -2508,7 +2610,7 @@ impl TaskbarManager {
                             }
                         }
 
-                        Some(PendingPopupMenu {
+                        Some(PendingPopup::Menu(PendingPopupMenu {
                             hmonitor_raw,
                             monitor_bounds: tb.monitor.bounds,
                             dpi: tb.monitor.dpi_x,
@@ -2517,7 +2619,7 @@ impl TaskbarManager {
                             appearance: self.config.appearance.clone(),
                             render_ctx: Rc::clone(&self.render_ctx),
                             rows,
-                        })
+                        }))
                     }
                 }
             }
@@ -2689,7 +2791,7 @@ impl TaskbarManager {
                         }
                     }
 
-                    return Some(PendingPopupMenu {
+                    return Some(PendingPopup::Menu(PendingPopupMenu {
                         hmonitor_raw,
                         monitor_bounds: tb.monitor.bounds,
                         dpi: tb.monitor.dpi_x,
@@ -2698,7 +2800,7 @@ impl TaskbarManager {
                         appearance: self.config.appearance.clone(),
                         render_ctx: Rc::clone(&self.render_ctx),
                         rows,
-                    });
+                    }));
                 }
 
                 let item = if kind == SegmentKind::Center {
@@ -2902,7 +3004,7 @@ impl TaskbarManager {
                     }
                 }
 
-                Some(PendingPopupMenu {
+                Some(PendingPopup::Menu(PendingPopupMenu {
                     hmonitor_raw,
                     monitor_bounds: tb.monitor.bounds,
                     dpi: tb.monitor.dpi_x,
@@ -2911,7 +3013,7 @@ impl TaskbarManager {
                     appearance: self.config.appearance.clone(),
                     render_ctx: Rc::clone(&self.render_ctx),
                     rows,
-                })
+                }))
             }
         }
     }
@@ -2965,6 +3067,7 @@ impl TaskbarManager {
             PopupMenuCommand::InvokeOverflowIcon { index, right_click } => {
                 let _ = self.tray.overflow.invoke_fallback_icon(index, right_click);
                 self.tray.overflow.clear_fallback_entries();
+                self.sync_overflow_wake_guard();
                 false
             }
             PopupMenuCommand::OpenSettings => {

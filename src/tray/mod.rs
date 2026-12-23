@@ -4,6 +4,7 @@
 //! - `network`: event-driven `INetworkListManager` + `IpHelper` / `wlanapi` status
 //! - `layout_lang`: foreground-aware keyboard layout indicator and switcher
 //! - `overflow`: hybrid UIA bridge to Windows 11 hidden tray icons (`^`)
+//! - `overflow_popup`: compact Fluent Direct2D + DWM Acrylic icon grid for hidden tray icons
 //! - `items`: pure DIP layout and hit-testing
 //! - `tooltip`: dark Fluent Direct2D + DWM Acrylic tooltip
 
@@ -12,6 +13,7 @@ pub mod items;
 pub mod layout_lang;
 pub mod network;
 pub mod overflow;
+pub mod overflow_popup;
 pub mod tooltip;
 pub mod volume;
 
