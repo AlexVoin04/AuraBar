@@ -228,6 +228,45 @@ pub fn compute_stationary_donor_click_point(
     (win_rect.left + local_center_x, win_rect.top + local_center_y)
 }
 
+/// Vertical clearance (`4 px`) above the right AuraBar segment reserved for external tray menus.
+pub const TRAY_MENU_FLOOR_GAP_PX: i32 = 4;
+
+/// Pure helper computing `menu_floor_y = right_segment_rect.top - 4` clamped inside `monitor_rect`.
+pub fn compute_tray_menu_floor_y(right_segment_rect: RectPx, monitor_rect: RectPx) -> i32 {
+    let raw = right_segment_rect
+        .top
+        .saturating_sub(TRAY_MENU_FLOOR_GAP_PX);
+    if monitor_rect.height() <= 0 {
+        return raw;
+    }
+    raw.clamp(monitor_rect.top.saturating_add(1), monitor_rect.bottom)
+}
+
+/// Pure helper computing a raised `top` Y coordinate for an external tray popup window that
+/// extends below `menu_floor_y`, clamping to `monitor_rect.top`.
+///
+/// Returns `None` if `menu_rect` is invalid/empty, already sits at or above `menu_floor_y`,
+/// is at least as tall as `monitor_rect`, or would not change position.
+pub fn compute_repositioned_popup_top(
+    menu_rect: RectPx,
+    menu_floor_y: i32,
+    monitor_rect: RectPx,
+) -> Option<i32> {
+    let menu_h = menu_rect.height();
+    let mon_h = monitor_rect.height();
+    if menu_rect.width() <= 0 || menu_h <= 0 || mon_h <= 0 {
+        return None;
+    }
+    if menu_rect.bottom <= menu_floor_y || menu_h >= mon_h {
+        return None;
+    }
+    let new_top = (menu_floor_y - menu_h).max(monitor_rect.top);
+    if new_top == menu_rect.top {
+        return None;
+    }
+    Some(new_top)
+}
+
 /// Maps physical screen coordinates `(x, y)` onto `0..=65535` virtual desktop coordinates for
 /// `SendInput` with `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`.
 pub fn screen_to_virtual_desktop_abs(
@@ -6944,6 +6983,86 @@ mod tests {
                 Some((130, 30)),
             ),
             Some((130, 30))
+        );
+    }
+
+    #[test]
+    fn tray_menu_floor_and_repositioned_popup_top_calculation() {
+        let mon = RectPx::new(0, 0, 1920, 1080);
+        let right_seg = RectPx::new(1650, 1028, 1912, 1074);
+        let floor_y = compute_tray_menu_floor_y(right_seg, mon);
+        assert_eq!(floor_y, 1024);
+
+        // Clamping floor within monitor bounds.
+        assert_eq!(
+            compute_tray_menu_floor_y(RectPx::new(1650, 2, 1912, 48), mon),
+            1
+        );
+        assert_eq!(
+            compute_tray_menu_floor_y(RectPx::new(1650, 1100, 1912, 1148), mon),
+            1080
+        );
+
+        // 360 Total Security popup reaching bottom of 1080p screen -> shifted up cleanly above 1024.
+        let overlapping_menu = RectPx::new(1580, 680, 1910, 1080); // height = 400
+        assert_eq!(
+            compute_repositioned_popup_top(overlapping_menu, floor_y, mon),
+            Some(624)
+        );
+
+        // Menu already strictly above or resting exactly on menu_floor_y -> untouched (None).
+        assert_eq!(
+            compute_repositioned_popup_top(RectPx::new(1580, 600, 1910, 1020), floor_y, mon),
+            None
+        );
+        assert_eq!(
+            compute_repositioned_popup_top(RectPx::new(1580, 624, 1910, 1024), floor_y, mon),
+            None
+        );
+
+        // Tall menu that would rise past monitor.top -> clamped to monitor.top (0).
+        let tall_menu = RectPx::new(1580, 20, 1910, 1070); // height = 1050 < 1080
+        assert_eq!(
+            compute_repositioned_popup_top(tall_menu, floor_y, mon),
+            Some(0)
+        );
+        // Already at monitor.top -> None (no redundant SetWindowPos).
+        assert_eq!(
+            compute_repositioned_popup_top(RectPx::new(1580, 0, 1910, 1050), floor_y, mon),
+            None
+        );
+
+        // Fullscreen/monitor-tall window (height >= monitor.height) -> untouched (None).
+        assert_eq!(
+            compute_repositioned_popup_top(RectPx::new(0, 0, 1920, 1080), floor_y, mon),
+            None
+        );
+
+        // Secondary monitor above primary with negative Y coordinates.
+        let mon_above = RectPx::new(0, -1080, 1920, 0);
+        let floor_above = compute_tray_menu_floor_y(RectPx::new(1650, -52, 1912, -6), mon_above);
+        assert_eq!(floor_above, -56);
+        assert_eq!(
+            compute_repositioned_popup_top(RectPx::new(1580, -400, 1910, 0), floor_above, mon_above),
+            Some(-456)
+        );
+        assert_eq!(
+            compute_repositioned_popup_top(
+                RectPx::new(1580, -1050, 1910, -10),
+                floor_above,
+                mon_above
+            ),
+            Some(-1080)
+        );
+
+        // Empty/degenerate rects -> None.
+        assert_eq!(
+            compute_repositioned_popup_top(RectPx::default(), floor_y, mon),
+            None
+        );
+        assert_eq!(
+            compute_repositioned_popup_top(overlapping_menu, floor_y, RectPx::default()),
+            None
         );
     }
 }

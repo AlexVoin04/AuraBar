@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::mem::size_of;
 use std::rc::Rc;
@@ -171,6 +171,7 @@ pub struct SegmentWindow {
     rect: RectPx,
     visible: bool,
     click_through: bool,
+    lowered_notopmost: Cell<bool>,
 }
 
 impl SegmentWindow {
@@ -248,6 +249,7 @@ impl SegmentWindow {
             rect,
             visible: true,
             click_through: false,
+            lowered_notopmost: Cell::new(false),
         };
         window.invalidate();
         window.show();
@@ -294,6 +296,11 @@ impl SegmentWindow {
         }
 
         if rect_changed || (vis_changed && visible) {
+            let z_after = if self.lowered_notopmost.get() {
+                HWND_NOTOPMOST
+            } else {
+                HWND_TOPMOST
+            };
             unsafe {
                 let flags = if visible {
                     SWP_SHOWWINDOW | SWP_NOACTIVATE
@@ -302,7 +309,7 @@ impl SegmentWindow {
                 };
                 let _ = SetWindowPos(
                     self.hwnd,
-                    Some(HWND_TOPMOST),
+                    Some(z_after),
                     target_rect.left,
                     target_rect.top,
                     target_rect.width().max(1),
@@ -337,6 +344,11 @@ impl SegmentWindow {
         let moved = target_rect.left != self.rect.left || target_rect.top != self.rect.top;
 
         if moved || (vis_changed && visible) {
+            let z_after = if self.lowered_notopmost.get() {
+                HWND_NOTOPMOST
+            } else {
+                HWND_TOPMOST
+            };
             unsafe {
                 let flags = if visible {
                     SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE
@@ -345,7 +357,7 @@ impl SegmentWindow {
                 };
                 let _ = SetWindowPos(
                     self.hwnd,
-                    Some(HWND_TOPMOST),
+                    Some(z_after),
                     target_rect.left,
                     target_rect.top,
                     0,
@@ -368,7 +380,8 @@ impl SegmentWindow {
     }
 
     /// Guarantees the segment is unhidden, placed at `base_rect` shifted by `y_offset_px`,
-    /// lifted to `HWND_TOPMOST`, and repainted (used on `Hidden -> Showing` and `progress == 0`).
+    /// lifted to `HWND_TOPMOST` (or kept `HWND_NOTOPMOST` while lowered for an external menu),
+    /// and repainted (used on `Hidden -> Showing` and `progress == 0`).
     pub fn ensure_visible_topmost(&mut self, base_rect: RectPx, y_offset_px: i32) {
         let target_rect = RectPx::new(
             base_rect.left,
@@ -378,10 +391,15 @@ impl SegmentWindow {
         );
         self.rect = target_rect;
         self.visible = true;
+        let z_after = if self.lowered_notopmost.get() {
+            HWND_NOTOPMOST
+        } else {
+            HWND_TOPMOST
+        };
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
-                Some(HWND_TOPMOST),
+                Some(z_after),
                 target_rect.left,
                 target_rect.top,
                 0,
@@ -518,6 +536,7 @@ impl SegmentWindow {
     }
 
     pub fn assert_topmost(&self) {
+        self.lowered_notopmost.set(false);
         if !self.visible {
             return;
         }
@@ -535,6 +554,7 @@ impl SegmentWindow {
     }
 
     pub fn set_notopmost(&self) {
+        self.lowered_notopmost.set(true);
         if !self.visible {
             return;
         }
@@ -555,6 +575,9 @@ impl SegmentWindow {
     /// while enabled) so Phases 1–2 `MainTray` RMB clicks pass cleanly to `Shell_TrayWnd` even
     /// under `uiAccess="true"` / `ZBID_UIACCESS`, without hiding the segment.
     pub fn set_click_through(&mut self, enabled: bool) {
+        if enabled {
+            self.lowered_notopmost.set(true);
+        }
         if self.click_through == enabled {
             return;
         }

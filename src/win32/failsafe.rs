@@ -479,6 +479,12 @@ static PRIMARY_TASKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static RELEASE_WORK_AREA: AtomicBool = AtomicBool::new(false);
 static APPLYING_WORK_AREA: AtomicBool = AtomicBool::new(false);
+static TEMP_TRAY_MENU_WORK_AREA_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TEMP_TRAY_MENU_WORK_AREA_HMON: AtomicIsize = AtomicIsize::new(0);
+static TEMP_TRAY_MENU_WORK_AREA_RESTORE_LEFT: AtomicI32 = AtomicI32::new(0);
+static TEMP_TRAY_MENU_WORK_AREA_RESTORE_TOP: AtomicI32 = AtomicI32::new(0);
+static TEMP_TRAY_MENU_WORK_AREA_RESTORE_RIGHT: AtomicI32 = AtomicI32::new(0);
+static TEMP_TRAY_MENU_WORK_AREA_RESTORE_BOTTOM: AtomicI32 = AtomicI32::new(0);
 static LAST_WORK_AREA_APPLY_TICK: AtomicU64 = AtomicU64::new(0);
 static WORK_AREA_BURST_WINDOW_START: AtomicU64 = AtomicU64::new(0);
 static WORK_AREA_BURST_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
@@ -911,6 +917,49 @@ pub fn should_reapply_work_area_on_setting_change(
     release_active && !applying_now && wparam == SPI_SETWORKAREA.0 as usize && any_monitor_shrunk
 }
 
+/// Pure guard deciding whether background full-work-area verification/reapply (`tray_wake_verify`,
+/// `shell_change`, `reapply`) is allowed to expand `rcWork` back to full `rcMonitor`.
+/// Returns `false` while `temporary_tray_menu_work_area` is active so the temporary menu floor is
+/// never overwritten back to `1080px` while a tray menu is opening.
+pub fn should_allow_full_work_area_reapply(
+    release_active: bool,
+    temp_tray_menu_active: bool,
+) -> bool {
+    release_active && !temp_tray_menu_active
+}
+
+/// Pure helper computing the temporary monitor `rcWork` with `bottom = menu_floor_y` (clamped
+/// inside `monitor_rect`) used briefly while opening a tray context menu so apps that dock their
+/// popup to `rcWork.bottom` (such as `360 Total Security` / `QHSafeTray.exe`) appear cleanly above
+/// AuraBar's right segment.
+///
+/// Returns `None` if `monitor_rect` is empty/invalid or if `current_work_rect.bottom` is already
+/// at or above the clamped `menu_floor_y`.
+pub fn compute_temporary_tray_menu_work_area(
+    monitor_rect: RectPx,
+    current_work_rect: RectPx,
+    menu_floor_y: i32,
+) -> Option<RectPx> {
+    if monitor_rect.width() <= 0 || monitor_rect.height() <= 0 {
+        return None;
+    }
+    let base = if current_work_rect.width() > 0 && current_work_rect.height() > 0 {
+        current_work_rect
+    } else {
+        monitor_rect
+    };
+    let min_bottom = base.top.max(monitor_rect.top).saturating_add(1);
+    let max_bottom = monitor_rect.bottom;
+    if min_bottom > max_bottom {
+        return None;
+    }
+    let clamped_bottom = menu_floor_y.clamp(min_bottom, max_bottom);
+    if clamped_bottom >= base.bottom {
+        return None;
+    }
+    Some(RectPx::new(base.left, base.top, base.right, clamped_bottom))
+}
+
 /// Returns `true` when AuraBar is actively suppressing native Windows taskbars.
 pub fn is_taskbar_hidden() -> bool {
     TASKBAR_HIDDEN.load(Ordering::SeqCst)
@@ -924,6 +973,12 @@ pub fn is_work_area_release_active() -> bool {
 /// Returns `true` while AuraBar is inside a `SystemParametersInfoW(SPI_SETWORKAREA, ...)` call.
 pub fn is_applying_work_area() -> bool {
     APPLYING_WORK_AREA.load(Ordering::SeqCst)
+}
+
+/// Returns `true` while AuraBar holds a temporary silent `SPI_SETWORKAREA` reservation for an
+/// opening tray context menu (`rcWork.bottom = menu_floor_y`, `fWinIni = 0`).
+pub fn is_temporary_tray_menu_work_area_active() -> bool {
+    TEMP_TRAY_MENU_WORK_AREA_ACTIVE.load(Ordering::SeqCst)
 }
 
 /// Returns `true` while `Shell_TrayWnd` is temporarily allowed to wake invisibly for tray probes
@@ -1235,8 +1290,13 @@ fn try_acquire_work_area_reapply_slot(now_ms: u64, any_monitor_shrunk: bool) -> 
 
 /// Posts `WM_APP_WORK_AREA_VERIFY` to the coordinator window (if alive) so it schedules a
 /// non-blocking `~250ms` verification timer after operations that may wake `explorer.exe`.
+/// Suppressed while `temporary_tray_menu_work_area` is active (`end_temporary_tray_menu_work_area`
+/// posts verification once the temporary menu floor is released).
 pub fn request_work_area_verify_on_coordinator() {
-    if !is_work_area_release_active() {
+    if !should_allow_full_work_area_reapply(
+        is_work_area_release_active(),
+        is_temporary_tray_menu_work_area_active(),
+    ) {
         return;
     }
     let raw = COORDINATOR_HWND.load(Ordering::SeqCst);
@@ -1248,6 +1308,159 @@ pub fn request_work_area_verify_on_coordinator() {
             }
         }
     }
+}
+
+fn clear_temporary_tray_menu_work_area_state() {
+    TEMP_TRAY_MENU_WORK_AREA_ACTIVE.store(false, Ordering::SeqCst);
+    TEMP_TRAY_MENU_WORK_AREA_HMON.store(0, Ordering::SeqCst);
+    TEMP_TRAY_MENU_WORK_AREA_RESTORE_LEFT.store(0, Ordering::SeqCst);
+    TEMP_TRAY_MENU_WORK_AREA_RESTORE_TOP.store(0, Ordering::SeqCst);
+    TEMP_TRAY_MENU_WORK_AREA_RESTORE_RIGHT.store(0, Ordering::SeqCst);
+    TEMP_TRAY_MENU_WORK_AREA_RESTORE_BOTTOM.store(0, Ordering::SeqCst);
+}
+
+/// Temporarily reserves the bottom of `hmonitor`'s `rcWork` down to `menu_floor_y` using
+/// `SystemParametersInfoW(SPI_SETWORKAREA, 0, &temp_work, 0)` (strictly **without**
+/// `SPIF_SENDCHANGE`), so maximized windows do not jump/flicker while apps that anchor their
+/// custom tray popup to `rcWork.bottom` (such as `360 Total Security` / `QHSafeTray.exe`) place
+/// their menu cleanly above AuraBar's right segment.
+///
+/// While active, background full-work-area verification (`tray_wake_verify` / `shell_change`)
+/// will not overwrite `rcWork` back to `rcMonitor`.
+pub fn begin_temporary_tray_menu_work_area(hmonitor: HMONITOR, menu_floor_y: i32) -> bool {
+    if hmonitor.is_invalid() {
+        return false;
+    }
+    let hmon_raw = hmonitor.0 as isize;
+
+    // If a different monitor had an active reservation, silently restore it first.
+    if TEMP_TRAY_MENU_WORK_AREA_ACTIVE.load(Ordering::SeqCst)
+        && TEMP_TRAY_MENU_WORK_AREA_HMON.load(Ordering::SeqCst) != hmon_raw
+    {
+        let _ = end_temporary_tray_menu_work_area();
+    }
+
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(hmonitor, &mut mi).as_bool() } {
+        return false;
+    }
+    let mon_rect = RectPx::from(mi.rcMonitor);
+    let cur_work = RectPx::from(mi.rcWork);
+
+    let already_same_mon = TEMP_TRAY_MENU_WORK_AREA_ACTIVE.load(Ordering::SeqCst)
+        && TEMP_TRAY_MENU_WORK_AREA_HMON.load(Ordering::SeqCst) == hmon_raw;
+
+    let restore_rect = if already_same_mon {
+        RectPx::new(
+            TEMP_TRAY_MENU_WORK_AREA_RESTORE_LEFT.load(Ordering::SeqCst),
+            TEMP_TRAY_MENU_WORK_AREA_RESTORE_TOP.load(Ordering::SeqCst),
+            TEMP_TRAY_MENU_WORK_AREA_RESTORE_RIGHT.load(Ordering::SeqCst),
+            TEMP_TRAY_MENU_WORK_AREA_RESTORE_BOTTOM.load(Ordering::SeqCst),
+        )
+    } else if is_work_area_release_active() {
+        mon_rect
+    } else {
+        cur_work
+    };
+
+    let base_work = if already_same_mon { restore_rect } else { cur_work };
+    let Some(temp_work) = compute_temporary_tray_menu_work_area(mon_rect, base_work, menu_floor_y)
+    else {
+        return false;
+    };
+
+    let Some(_guard) = WorkAreaApplyGuard::enter() else {
+        return false;
+    };
+
+    // Persist restore metadata BEFORE calling SPI_SETWORKAREA so panic/drop can always undo it.
+    TEMP_TRAY_MENU_WORK_AREA_HMON.store(hmon_raw, Ordering::SeqCst);
+    TEMP_TRAY_MENU_WORK_AREA_RESTORE_LEFT.store(restore_rect.left, Ordering::SeqCst);
+    TEMP_TRAY_MENU_WORK_AREA_RESTORE_TOP.store(restore_rect.top, Ordering::SeqCst);
+    TEMP_TRAY_MENU_WORK_AREA_RESTORE_RIGHT.store(restore_rect.right, Ordering::SeqCst);
+    TEMP_TRAY_MENU_WORK_AREA_RESTORE_BOTTOM.store(restore_rect.bottom, Ordering::SeqCst);
+    TEMP_TRAY_MENU_WORK_AREA_ACTIVE.store(true, Ordering::SeqCst);
+
+    // Strictly fWinIni = 0 (NO SPIF_SENDCHANGE): maximized windows stay still while the app reads
+    // the updated rcWork.bottom from Win32k.
+    if cur_work != temp_work && !set_monitor_work_area(temp_work, false) {
+        if !already_same_mon {
+            clear_temporary_tray_menu_work_area_state();
+        }
+        warn!(
+            hmonitor = format_args!("0x{hmon_raw:X}"),
+            ?temp_work,
+            "Failed to apply temporary tray menu SPI_SETWORKAREA (fWinIni=0)"
+        );
+        return false;
+    }
+
+    debug!(
+        hmonitor = format_args!("0x{hmon_raw:X}"),
+        prev_work = ?cur_work,
+        temp_work = ?temp_work,
+        restore_rect = ?restore_rect,
+        menu_floor_y,
+        "Applied temporary tray menu rcWork via SPI_SETWORKAREA (fWinIni=0)"
+    );
+    true
+}
+
+/// Silently (`fWinIni = 0`, strictly without `SPIF_SENDCHANGE`) restores `rcWork` back to full
+/// `rcMonitor` (when full work-area release is active) or the pre-menu `rcWork`, and schedules a
+/// deferred `tray_wake_verify` check so any concurrent Explorer rollback is caught cleanly.
+///
+/// Idempotent and panic/signal-safe.
+pub fn end_temporary_tray_menu_work_area() -> bool {
+    if !TEMP_TRAY_MENU_WORK_AREA_ACTIVE.swap(false, Ordering::SeqCst) {
+        return false;
+    }
+    let hmon_raw = TEMP_TRAY_MENU_WORK_AREA_HMON.swap(0, Ordering::SeqCst);
+    let saved_restore = RectPx::new(
+        TEMP_TRAY_MENU_WORK_AREA_RESTORE_LEFT.swap(0, Ordering::SeqCst),
+        TEMP_TRAY_MENU_WORK_AREA_RESTORE_TOP.swap(0, Ordering::SeqCst),
+        TEMP_TRAY_MENU_WORK_AREA_RESTORE_RIGHT.swap(0, Ordering::SeqCst),
+        TEMP_TRAY_MENU_WORK_AREA_RESTORE_BOTTOM.swap(0, Ordering::SeqCst),
+    );
+
+    let release_active = is_work_area_release_active();
+    let mut target_restore = saved_restore;
+    if release_active && hmon_raw != 0 {
+        let hmon = HMONITOR(hmon_raw as *mut _);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+            let live_mon = RectPx::from(mi.rcMonitor);
+            if live_mon.width() > 0 && live_mon.height() > 0 {
+                target_restore = live_mon;
+            }
+        }
+    }
+
+    let ok = if target_restore.width() > 0 && target_restore.height() > 0 {
+        let _guard = WorkAreaApplyGuard::enter();
+        set_monitor_work_area(target_restore, false)
+    } else {
+        false
+    };
+
+    debug!(
+        hmonitor = format_args!("0x{hmon_raw:X}"),
+        restored_work = ?target_restore,
+        ok,
+        release_active,
+        "Ended temporary tray menu rcWork via SPI_SETWORKAREA (fWinIni=0)"
+    );
+
+    if release_active {
+        request_work_area_verify_on_coordinator();
+    }
+    ok
 }
 
 /// Returns `true` when at least one connected monitor currently has `rcWork != rcMonitor`.
@@ -1458,6 +1671,9 @@ fn log_current_monitor_work_areas(phase: &str, use_info_level: bool) -> (usize, 
 ///
 /// Returns `(monitors_updated, rate_limited)`.
 fn apply_full_monitor_work_areas(respect_limiter: bool) -> (usize, bool) {
+    if is_temporary_tray_menu_work_area_active() {
+        return (0, false);
+    }
     let Some(_guard) = WorkAreaApplyGuard::enter() else {
         return (0, false);
     };
@@ -1524,7 +1740,16 @@ fn apply_full_monitor_work_areas(respect_limiter: bool) -> (usize, bool) {
 /// `SPI_SETWORKAREA` with `fWinIni = 0` (guarded against infinite loops) if `explorer.exe`
 /// rolled any monitor back. Also refreshes already-maximized windows when work area expands.
 pub fn verify_and_reapply_work_areas(reason: &str) -> WorkAreaVerifyReport {
-    if !is_work_area_release_active() {
+    if !should_allow_full_work_area_reapply(
+        is_work_area_release_active(),
+        is_temporary_tray_menu_work_area_active(),
+    ) {
+        if is_temporary_tray_menu_work_area_active() {
+            debug!(
+                reason,
+                "Suppressing full work area verify/reapply while temporary tray menu work area is active"
+            );
+        }
         return WorkAreaVerifyReport::default();
     }
 
@@ -2693,12 +2918,15 @@ pub fn rehide_native_taskbar_if_active() {
     }
 
     if RELEASE_WORK_AREA.load(Ordering::SeqCst) {
+        clear_temporary_tray_menu_work_area_state();
         reset_work_area_reapply_limiter();
         let (released, _) = apply_full_monitor_work_areas(false);
         let _ = log_current_monitor_work_areas("rehide", released > 0);
         if released > 0 {
             let _ = refresh_maximized_windows_for_full_work_area();
         }
+    } else {
+        let _ = end_temporary_tray_menu_work_area();
     }
 }
 
@@ -2832,16 +3060,24 @@ pub fn restore_native_taskbar_emergency() {
     restore_and_hide_overflow_donor(None, true);
     if TASKBAR_HIDDEN.swap(false, Ordering::SeqCst) {
         let was_releasing = RELEASE_WORK_AREA.swap(false, Ordering::SeqCst);
-        restore_native_taskbars_inner(was_releasing, was_releasing, true, was_releasing);
-    } else if SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst) {
-        hide_woke_xaml_bridge_if_any();
-        if let Some(tray) = primary_taskbar_hwnd() {
-            restore_shell_tray_exstyle_inner(tray, true);
+        if was_releasing {
+            clear_temporary_tray_menu_work_area_state();
         } else {
-            SHELL_TRAY_WAKE_ACTIVE.store(false, Ordering::SeqCst);
-            SHELL_TRAY_WAKE_HWND.store(0, Ordering::SeqCst);
-            SHELL_TRAY_ORIG_HAD_LAYERED_ATTRS.store(false, Ordering::SeqCst);
-            SHELL_TRAY_ORIG_HAS_RECT.store(false, Ordering::SeqCst);
+            let _ = end_temporary_tray_menu_work_area();
+        }
+        restore_native_taskbars_inner(was_releasing, was_releasing, true, was_releasing);
+    } else {
+        let _ = end_temporary_tray_menu_work_area();
+        if SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst) {
+            hide_woke_xaml_bridge_if_any();
+            if let Some(tray) = primary_taskbar_hwnd() {
+                restore_shell_tray_exstyle_inner(tray, true);
+            } else {
+                SHELL_TRAY_WAKE_ACTIVE.store(false, Ordering::SeqCst);
+                SHELL_TRAY_WAKE_HWND.store(0, Ordering::SeqCst);
+                SHELL_TRAY_ORIG_HAD_LAYERED_ATTRS.store(false, Ordering::SeqCst);
+                SHELL_TRAY_ORIG_HAS_RECT.store(false, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -2851,6 +3087,7 @@ pub fn restore_native_taskbar_emergency() {
 pub fn restore_native_taskbar_force() {
     NATIVE_TRAY_PROBE_DEPTH.store(0, Ordering::SeqCst);
     SHELL_TRAY_HIT_TEST_ACTIVE.store(false, Ordering::SeqCst);
+    clear_temporary_tray_menu_work_area_state();
     TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
     RELEASE_WORK_AREA.store(false, Ordering::SeqCst);
     restore_native_taskbars_inner(true, true, true, true);
@@ -2886,6 +3123,18 @@ impl NativeTaskbarGuard {
     pub fn is_native_tray_probe_active() -> bool {
         is_native_tray_probe_active()
     }
+
+    pub fn begin_temporary_tray_menu_work_area(hmonitor: HMONITOR, menu_floor_y: i32) -> bool {
+        begin_temporary_tray_menu_work_area(hmonitor, menu_floor_y)
+    }
+
+    pub fn end_temporary_tray_menu_work_area() -> bool {
+        end_temporary_tray_menu_work_area()
+    }
+
+    pub fn is_temporary_tray_menu_work_area_active() -> bool {
+        is_temporary_tray_menu_work_area_active()
+    }
 }
 
 impl Drop for NativeTaskbarGuard {
@@ -2893,6 +3142,8 @@ impl Drop for NativeTaskbarGuard {
         if self.active {
             restore_native_taskbar_emergency();
             info!("Restored native Windows taskbars on exit");
+        } else {
+            let _ = end_temporary_tray_menu_work_area();
         }
     }
 }
@@ -3419,5 +3670,77 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn temporary_tray_menu_work_area_calculation_and_reapply_suppression() {
+        let mon_primary = RectPx::new(0, 0, 1920, 1080);
+        // Full 1080p work area reserved down to right_segment.top - 4 = 1024.
+        assert_eq!(
+            compute_temporary_tray_menu_work_area(mon_primary, mon_primary, 1024),
+            Some(RectPx::new(0, 0, 1920, 1024))
+        );
+
+        // Already shrunk below menu_floor_y -> no-op (None).
+        let already_smaller = RectPx::new(0, 0, 1920, 1000);
+        assert_eq!(
+            compute_temporary_tray_menu_work_area(mon_primary, already_smaller, 1024),
+            None
+        );
+
+        // Docked 1032 work area still shrinks to 1024 if AuraBar right segment sits higher.
+        let docked_1032 = RectPx::new(0, 0, 1920, 1032);
+        assert_eq!(
+            compute_temporary_tray_menu_work_area(mon_primary, docked_1032, 1024),
+            Some(RectPx::new(0, 0, 1920, 1024))
+        );
+
+        // Clamping: above monitor top -> monitor.top + 1; at/below monitor bottom -> None.
+        assert_eq!(
+            compute_temporary_tray_menu_work_area(mon_primary, mon_primary, -20),
+            Some(RectPx::new(0, 0, 1920, 1))
+        );
+        assert_eq!(
+            compute_temporary_tray_menu_work_area(mon_primary, mon_primary, 1080),
+            None
+        );
+        assert_eq!(
+            compute_temporary_tray_menu_work_area(mon_primary, mon_primary, 1200),
+            None
+        );
+
+        // Secondary monitors with negative X and negative Y coordinates.
+        let mon_left = RectPx::new(-1920, 0, 0, 1080);
+        assert_eq!(
+            compute_temporary_tray_menu_work_area(mon_left, mon_left, 1024),
+            Some(RectPx::new(-1920, 0, 0, 1024))
+        );
+        let mon_above = RectPx::new(0, -1080, 1920, 0);
+        assert_eq!(
+            compute_temporary_tray_menu_work_area(mon_above, mon_above, -56),
+            Some(RectPx::new(0, -1080, 1920, -56))
+        );
+
+        // Degenerate monitor rect -> None.
+        assert_eq!(
+            compute_temporary_tray_menu_work_area(RectPx::default(), mon_primary, 1024),
+            None
+        );
+
+        // Auto-return to 1080px (`tray_wake_verify` / `shell_change`) MUST be suppressed while
+        // `temporary_tray_menu_work_area` is active, and re-enabled once cleared.
+        assert!(should_allow_full_work_area_reapply(true, false));
+        assert!(!should_allow_full_work_area_reapply(true, true));
+        assert!(!should_allow_full_work_area_reapply(false, false));
+        assert!(!should_allow_full_work_area_reapply(false, true));
+
+        // Live atomic suppression check (restores clean state without touching Win32 rcWork).
+        assert!(!NativeTaskbarGuard::is_temporary_tray_menu_work_area_active());
+        TEMP_TRAY_MENU_WORK_AREA_ACTIVE.store(true, Ordering::SeqCst);
+        assert!(NativeTaskbarGuard::is_temporary_tray_menu_work_area_active());
+        let report = verify_and_reapply_work_areas("tray_wake_verify");
+        assert_eq!(report, WorkAreaVerifyReport::default());
+        clear_temporary_tray_menu_work_area_state();
+        assert!(!NativeTaskbarGuard::is_temporary_tray_menu_work_area_active());
     }
 }

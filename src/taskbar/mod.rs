@@ -35,18 +35,19 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
-use windows::core::Result;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_N, VK_S, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowRect, IsWindow, IsWindowVisible, KillTimer,
-    PostMessageW, SetCursorPos, SetTimer, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND,
-    EVENT_SYSTEM_MENUPOPUPSTART, WM_CLOSE,
+    FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindow,
+    IsWindowVisible, KillTimer, PostMessageW, SetCursorPos, SetTimer, SetWindowPos,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUPOPUPSTART, GWL_EXSTYLE, GWL_STYLE, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, WM_CLOSE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{AuraConfig, OverflowMode, OverflowStyle};
@@ -76,13 +77,14 @@ use crate::taskbar::window_tracker::TrackedWindow;
 use crate::tray::items::{build_right_items, TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
 use crate::tray::layout_lang::{fallback_switch_with_win_space, request_layout_switch};
 use crate::tray::overflow::{
-    cleanup_overflow_donors_after_rmb, dismiss_and_hide_all_overflow_donors,
-    dismiss_explorer_tooltips, dismiss_native_overflow, is_native_overflow_visible,
-    log_tray_donor_states, prepare_all_overflow_donors_invisibly, probe_overflow_window_status,
-    restore_all_overflow_donors_visible_for_native, send_synthetic_right_up,
-    should_invoke_chevron_to_open, should_retry_partial_overflow_hydration, ExternalMenuSignal,
-    PendingOverflowAnchor, RightClickDispatchOutcome, RmbDispatchAction, RmbDispatchEvent,
-    RmbDispatchFsm, RmbDispatchPhase, RmbDonorKind, SnapshotCommitDecision, TrayIconSource,
+    cleanup_overflow_donors_after_rmb, compute_repositioned_popup_top, compute_tray_menu_floor_y,
+    dismiss_and_hide_all_overflow_donors, dismiss_explorer_tooltips, dismiss_native_overflow,
+    is_native_overflow_visible, log_tray_donor_states, prepare_all_overflow_donors_invisibly,
+    probe_overflow_window_status, restore_all_overflow_donors_visible_for_native,
+    send_synthetic_right_up, should_invoke_chevron_to_open,
+    should_retry_partial_overflow_hydration, ExternalMenuSignal, PendingOverflowAnchor,
+    RightClickDispatchOutcome, RmbDispatchAction, RmbDispatchEvent, RmbDispatchFsm,
+    RmbDispatchPhase, RmbDonorKind, SnapshotCommitDecision, TrayIconSource,
     OVERFLOW_RMB_HYDRATE_MAX_ATTEMPTS, OVERFLOW_RMB_HYDRATE_RETRY_DELAY_MS,
 };
 use crate::tray::overflow_popup::{
@@ -95,11 +97,12 @@ use crate::win32::dpi::dip_to_px;
 use crate::win32::failsafe::{
     is_overflow_donor_active, is_shell_tray_hit_test_active, is_shell_tray_wake_active,
     set_shell_tray_hit_testable, sleep_shell_tray_after_overflow_wake, wake_shell_tray_invisibly,
+    NativeTaskbarGuard,
 };
 use crate::win32::monitor::{enumerate_monitors, MonitorInfo, RectPx};
 use crate::win32::window_util::{
     is_window_cloaked, launch_command, normalize_launch_id, process_image_path, send_escape_key,
-    send_win_combo, send_win_key, toggle_or_activate_window, window_process_id,
+    send_win_combo, send_win_key, toggle_or_activate_window, window_class_name, window_process_id,
 };
 use crate::win32::{
     TRAY_EVENT_AUDIO_DEVICE_CHANGED, TRAY_EVENT_NETWORK_CHANGED, TRAY_EVENT_PINNED_CHANGED,
@@ -184,12 +187,52 @@ const PINNED_MENU_IDLE_TIMEOUT_MS: u64 = 1500;
 
 struct PinnedContextMenuSession {
     hmonitor_raw: isize,
+    monitor_rect: RectPx,
+    menu_floor_y: i32,
     _monitor: PinnedMenuMonitor,
     started_at: Instant,
     menu_opened_at: Option<Instant>,
     saw_win32_menu: bool,
     win32_menu_depth: u32,
     tracked_menu_hwnd_raw: isize,
+    tracked_menu_pid: u32,
+    pre_click_fg_hwnd_raw: isize,
+    repositioned_once: bool,
+}
+
+fn is_window_visible_uncloaked(hwnd: HWND) -> bool {
+    !hwnd.is_invalid()
+        && unsafe { IsWindow(Some(hwnd)).as_bool() }
+        && unsafe { IsWindowVisible(hwnd).as_bool() }
+        && !is_window_cloaked(hwnd)
+}
+
+fn read_window_rect_px(hwnd: HWND) -> Option<RectPx> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut r).is_ok() } {
+        Some(RectPx::from(r))
+    } else {
+        None
+    }
+}
+
+fn is_popup_like_window(hwnd: HWND, monitor_rect: RectPx) -> bool {
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let is_popup_style = (style & WS_POPUP.0) != 0
+        || (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0)) != 0;
+    if !is_popup_style {
+        return false;
+    }
+    let Some(rect) = read_window_rect_px(hwnd) else {
+        return false;
+    };
+    rect.width() >= 16
+        && rect.height() >= 16
+        && (monitor_rect.height() <= 0 || rect.height() < monitor_rect.height())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1721,6 +1764,7 @@ impl TaskbarManager {
         self.overflow_wake_guard_active = false;
         self.pinned_tray_debounce_armed = false;
         self.pinned_menu_session = None;
+        let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
         self.tray.overflow.clear_active_rmb_entry();
         set_overflow_donor_probe_active(false);
         for tb in &mut self.monitors {
@@ -1932,6 +1976,10 @@ impl TaskbarManager {
         let used_overflow_donor = donor_kind == RmbDonorKind::Overflow;
         let used_shell_tray_donor = donor_kind == RmbDonorKind::MainTray;
 
+        // End any temporary tray-menu rcWork reservation BEFORE sleeping Shell_TrayWnd so
+        // `tray_wake_verify` scheduled by `sleep_shell_tray_after_overflow_wake` verifies 1080px.
+        let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+
         if used_overflow_donor || is_overflow_donor_active() {
             cleanup_overflow_donors_after_rmb(send_inactive);
         }
@@ -1953,14 +2001,160 @@ impl TaskbarManager {
         log_tray_donor_states("rmb_after");
     }
 
+    fn compute_tray_menu_floor_for_monitor(
+        &self,
+        hmonitor_raw: isize,
+    ) -> Option<(HMONITOR, RectPx, i32)> {
+        let tb = self
+            .monitors
+            .iter()
+            .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)?;
+        let mon_rect = tb.monitor.bounds;
+        let right_rect = tb
+            .base_layout
+            .right
+            .or_else(|| tb.right.as_ref().map(|w| w.rect()))
+            .unwrap_or(tb.base_layout.center);
+        let menu_floor_y = compute_tray_menu_floor_y(right_rect, mon_rect);
+        Some((HMONITOR(hmonitor_raw as *mut _), mon_rect, menu_floor_y))
+    }
+
+    fn is_pinned_session_menu_alive(session: &PinnedContextMenuSession) -> bool {
+        if session.saw_win32_menu {
+            return session.win32_menu_depth > 0;
+        }
+        if session.tracked_menu_hwnd_raw != 0 {
+            let tracked = HWND(session.tracked_menu_hwnd_raw as *mut _);
+            return is_window_visible_uncloaked(tracked);
+        }
+        false
+    }
+
+    /// Best-effort single reposition check for a newly opened tray context menu popup that still
+    /// extends below `menu_floor_y` (`right_segment_rect.top - 4`).
+    /// Calmly ignores `ERROR_ACCESS_DENIED` from antivirus/self-protected processes.
+    fn try_reposition_pinned_popup_above_bar(
+        &mut self,
+        candidate_hwnd_raw: isize,
+        is_win32_menu: bool,
+    ) {
+        let Some((session_hmon, session_mon_rect, session_floor_y)) =
+            self.pinned_menu_session.as_ref().and_then(|s| {
+                if s.repositioned_once {
+                    None
+                } else {
+                    Some((s.hmonitor_raw, s.monitor_rect, s.menu_floor_y))
+                }
+            })
+        else {
+            return;
+        };
+
+        let menu_hwnd = if is_win32_menu {
+            let direct = if candidate_hwnd_raw != 0 {
+                Some(HWND(candidate_hwnd_raw as *mut _))
+            } else {
+                None
+            }
+            .filter(|&h| is_window_visible_uncloaked(h) && window_class_name(h) == "#32768");
+
+            direct.or_else(|| {
+                unsafe { FindWindowW(w!("#32768"), PCWSTR::null()) }
+                    .ok()
+                    .filter(|&h| is_window_visible_uncloaked(h))
+            })
+        } else if candidate_hwnd_raw != 0 {
+            let h = HWND(candidate_hwnd_raw as *mut _);
+            if is_window_visible_uncloaked(h) {
+                Some(h)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(menu_hwnd) = menu_hwnd else {
+            return;
+        };
+        let Some(menu_rect) = read_window_rect_px(menu_hwnd) else {
+            return;
+        };
+        if menu_rect.width() < 16 || menu_rect.height() < 16 {
+            return;
+        }
+
+        let popup_hmon_raw =
+            unsafe { MonitorFromWindow(menu_hwnd, MONITOR_DEFAULTTONEAREST).0 as isize };
+        let (target_mon_rect, target_floor_y) = if popup_hmon_raw == session_hmon {
+            (session_mon_rect, session_floor_y)
+        } else if let Some((_, mon_rect, floor_y)) =
+            self.compute_tray_menu_floor_for_monitor(popup_hmon_raw)
+        {
+            (mon_rect, floor_y)
+        } else {
+            (session_mon_rect, session_floor_y)
+        };
+
+        let Some(new_top) =
+            compute_repositioned_popup_top(menu_rect, target_floor_y, target_mon_rect)
+        else {
+            return;
+        };
+
+        if let Some(sess) = self.pinned_menu_session.as_mut() {
+            sess.repositioned_once = true;
+        }
+
+        let res = unsafe {
+            SetWindowPos(
+                menu_hwnd,
+                None,
+                menu_rect.left,
+                new_top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        match res {
+            Ok(()) => debug!(
+                hwnd = format_args!("0x{:X}", menu_hwnd.0 as isize),
+                old_rect = ?menu_rect,
+                new_top,
+                menu_floor_y = target_floor_y,
+                "Repositioned tray context menu popup above right segment"
+            ),
+            Err(err) => debug!(
+                hwnd = format_args!("0x{:X}", menu_hwnd.0 as isize),
+                old_rect = ?menu_rect,
+                new_top,
+                menu_floor_y = target_floor_y,
+                error = %err,
+                "Best-effort SetWindowPos on tray context menu popup denied/failed; ignoring"
+            ),
+        }
+    }
+
     fn reset_stuck_overflow_context_menu(&mut self) {
+        let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
         debug!(
             was_active = self.overflow_context_menu_active,
             fallback_hmon = ?self.fallback_overflow_hmonitor,
             has_pinned_session = self.pinned_menu_session.is_some(),
             "Auto-resetting stuck overflow_context_menu_active after 1200ms menu guard timeout"
         );
-        if self.pinned_menu_session.is_some() {
+        if let Some(session) = self.pinned_menu_session.as_ref() {
+            if Self::is_pinned_session_menu_alive(session) {
+                debug!(
+                    tracked_hwnd = format_args!("0x{:X}", session.tracked_menu_hwnd_raw),
+                    saw_win32_menu = session.saw_win32_menu,
+                    win32_menu_depth = session.win32_menu_depth,
+                    "1200ms menu guard fired while pinned tray menu is still visibly open; preserving HWND_NOTOPMOST"
+                );
+                self.release_rmb_click_through();
+                return;
+            }
             self.end_pinned_context_menu_session();
             return;
         }
@@ -1981,6 +2175,7 @@ impl TaskbarManager {
     }
 
     fn end_pinned_context_menu_session(&mut self) {
+        let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
         let Some(session) = self.pinned_menu_session.take() else {
             return;
         };
@@ -1998,6 +2193,7 @@ impl TaskbarManager {
             hmonitor = session.hmonitor_raw,
             saw_win32_menu = session.saw_win32_menu,
             tracked_hwnd = format_args!("0x{:X}", session.tracked_menu_hwnd_raw),
+            repositioned_once = session.repositioned_once,
             elapsed_ms = session.started_at.elapsed().as_millis(),
             "Ended pinned tray icon context-menu session (LockChanged=false, HWND_TOPMOST restored)"
         );
@@ -2016,21 +2212,40 @@ impl TaskbarManager {
         self.rmb_started_at = Some(Instant::now());
         set_overflow_donor_probe_active(true);
 
-        // Hold bar visible via LockChanged(true) and lower Z-order + enable click-through on
-        // the right segment so ZBID_UIACCESS never blocks Shell_TrayWnd or the app's menu.
-        self.set_monitor_lock(hmonitor_raw, true);
+        let pre_click_fg_hwnd_raw = unsafe { GetForegroundWindow() }.0 as isize;
+        let (monitor_rect, menu_floor_y) =
+            if let Some((hmon, mon_rect, floor_y)) =
+                self.compute_tray_menu_floor_for_monitor(hmonitor_raw)
+            {
+                // Silently reserve rcWork.bottom = right_segment_rect.top - 4 (fWinIni = 0, NO
+                // SPIF_SENDCHANGE) BEFORE sending RMB so self-protected apps like QHSafeTray.exe
+                // anchor their popup cleanly above AuraBar's right segment without jittering windows.
+                let _ = NativeTaskbarGuard::begin_temporary_tray_menu_work_area(hmon, floor_y);
+                (mon_rect, floor_y)
+            } else {
+                (RectPx::default(), 0)
+            };
+
+        // Lower Z-order first so any shyness slide triggered by LockChanged(true) keeps
+        // HWND_NOTOPMOST, then enable click-through on the right segment for Phases 1-2.
         self.set_overflow_context_menu_active(true);
+        self.set_monitor_lock(hmonitor_raw, true);
         self.set_right_segments_click_through(true);
 
         let monitor = PinnedMenuMonitor::start(self.coordinator_hwnd);
         self.pinned_menu_session = Some(PinnedContextMenuSession {
             hmonitor_raw,
+            monitor_rect,
+            menu_floor_y,
             _monitor: monitor,
             started_at: Instant::now(),
             menu_opened_at: None,
             saw_win32_menu: false,
             win32_menu_depth: 0,
             tracked_menu_hwnd_raw: 0,
+            tracked_menu_pid: 0,
+            pre_click_fg_hwnd_raw,
+            repositioned_once: false,
         });
         if !self.coordinator_hwnd.is_invalid() {
             unsafe {
@@ -2062,24 +2277,30 @@ impl TaskbarManager {
         let mut should_end = false;
 
         for ev in events {
-            let Some(session) = self.pinned_menu_session.as_mut() else {
+            if self.pinned_menu_session.is_none() {
                 break;
-            };
+            }
             match ev.event {
                 EVENT_SYSTEM_MENUPOPUPSTART => {
-                    session.saw_win32_menu = true;
-                    session.win32_menu_depth = session.win32_menu_depth.saturating_add(1);
-                    if session.menu_opened_at.is_none() {
-                        session.menu_opened_at = Some(Instant::now());
+                    if let Some(session) = self.pinned_menu_session.as_mut() {
+                        session.saw_win32_menu = true;
+                        session.win32_menu_depth = session.win32_menu_depth.saturating_add(1);
+                        if session.menu_opened_at.is_none() {
+                            session.menu_opened_at = Some(Instant::now());
+                        }
                     }
+                    self.try_reposition_pinned_popup_above_bar(ev.hwnd_raw, true);
+                    let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
                     self.on_overflow_external_menu_started(ExternalMenuSignal::Win32MenuPopupStart);
                 }
                 EVENT_SYSTEM_MENUPOPUPEND => {
-                    if session.saw_win32_menu {
-                        session.win32_menu_depth = session.win32_menu_depth.saturating_sub(1);
-                        if session.win32_menu_depth == 0 {
-                            should_end = true;
-                            break;
+                    if let Some(session) = self.pinned_menu_session.as_mut() {
+                        if session.saw_win32_menu {
+                            session.win32_menu_depth = session.win32_menu_depth.saturating_sub(1);
+                            if session.win32_menu_depth == 0 {
+                                should_end = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -2092,35 +2313,81 @@ impl TaskbarManager {
                     let is_aurabar = pid == 0 || pid == our_pid;
                     let exe_path = if pid != 0 { process_image_path(pid) } else { None };
                     let is_explorer = is_explorer_exe(exe_path.as_deref());
-                    let is_visible = unsafe { IsWindow(Some(hwnd)).as_bool() }
-                        && unsafe { IsWindowVisible(hwnd).as_bool() }
-                        && !is_window_cloaked(hwnd);
+                    let is_visible = is_window_visible_uncloaked(hwnd);
                     let signal = ExternalMenuSignal::ForeignPopupWindow {
                         hwnd_raw: ev.hwnd_raw,
                         is_visible,
                         is_explorer,
                         is_aurabar,
                     };
+                    let after_right_down = !self.rmb_fsm.is_click_through_phase()
+                        || matches!(self.rmb_fsm.phase(), RmbDispatchPhase::RightDown { .. });
                     if signal.is_valid_foreign_popup() {
-                        if !self.rmb_fsm.is_click_through_phase() {
+                        if after_right_down {
+                            let popup_rect = read_window_rect_px(hwnd);
+                            let non_trivial_popup =
+                                popup_rect.is_some_and(|r| r.width() >= 16 && r.height() >= 16);
+                            if !non_trivial_popup {
+                                continue;
+                            }
+
+                            let mut should_try_reposition = false;
+                            let mut should_end_temp_work = false;
                             if let Some(sess) = self.pinned_menu_session.as_mut() {
                                 if sess.tracked_menu_hwnd_raw == 0 {
                                     sess.tracked_menu_hwnd_raw = ev.hwnd_raw;
+                                    sess.tracked_menu_pid = pid;
                                     if sess.menu_opened_at.is_none() {
                                         sess.menu_opened_at = Some(Instant::now());
                                     }
-                                } else if ev.event == EVENT_SYSTEM_FOREGROUND
-                                    && !sess.saw_win32_menu
-                                    && sess.tracked_menu_hwnd_raw != ev.hwnd_raw
-                                    && sess.menu_opened_at.is_some_and(|t| {
-                                        t.elapsed().as_millis() as u64 >= PINNED_MENU_OPEN_GRACE_MS
-                                    })
-                                {
-                                    should_end = true;
-                                    break;
+                                    should_try_reposition = true;
+                                    should_end_temp_work = true;
+                                } else if sess.tracked_menu_hwnd_raw == ev.hwnd_raw {
+                                    should_try_reposition = !sess.repositioned_once;
+                                    should_end_temp_work = true;
+                                } else if !sess.saw_win32_menu {
+                                    let prev_hwnd = HWND(sess.tracked_menu_hwnd_raw as *mut _);
+                                    let prev_visible = is_window_visible_uncloaked(prev_hwnd);
+                                    if pid != 0 && pid == sess.tracked_menu_pid {
+                                        // Same process opened a submenu or replaced an auxiliary
+                                        // window with the actual menu: keep HWND_NOTOPMOST active.
+                                        let new_area = popup_rect.map_or(0i64, |r| {
+                                            (r.width() as i64) * (r.height() as i64)
+                                        });
+                                        let prev_area = read_window_rect_px(prev_hwnd)
+                                            .map_or(0i64, |r| {
+                                                (r.width() as i64) * (r.height() as i64)
+                                            });
+                                        let within_grace = sess.menu_opened_at.is_none_or(|t| {
+                                            (t.elapsed().as_millis() as u64)
+                                                < PINNED_MENU_OPEN_GRACE_MS
+                                        });
+                                        if !prev_visible || (within_grace && new_area > prev_area) {
+                                            sess.tracked_menu_hwnd_raw = ev.hwnd_raw;
+                                            should_try_reposition = !sess.repositioned_once;
+                                        }
+                                        should_end_temp_work = true;
+                                    } else if ev.event == EVENT_SYSTEM_FOREGROUND
+                                        && !prev_visible
+                                        && sess.menu_opened_at.is_some_and(|t| {
+                                            t.elapsed().as_millis() as u64
+                                                >= PINNED_MENU_OPEN_GRACE_MS
+                                        })
+                                    {
+                                        should_end = true;
+                                        break;
+                                    }
                                 }
                             }
-                            self.on_overflow_external_menu_started(signal);
+                            if should_try_reposition {
+                                self.try_reposition_pinned_popup_above_bar(ev.hwnd_raw, false);
+                            }
+                            if should_end_temp_work {
+                                let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+                            }
+                            if !self.rmb_fsm.is_click_through_phase() {
+                                self.on_overflow_external_menu_started(signal);
+                            }
                         }
                     } else if ev.event == EVENT_SYSTEM_FOREGROUND
                         && !self.rmb_fsm.is_click_through_phase()
@@ -2129,6 +2396,9 @@ impl TaskbarManager {
                         if let Some(sess) = self.pinned_menu_session.as_ref() {
                             if !sess.saw_win32_menu
                                 && sess.tracked_menu_hwnd_raw != 0
+                                && !is_window_visible_uncloaked(HWND(
+                                    sess.tracked_menu_hwnd_raw as *mut _,
+                                ))
                                 && sess.menu_opened_at.is_some_and(|t| {
                                     t.elapsed().as_millis() as u64 >= PINNED_MENU_OPEN_GRACE_MS
                                 })
@@ -2160,19 +2430,65 @@ impl TaskbarManager {
     }
 
     fn poll_pinned_menu_watchdog(&mut self) {
-        let Some(session) = self.pinned_menu_session.as_ref() else {
+        if self.pinned_menu_session.is_none() {
             if !self.coordinator_hwnd.is_invalid() {
                 unsafe {
                     let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_PINNED_MENU_WATCHDOG);
                 }
             }
             return;
-        };
+        }
+
+        // Fallback adoption if a custom popup took foreground without emitting an observed
+        // post-RIGHTUP WinEvent (e.g. reused HWND or opened during RightDown).
+        if !self.rmb_fsm.is_click_through_phase() {
+            let need_adopt = self.pinned_menu_session.as_ref().and_then(|s| {
+                if !s.saw_win32_menu && s.tracked_menu_hwnd_raw == 0 {
+                    Some((s.pre_click_fg_hwnd_raw, s.monitor_rect))
+                } else {
+                    None
+                }
+            });
+            if let Some((pre_fg, mon_rect)) = need_adopt {
+                let fg = unsafe { GetForegroundWindow() };
+                let fg_raw = fg.0 as isize;
+                if fg_raw != 0 && fg_raw != pre_fg && is_window_visible_uncloaked(fg) {
+                    let our_pid = unsafe { GetCurrentProcessId() };
+                    let pid = window_process_id(fg);
+                    let is_aurabar = pid == 0 || pid == our_pid;
+                    let exe_path = if pid != 0 { process_image_path(pid) } else { None };
+                    let is_explorer = is_explorer_exe(exe_path.as_deref());
+                    if !is_aurabar && !is_explorer && is_popup_like_window(fg, mon_rect) {
+                        if let Some(sess) = self.pinned_menu_session.as_mut() {
+                            sess.tracked_menu_hwnd_raw = fg_raw;
+                            sess.tracked_menu_pid = pid;
+                            if sess.menu_opened_at.is_none() {
+                                sess.menu_opened_at = Some(Instant::now());
+                            }
+                        }
+                        self.try_reposition_pinned_popup_above_bar(fg_raw, false);
+                        let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+                        self.on_overflow_external_menu_started(
+                            ExternalMenuSignal::ForeignPopupWindow {
+                                hwnd_raw: fg_raw,
+                                is_visible: true,
+                                is_explorer: false,
+                                is_aurabar: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
 
         // Wait while RMB Phases 1-3 or 1200ms guard are actively managing the transition.
         if self.rmb_fsm.is_active() {
             return;
         }
+
+        let Some(session) = self.pinned_menu_session.as_ref() else {
+            return;
+        };
 
         let mut should_end = false;
         if session.saw_win32_menu {
@@ -2181,9 +2497,7 @@ impl TaskbarManager {
             }
         } else if session.tracked_menu_hwnd_raw != 0 {
             let tracked = HWND(session.tracked_menu_hwnd_raw as *mut _);
-            let still_visible = unsafe { IsWindow(Some(tracked)).as_bool() }
-                && unsafe { IsWindowVisible(tracked).as_bool() }
-                && !is_window_cloaked(tracked);
+            let still_visible = is_window_visible_uncloaked(tracked);
             let past_grace = session
                 .menu_opened_at
                 .is_none_or(|t| t.elapsed().as_millis() as u64 >= PINNED_MENU_OPEN_GRACE_MS);
@@ -2457,6 +2771,11 @@ impl TaskbarManager {
     pub fn begin_overflow_right_click(&mut self, index: usize, cursor_x: i32, cursor_y: i32) {
         self.cancel_tooltip();
         self.finish_overflow_donor_cleanup();
+        if let Some(hmon_raw) = self.fallback_overflow_hmonitor {
+            if let Some((hmon, _, floor_y)) = self.compute_tray_menu_floor_for_monitor(hmon_raw) {
+                let _ = NativeTaskbarGuard::begin_temporary_tray_menu_work_area(hmon, floor_y);
+            }
+        }
         self.rmb_started_at = Some(Instant::now());
         set_overflow_donor_probe_active(true);
         // Keep the overflow grid visible with temporary WS_EX_TRANSPARENT + HWND_NOTOPMOST
@@ -2479,6 +2798,11 @@ impl TaskbarManager {
     /// `RmbDispatchFsm` so Win32 menus trigger immediate early cleanup while custom popups respect
     /// the `120ms` Phase 3 guard.
     pub fn on_overflow_external_menu_started(&mut self, signal: ExternalMenuSignal) {
+        if !self.rmb_fsm.is_click_through_phase()
+            && (signal == ExternalMenuSignal::Win32MenuPopupStart || signal.is_valid_foreign_popup())
+        {
+            let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+        }
         let now_ms = self.rmb_now_ms();
         let actions = self
             .rmb_fsm
@@ -2489,6 +2813,7 @@ impl TaskbarManager {
     /// Immediately hides/restores any active overflow or `Shell_TrayWnd` donor windows and
     /// cancels pending RMB staging, cleanup, and menu-guard timers.
     pub fn finish_overflow_donor_cleanup(&mut self) {
+        let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
         let had_active_fsm = self.rmb_fsm.is_active();
         let actions = self.rmb_fsm.handle_event(RmbDispatchEvent::Abort);
         self.execute_rmb_actions(actions);
@@ -4402,6 +4727,9 @@ impl TaskbarManager {
     }
 
     pub fn assert_topmost(&self) {
+        if self.overflow_context_menu_active || self.native_overflow_lowering_active {
+            return;
+        }
         for tb in &self.monitors {
             tb.assert_topmost();
         }
@@ -4410,6 +4738,7 @@ impl TaskbarManager {
 
 impl Drop for TaskbarManager {
     fn drop(&mut self) {
+        let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
         self.kill_all_timers();
         self.finish_overflow_donor_cleanup();
         dismiss_and_hide_all_overflow_donors();

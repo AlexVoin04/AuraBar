@@ -35,8 +35,9 @@ use crate::taskbar::{
 use crate::win32::app_visibility::AppVisibilityMonitor;
 use crate::win32::failsafe::{
     any_monitor_work_area_needs_release, clear_coordinator_hwnd, is_applying_work_area,
-    is_work_area_release_active, register_emergency_hotkey, rehide_native_taskbar_if_active,
-    restore_native_taskbar_emergency, set_coordinator_hwnd,
+    is_temporary_tray_menu_work_area_active, is_work_area_release_active,
+    register_emergency_hotkey, rehide_native_taskbar_if_active, restore_native_taskbar_emergency,
+    set_coordinator_hwnd, should_allow_full_work_area_reapply,
     should_reapply_work_area_on_setting_change, unregister_emergency_hotkey,
     verify_and_reapply_work_areas, EMERGENCY_HOTKEY_ID,
 };
@@ -448,12 +449,14 @@ unsafe extern "system" fn coordinator_wnd_proc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            if should_reapply_work_area_on_setting_change(
-                is_work_area_release_active(),
-                is_applying_work_area(),
-                wparam.0,
-                any_monitor_work_area_needs_release(),
-            ) {
+            if !is_temporary_tray_menu_work_area_active()
+                && should_reapply_work_area_on_setting_change(
+                    is_work_area_release_active(),
+                    is_applying_work_area(),
+                    wparam.0,
+                    any_monitor_work_area_needs_release(),
+                )
+            {
                 if let Some(cell) = ptr.as_ref() {
                     if let Ok(mut state) = cell.try_borrow_mut() {
                         if !state.work_area_reapply_armed {
@@ -557,7 +560,10 @@ unsafe extern "system" fn coordinator_wnd_proc(
             LRESULT(0)
         }
         WM_APP_WORK_AREA_VERIFY => {
-            if is_work_area_release_active() {
+            if should_allow_full_work_area_reapply(
+                is_work_area_release_active(),
+                is_temporary_tray_menu_work_area_active(),
+            ) {
                 if let Some(cell) = ptr.as_ref() {
                     if let Ok(mut state) = cell.try_borrow_mut() {
                         state.work_area_verify_reason = "tray_wake_verify";
@@ -604,8 +610,10 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         state
                             .taskbar_manager
                             .reassert_topmost_after_native_taskbar_event();
-                        if is_work_area_release_active()
-                            && !state.work_area_reapply_armed
+                        if should_allow_full_work_area_reapply(
+                            is_work_area_release_active(),
+                            is_temporary_tray_menu_work_area_active(),
+                        ) && !state.work_area_reapply_armed
                             && any_monitor_work_area_needs_release()
                         {
                             let _ = SetTimer(
