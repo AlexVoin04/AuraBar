@@ -16,21 +16,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, IsWindowVisible, PostMessageW, CHILDID_SELF, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
-    GW_OWNER, OBJID_WINDOW, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
+    GWL_STYLE, GW_OWNER, OBJID_WINDOW, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 use crate::shyness::occlusion::{
     is_classic_start_class, is_shell_overlay_host_exe, is_task_view_window,
     probe_foreground_shell_overlay, ShellOverlayWindowInfo,
 };
+use crate::win32::failsafe::{
+    is_native_tray_probe_active, is_overflow_donor_active, is_shell_tray_hit_test_active,
+    is_shell_tray_wake_active, primary_taskbar_hwnd_raw,
+};
 use crate::win32::window_util::{
     display_name_from_path, is_window_cloaked, normalize_launch_id, process_image_path,
     read_window_app_properties, resolve_launch_command_fs, window_class_name, window_process_id,
     window_title,
 };
-use crate::win32::WM_APP_WIN_EVENT;
+use crate::win32::{TRAY_EVENT_PINNED_CHANGED, WM_APP_TRAY_EVENT, WM_APP_WIN_EVENT};
 
 const MAX_QUEUED_EVENTS: usize = 512;
 
@@ -45,6 +50,10 @@ const IGNORED_TASKBAR_CLASSES: &[&str] = &[
     "AuraBarCoordinatorWindow",
     "AuraBarEdgeTriggerWindow",
     "AuraBarPopupMenuWindow",
+    "AuraBarTooltipWindow",
+    "ControlCenterWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "NotifyIconOverflowWindow",
     "Windows.UI.Core.CoreWindow",
     "Shell_InputSwitchTopLevelWindow",
     "MultitaskingViewFrame",
@@ -88,11 +97,14 @@ pub struct TrackerDelta {
     pub minimize_changed: bool,
     pub cloak_changed: bool,
     pub show_or_hide_changed: bool,
+    pub native_taskbar_resuppressed: bool,
 }
 
 thread_local! {
     static WIN_EVENT_TARGET_HWND: Cell<isize> = const { Cell::new(0) };
     static WIN_EVENT_POSTED: Cell<bool> = const { Cell::new(false) };
+    static PINNED_TRAY_EVENT_POSTED: Cell<bool> = const { Cell::new(false) };
+    static NATIVE_TASKBAR_RESUPPRESSED: Cell<bool> = const { Cell::new(false) };
     static WIN_EVENT_QUEUE: RefCell<VecDeque<RawWinEvent>> = const { RefCell::new(VecDeque::new()) };
 }
 
@@ -116,6 +128,8 @@ impl WinEventHooks {
     fn install(coordinator_hwnd: HWND) -> Self {
         WIN_EVENT_TARGET_HWND.with(|c| c.set(coordinator_hwnd.0 as isize));
         WIN_EVENT_POSTED.with(|c| c.set(false));
+        PINNED_TRAY_EVENT_POSTED.with(|c| c.set(false));
+        NATIVE_TASKBAR_RESUPPRESSED.with(|c| c.set(false));
         WIN_EVENT_QUEUE.with(|q| q.borrow_mut().clear());
 
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -154,6 +168,8 @@ impl Drop for WinEventHooks {
         }
         WIN_EVENT_TARGET_HWND.with(|c| c.set(0));
         WIN_EVENT_POSTED.with(|c| c.set(false));
+        PINNED_TRAY_EVENT_POSTED.with(|c| c.set(false));
+        NATIVE_TASKBAR_RESUPPRESSED.with(|c| c.set(false));
         WIN_EVENT_QUEUE.with(|q| q.borrow_mut().clear());
     }
 }
@@ -167,6 +183,37 @@ unsafe extern "system" fn win_event_proc(
     _event_thread: u32,
     _event_time: u32,
 ) {
+    let hwnd_raw = hwnd.0 as isize;
+    let target_raw = WIN_EVENT_TARGET_HWND.with(Cell::get);
+    if target_raw == 0 {
+        return;
+    }
+
+    // Lightweight event-driven trigger for Shell_TrayWnd child create/destroy changes
+    // (0% CPU when idle; skipped during AuraBar's own tray probes/RMB phases).
+    if matches!(event, EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY)
+        && !hwnd.is_invalid()
+        && !PINNED_TRAY_EVENT_POSTED.with(Cell::get)
+        && !is_native_tray_probe_active()
+        && !is_shell_tray_wake_active()
+        && !is_shell_tray_hit_test_active()
+        && !is_overflow_donor_active()
+    {
+        let tray_raw = primary_taskbar_hwnd_raw();
+        if tray_raw != 0
+            && (hwnd_raw == tray_raw || GetAncestor(hwnd, GA_ROOT).0 as isize == tray_raw)
+        {
+            PINNED_TRAY_EVENT_POSTED.with(|f| f.set(true));
+            let target = HWND(target_raw as *mut _);
+            let _ = PostMessageW(
+                Some(target),
+                WM_APP_TRAY_EVENT,
+                WPARAM(TRAY_EVENT_PINNED_CHANGED),
+                LPARAM(0),
+            );
+        }
+    }
+
     let is_system = matches!(
         event,
         EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND
@@ -179,9 +226,16 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
 
-    let hwnd_raw = hwnd.0 as isize;
-    let target_raw = WIN_EVENT_TARGET_HWND.with(Cell::get);
-    if target_raw == 0 {
+    if matches!(
+        event,
+        EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_OBJECT_LOCATIONCHANGE
+    ) && crate::win32::failsafe::handle_native_taskbar_win_event(hwnd)
+    {
+        NATIVE_TASKBAR_RESUPPRESSED.with(|f| f.set(true));
+        if !WIN_EVENT_POSTED.with(|flag| flag.replace(true)) {
+            let target = HWND(target_raw as *mut _);
+            let _ = PostMessageW(Some(target), WM_APP_WIN_EVENT, WPARAM(0), LPARAM(0));
+        }
         return;
     }
 
@@ -468,7 +522,33 @@ pub struct WindowTracker {
     by_hwnd: HashMap<isize, TrackedWindow>,
     sorted: Vec<TrackedWindow>,
     active_hwnd_raw: isize,
+    last_non_aurabar_fg_hwnd_raw: isize,
     next_seq: u64,
+}
+
+/// Pure filter deciding whether a foreground window may update `last_non_aurabar_fg_hwnd_raw`.
+/// Rejects AuraBar's own process, native taskbar/tray hosts, popup menus (`#32768`,
+/// `Xaml_WindowedPopupClass`), tooltips (`tooltips_class32`), desktop (`Progman`/`WorkerW`),
+/// `AuraBar*` classes, and Windows shell overlay hosts.
+pub fn should_record_last_non_aurabar_foreground(
+    hwnd_raw: isize,
+    pid: u32,
+    our_pid: u32,
+    class_name: &str,
+    exe_path: Option<&str>,
+) -> bool {
+    if hwnd_raw == 0 || pid == 0 || pid == our_pid {
+        return false;
+    }
+    if crate::win32::failsafe::is_native_taskbar_class(class_name)
+        || crate::tray::layout_lang::is_ignored_layout_window_class(class_name)
+    {
+        return false;
+    }
+    if is_shell_overlay_host_exe(exe_path) {
+        return false;
+    }
+    true
 }
 
 impl WindowTracker {
@@ -480,10 +560,38 @@ impl WindowTracker {
             by_hwnd: HashMap::new(),
             sorted: Vec::new(),
             active_hwnd_raw: 0,
+            last_non_aurabar_fg_hwnd_raw: 0,
             next_seq: 1,
         };
         tracker.rescan_all();
         tracker
+    }
+
+    fn update_last_non_aurabar_foreground(&mut self) {
+        if crate::shyness::occlusion::is_overflow_donor_probe_active() {
+            return;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            return;
+        }
+        let pid = window_process_id(fg);
+        let cls = window_class_name(fg);
+        let exe = if pid != 0 && pid != self.our_pid {
+            process_image_path(pid)
+        } else {
+            None
+        };
+        if !should_record_last_non_aurabar_foreground(
+            fg.0 as isize,
+            pid,
+            self.our_pid,
+            &cls,
+            exe.as_deref(),
+        ) {
+            return;
+        }
+        self.last_non_aurabar_fg_hwnd_raw = fg.0 as isize;
     }
 
     /// Drains all queued out-of-context WinEvents and re-arms the posted notification flag.
@@ -492,10 +600,22 @@ impl WindowTracker {
         WIN_EVENT_QUEUE.with(|q| q.borrow_mut().drain(..).collect())
     }
 
+    /// Returns and clears whether a native taskbar window was reactively re-suppressed
+    /// inside `win_event_proc` since the previous drain.
+    pub fn take_native_taskbar_resuppressed() -> bool {
+        NATIVE_TASKBAR_RESUPPRESSED.with(|f| f.replace(false))
+    }
+
+    /// Resets the coalescing latch for `Shell_TrayWnd` create/destroy pinned-tray notifications.
+    pub fn clear_pinned_tray_event_posted() {
+        PINNED_TRAY_EVENT_POSTED.with(|f| f.set(false));
+    }
+
     /// Performs a full `EnumWindows` scan while preserving existing window ordering.
     pub fn rescan_all(&mut self) {
         let active_hwnd_raw = resolve_effective_foreground_hwnd();
         self.active_hwnd_raw = active_hwnd_raw;
+        self.update_last_non_aurabar_foreground();
 
         let mut ctx = EnumWindowsCtx {
             our_pid: self.our_pid,
@@ -580,6 +700,8 @@ impl WindowTracker {
                             "EVENT_SYSTEM_FOREGROUND matched shell overlay directly"
                         );
                         delta.foreground_overlay = Some(overlay_info);
+                    } else {
+                        self.update_last_non_aurabar_foreground();
                     }
                     let fg = resolve_effective_foreground_hwnd();
                     if self.update_active_flags(fg) {
@@ -718,6 +840,10 @@ impl WindowTracker {
     pub fn active_hwnd_raw(&self) -> isize {
         self.active_hwnd_raw
     }
+
+    pub fn last_foreground_hwnd_raw(&self) -> isize {
+        self.last_non_aurabar_fg_hwnd_raw
+    }
 }
 
 #[cfg(test)]
@@ -735,5 +861,60 @@ mod tests {
             "class:notepad"
         );
         assert_eq!(normalize_app_id(Some("   "), "", 99), "hwnd:99");
+    }
+
+    #[test]
+    fn last_non_aurabar_foreground_filter_rejects_tray_popups_and_aurabar() {
+        let our_pid = 4242;
+        for cls in [
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "TopLevelWindowForOverflowXamlIsland",
+            "NotifyIconOverflowWindow",
+            "#32768",
+            "Xaml_WindowedPopupClass",
+            "tooltips_class32",
+            "Progman",
+            "WorkerW",
+            "AuraBarSegmentWindow",
+            "AuraBarPopupMenuWindow",
+            "AuraBarOverflowGridWindow",
+        ] {
+            assert!(
+                !should_record_last_non_aurabar_foreground(
+                    0x5000,
+                    1234,
+                    our_pid,
+                    cls,
+                    Some("C:\\Windows\\explorer.exe"),
+                ),
+                "class {cls} must never overwrite last_non_aurabar_foreground"
+            );
+        }
+
+        // Own PID and null HWND are rejected.
+        assert!(!should_record_last_non_aurabar_foreground(
+            0x5001,
+            our_pid,
+            our_pid,
+            "Notepad",
+            Some("C:\\Program Files\\AuraBar\\aurabar.exe"),
+        ));
+        assert!(!should_record_last_non_aurabar_foreground(
+            0,
+            1234,
+            our_pid,
+            "Notepad",
+            Some("C:\\Windows\\System32\\notepad.exe"),
+        ));
+
+        // Normal user app foreground updates last_non_aurabar_foreground.
+        assert!(should_record_last_non_aurabar_foreground(
+            0x6001,
+            5555,
+            our_pid,
+            "Notepad",
+            Some("C:\\Windows\\System32\\notepad.exe"),
+        ));
     }
 }

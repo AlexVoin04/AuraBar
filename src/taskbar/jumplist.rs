@@ -463,22 +463,31 @@ fn query_shell_item_display_name(parsing_name: &str) -> Option<String> {
 }
 
 fn read_exe_version_display_name(exe_path: &str) -> Option<String> {
+    let (desc, prod) = read_exe_version_strings(exe_path);
+    desc.or(prod)
+}
+
+/// Reads `(FileDescription, ProductName)` from a PE executable's version info block.
+pub fn read_exe_version_strings(exe_path: &str) -> (Option<String>, Option<String>) {
     let wide = to_wide_null(exe_path.trim().trim_matches('"'));
     let mut handle = 0u32;
     let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), Some(&mut handle)) };
     if size == 0 || size > MAX_VERSION_INFO_BYTES {
-        return None;
+        return (None, None);
     }
 
     let mut buffer = vec![0u8; size as usize];
-    unsafe {
+    if unsafe {
         GetFileVersionInfoW(
             PCWSTR(wide.as_ptr()),
             None,
             size,
             buffer.as_mut_ptr().cast::<c_void>(),
         )
-        .ok()?;
+    }
+    .is_err()
+    {
+        return (None, None);
     }
 
     let mut translations: Vec<(u16, u16)> = Vec::new();
@@ -509,7 +518,7 @@ fn read_exe_version_display_name(exe_path: &str) -> Option<String> {
         }
     }
 
-    for key in ["FileDescription", "ProductName"] {
+    let query_key = |key: &str| -> Option<String> {
         for &(lang, cp) in &translations {
             let sub_block = to_wide_null(&format!("\\StringFileInfo\\{lang:04X}{cp:04X}\\{key}"));
             let mut val_ptr: *mut c_void = ptr::null_mut();
@@ -533,9 +542,10 @@ fn read_exe_version_display_name(exe_path: &str) -> Option<String> {
                 }
             }
         }
-    }
+        None
+    };
 
-    None
+    (query_key("FileDescription"), query_key("ProductName"))
 }
 
 fn known_folder_path(folder_id: &GUID) -> Option<String> {

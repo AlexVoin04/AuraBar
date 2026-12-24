@@ -6,6 +6,28 @@ pub mod segment;
 pub mod window_tracker;
 
 pub use popup_menu::{show_fluent_popup_menu, PendingPopupMenu, PopupMenuCommand};
+pub use crate::tray::overflow_popup::{
+    show_overflow_grid_popup, OverflowGridAction, OverflowGridItem, PendingOverflowGrid,
+};
+
+pub enum PendingPopup {
+    Menu(PendingPopupMenu),
+    OverflowList(PendingPopupMenu),
+    OverflowGrid(PendingOverflowGrid),
+}
+
+impl PendingPopup {
+    pub fn hmonitor_raw(&self) -> isize {
+        match self {
+            Self::Menu(m) | Self::OverflowList(m) => m.hmonitor_raw,
+            Self::OverflowGrid(g) => g.hmonitor_raw,
+        }
+    }
+
+    pub fn is_overflow(&self) -> bool {
+        matches!(self, Self::OverflowList(_) | Self::OverflowGrid(_))
+    }
+}
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -13,22 +35,30 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
-use windows::core::Result;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_S, VK_TAB};
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_N, VK_S, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, KillTimer, PostMessageW, SetTimer, WM_CLOSE,
+    FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindow,
+    IsWindowVisible, KillTimer, PostMessageW, SetCursorPos, SetTimer, SetWindowPos,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUPOPUPSTART, GWL_EXSTYLE, GWL_STYLE, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, WM_CLOSE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::config::AuraConfig;
+use crate::config::{AuraConfig, OverflowMode, OverflowStyle};
 use crate::render::icons::IconCache;
 use crate::render::RenderContext;
 use crate::settings_ui::is_settings_available;
 use crate::shyness::occlusion::{
-    evaluate_monitors_occlusion_with_hints, find_shell_overlay_window,
-    reposition_shell_overlay_window, ActiveShellOverlay, MonitorOcclusionTarget,
-    OcclusionEvaluation, ShellOverlayKind, ShellOverlayWindowInfo,
+    evaluate_monitors_occlusion_with_hints_and_pending, find_shell_overlay_window, is_explorer_exe,
+    reposition_shell_overlay_window_aligned, set_overflow_donor_probe_active, ActiveShellOverlay,
+    MonitorOcclusionTarget, OcclusionEvaluation, OverlayHorizontalAlign, ShellOverlayKind,
+    ShellOverlayWindowInfo,
 };
 use crate::shyness::trigger::{EdgeTriggerWindow, TriggerUiEvent};
 use crate::shyness::{
@@ -44,18 +74,47 @@ use crate::taskbar::layout::{compute_monitor_layout, MonitorLayout, SegmentKind}
 use crate::taskbar::popup_menu::{MenuGlyph, MenuRow, MenuRowIcon};
 use crate::taskbar::segment::{SegmentUiEvent, SegmentWindow};
 use crate::taskbar::window_tracker::TrackedWindow;
-use crate::tray::{placeholder_label as tray_placeholder_label, RIGHT_SEGMENT_DEFAULT_WIDTH_DIP};
+use crate::tray::items::{build_right_items, TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
+use crate::tray::layout_lang::{
+    fallback_switch_with_win_space, request_layout_switch, KeyboardLayoutState,
+};
+use crate::tray::overflow::{
+    cleanup_overflow_donors_after_rmb, compute_repositioned_popup_top, compute_tray_menu_floor_y,
+    dismiss_and_hide_all_overflow_donors, dismiss_explorer_tooltips, dismiss_native_overflow,
+    is_native_overflow_visible, log_tray_donor_states, prepare_all_overflow_donors_invisibly,
+    probe_overflow_window_status, restore_all_overflow_donors_visible_for_native,
+    send_synthetic_right_up, should_invoke_chevron_to_open,
+    should_retry_partial_overflow_hydration, ExternalMenuSignal, PendingOverflowAnchor,
+    RightClickDispatchOutcome, RmbDispatchAction, RmbDispatchEvent, RmbDispatchFsm,
+    RmbDispatchPhase, RmbDonorKind, SnapshotCommitDecision, TrayIconSource,
+    OVERFLOW_RMB_HYDRATE_MAX_ATTEMPTS, OVERFLOW_RMB_HYDRATE_RETRY_DELAY_MS,
+};
+use crate::tray::overflow_popup::{
+    close_active_overflow_grid, is_overflow_grid_open, notify_overflow_grid_rmb_injected,
+    set_active_overflow_grid_click_through, update_active_overflow_grid_items,
+};
+use crate::tray::pinned::{drain_pinned_menu_events, PinnedMenuMonitor};
+use crate::tray::TrayService;
 use crate::win32::dpi::dip_to_px;
+use crate::win32::failsafe::{
+    is_overflow_donor_active, is_shell_tray_hit_test_active, is_shell_tray_wake_active,
+    set_shell_tray_hit_testable, sleep_shell_tray_after_overflow_wake, wake_shell_tray_invisibly,
+    NativeTaskbarGuard,
+};
 use crate::win32::monitor::{enumerate_monitors, MonitorInfo, RectPx};
 use crate::win32::window_util::{
-    launch_command, normalize_launch_id, send_escape_key, send_win_combo, send_win_key,
-    toggle_or_activate_window,
+    is_window_cloaked, launch_command, normalize_launch_id, process_image_path, send_escape_key,
+    send_win_combo, send_win_key, toggle_or_activate_window, window_class_name, window_process_id,
+};
+use crate::win32::{
+    TRAY_EVENT_AUDIO_DEVICE_CHANGED, TRAY_EVENT_NETWORK_CHANGED, TRAY_EVENT_PINNED_CHANGED,
+    TRAY_EVENT_VOLUME_CHANGED,
 };
 
 pub const STAGE1_LEFT_WIDTH_DIP: f32 = 140.0;
 pub const STAGE1_PRIMARY_CENTER_WIDTH_DIP: f32 = 320.0;
 pub const STAGE1_SECONDARY_CENTER_WIDTH_DIP: f32 = 220.0;
-pub const STAGE1_RIGHT_WIDTH_DIP: f32 = RIGHT_SEGMENT_DEFAULT_WIDTH_DIP;
+pub const STAGE1_RIGHT_WIDTH_DIP: f32 = 210.0;
 
 /// Debounce timer ID for coalescing `EVENT_OBJECT_LOCATIONCHANGE` occlusion scans.
 pub const TIMER_OCCLUSION_DEBOUNCE: usize = 900;
@@ -66,17 +125,137 @@ pub const TIMER_SYSTEM_OVERLAY_SWITCH: usize = 901;
 /// One-shot timer ID verifying overlay monitor placement after launch or `SetWindowPos`.
 pub const TIMER_OVERLAY_REPOSITION_VERIFY: usize = 902;
 
+/// Minute-aligned (or second-aligned) timer updating the right-segment clock.
+pub const TIMER_CLOCK: usize = 903;
+
+/// Conditional 300ms poll detecting Alt+Shift/Win+Space inside a single window (ONLY when visible).
+pub const TIMER_KEYBOARD_LAYOUT_POLL: usize = 904;
+
+/// One-shot timer verifying `WM_INPUTLANGCHANGEREQUEST` took effect before `Win+Space` fallback.
+pub const TIMER_LAYOUT_SWITCH_VERIFY: usize = 905;
+
+/// One-shot hover timer delaying Fluent tooltip appearance by ~450ms.
+pub const TIMER_TRAY_TOOLTIP: usize = 906;
+
+/// One-shot timer checking whether the native Win11 / classic overflow flyout appeared (Variant A -> B).
+pub const TIMER_OVERFLOW_VERIFY: usize = 907;
+
+/// Conditional watchdog timer sleeping `Shell_TrayWnd` back to `SW_HIDE` if an overflow flyout closes
+/// without emitting a matching WinEvent.
+pub const TIMER_OVERFLOW_WAKE_GUARD: usize = 908;
+
+/// Short non-blocking timer staging Phase 1 hydration/settle and Phase 2 pointer-wake/down/up.
+pub const TIMER_OVERFLOW_RMB_STAGE: usize = 909;
+
+/// Delayed non-blocking timer (`350ms`) hiding and restoring donor window(s) after Phase 2c `RIGHTUP`.
+pub const TIMER_OVERFLOW_DONOR_CLEANUP: usize = 910;
+
+/// Failsafe non-blocking timer (`1200ms` from `RIGHTUP`) auto-resetting stuck
+/// `overflow_context_menu_active` and `ShynessStateMachine` lock if no external context menu opens.
+pub const TIMER_OVERFLOW_MENU_GUARD: usize = 912;
+
+/// One-shot debounce timer (`280ms`) coalescing event-driven pinned tray icon refreshes.
+pub const TIMER_PINNED_TRAY_DEBOUNCE: usize = 914;
+
+/// Conditional `120ms` watchdog active ONLY while an external RMB context menu opened from a
+/// pinned right-segment tray icon is open (0% CPU when idle).
+pub const TIMER_PINNED_MENU_WATCHDOG: usize = 915;
+
 /// Grace window accounting for Windows 11 light-dismiss triggered before `WM_LBUTTONUP`.
 pub const OVERLAY_LIGHT_DISMISS_GRACE_MS: u64 = 250;
 
 /// Delay before sending the target overlay hotkey after dismissing the previous overlay.
 pub const OVERLAY_SWITCH_DELAY_MS: u32 = 90;
 
-/// TTL for remembering the monitor where a Start or Search taskbar button was clicked.
+/// TTL for remembering the monitor where a shell overlay button was clicked.
 pub const PENDING_OVERLAY_TARGET_TTL_MS: u64 = 1000;
 
 /// Short verification delay catching XAML first-frame repositioning after overlay launch/move.
 pub const OVERLAY_REPOSITION_VERIFY_DELAY_MS: u32 = 50;
+
+const KEYBOARD_LAYOUT_POLL_MS: u32 = 300;
+const LAYOUT_SWITCH_VERIFY_MS: u32 = 90;
+const TRAY_TOOLTIP_DELAY_MS: u32 = 450;
+const OVERFLOW_POPULATE_RETRY_DELAY_MS: u32 = 50;
+const OVERFLOW_POPULATE_MAX_RETRIES: u8 = 4;
+const OVERFLOW_NATIVE_OPEN_DELAY_MS: u32 = 30;
+const OVERFLOW_NATIVE_VERIFY_DELAY_MS: u32 = 50;
+const OVERFLOW_NATIVE_MAX_RETRIES: u8 = 6;
+const OVERFLOW_WAKE_GUARD_MS: u32 = 400;
+const PINNED_TRAY_DEBOUNCE_MS: u32 = 280;
+const PINNED_MENU_WATCHDOG_MS: u32 = 120;
+const PINNED_MENU_OPEN_GRACE_MS: u64 = 200;
+const PINNED_MENU_IDLE_TIMEOUT_MS: u64 = 1500;
+
+struct PinnedContextMenuSession {
+    hmonitor_raw: isize,
+    monitor_rect: RectPx,
+    menu_floor_y: i32,
+    _monitor: PinnedMenuMonitor,
+    started_at: Instant,
+    menu_opened_at: Option<Instant>,
+    saw_win32_menu: bool,
+    win32_menu_depth: u32,
+    tracked_menu_hwnd_raw: isize,
+    tracked_menu_pid: u32,
+    pre_click_fg_hwnd_raw: isize,
+    repositioned_once: bool,
+}
+
+fn is_window_visible_uncloaked(hwnd: HWND) -> bool {
+    !hwnd.is_invalid()
+        && unsafe { IsWindow(Some(hwnd)).as_bool() }
+        && unsafe { IsWindowVisible(hwnd).as_bool() }
+        && !is_window_cloaked(hwnd)
+}
+
+fn read_window_rect_px(hwnd: HWND) -> Option<RectPx> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut r).is_ok() } {
+        Some(RectPx::from(r))
+    } else {
+        None
+    }
+}
+
+fn is_popup_like_window(hwnd: HWND, monitor_rect: RectPx) -> bool {
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let is_popup_style = (style & WS_POPUP.0) != 0
+        || (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0)) != 0;
+    if !is_popup_style {
+        return false;
+    }
+    let Some(rect) = read_window_rect_px(hwnd) else {
+        return false;
+    };
+    rect.width() >= 16
+        && rect.height() >= 16
+        && (monitor_rect.height() <= 0 || rect.height() < monitor_rect.height())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PendingOverflowPhase {
+    AwaitPopulation {
+        retries_left: u8,
+        last_overflow_count: Option<usize>,
+        started_at: Instant,
+    },
+    AwaitNativeOpen {
+        retries_left: u8,
+        repositioned_once: bool,
+        started_at: Instant,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingOverflowState {
+    anchor: PendingOverflowAnchor,
+    phase: PendingOverflowPhase,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingOverlayTarget {
@@ -105,6 +284,57 @@ pub enum DismissMethod {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayTriggerKind {
+    Start,
+    Search,
+    TaskView,
+    QuickSettings,
+    NotificationCenter,
+}
+
+impl From<SystemButtonKind> for OverlayTriggerKind {
+    fn from(btn: SystemButtonKind) -> Self {
+        match btn {
+            SystemButtonKind::Start => Self::Start,
+            SystemButtonKind::Search => Self::Search,
+            SystemButtonKind::TaskView => Self::TaskView,
+        }
+    }
+}
+
+impl OverlayTriggerKind {
+    pub fn to_system_button(self) -> Option<SystemButtonKind> {
+        match self {
+            Self::Start => Some(SystemButtonKind::Start),
+            Self::Search => Some(SystemButtonKind::Search),
+            Self::TaskView => Some(SystemButtonKind::TaskView),
+            Self::QuickSettings | Self::NotificationCenter => None,
+        }
+    }
+
+    pub fn to_shell_overlay_kind(self) -> Option<ShellOverlayKind> {
+        match self {
+            Self::Start => Some(ShellOverlayKind::Start),
+            Self::Search => Some(ShellOverlayKind::Search),
+            Self::QuickSettings => Some(ShellOverlayKind::QuickSettings),
+            Self::NotificationCenter => Some(ShellOverlayKind::NotificationCenter),
+            Self::TaskView => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayTriggerAction {
+    NoOp,
+    Dismiss(DismissMethod),
+    OpenImmediate(OverlayTriggerKind),
+    Switch {
+        dismiss_current: Option<DismissMethod>,
+        open_target: OverlayTriggerKind,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemButtonAction {
     NoOp,
     Dismiss(DismissMethod),
@@ -115,14 +345,23 @@ pub enum SystemButtonAction {
     },
 }
 
-/// Maps an active shell overlay to its corresponding taskbar system button.
-pub fn overlay_to_system_button(overlay: ActiveShellOverlay) -> Option<SystemButtonKind> {
+/// Maps an active shell overlay to its corresponding overlay trigger button.
+pub fn overlay_to_trigger(overlay: ActiveShellOverlay) -> Option<OverlayTriggerKind> {
     match overlay {
-        ActiveShellOverlay::None => None,
-        ActiveShellOverlay::Start { .. } => Some(SystemButtonKind::Start),
-        ActiveShellOverlay::Search { .. } => Some(SystemButtonKind::Search),
-        ActiveShellOverlay::TaskView => Some(SystemButtonKind::TaskView),
+        ActiveShellOverlay::None | ActiveShellOverlay::TrayOverflow { .. } => None,
+        ActiveShellOverlay::Start { .. } => Some(OverlayTriggerKind::Start),
+        ActiveShellOverlay::Search { .. } => Some(OverlayTriggerKind::Search),
+        ActiveShellOverlay::TaskView => Some(OverlayTriggerKind::TaskView),
+        ActiveShellOverlay::QuickSettings { .. } => Some(OverlayTriggerKind::QuickSettings),
+        ActiveShellOverlay::NotificationCenter { .. } => {
+            Some(OverlayTriggerKind::NotificationCenter)
+        }
     }
+}
+
+/// Maps an active shell overlay to its corresponding center-segment system button.
+pub fn overlay_to_system_button(overlay: ActiveShellOverlay) -> Option<SystemButtonKind> {
+    overlay_to_trigger(overlay).and_then(OverlayTriggerKind::to_system_button)
 }
 
 /// Resolves the overlay snapshot captured at `WM_LBUTTONDOWN`, falling back to a recently
@@ -144,10 +383,54 @@ pub fn resolve_overlay_on_press(
     ActiveShellOverlay::None
 }
 
-fn dismiss_method_for_button(btn: SystemButtonKind) -> DismissMethod {
+fn dismiss_method_for_trigger(btn: OverlayTriggerKind) -> DismissMethod {
     match btn {
-        SystemButtonKind::Start => DismissMethod::WinKey,
-        SystemButtonKind::Search | SystemButtonKind::TaskView => DismissMethod::Escape,
+        OverlayTriggerKind::Start => DismissMethod::WinKey,
+        OverlayTriggerKind::Search
+        | OverlayTriggerKind::TaskView
+        | OverlayTriggerKind::QuickSettings
+        | OverlayTriggerKind::NotificationCenter => DismissMethod::Escape,
+    }
+}
+
+/// Pure decision matrix for clicking any shell overlay trigger (`Start`, `Search`,
+/// `TaskView`, `QuickSettings`, `NotificationCenter`) with Windows 11 light-dismiss awareness.
+pub fn decide_overlay_trigger_action(
+    overlay_on_press: ActiveShellOverlay,
+    current_active: ActiveShellOverlay,
+    target: OverlayTriggerKind,
+) -> OverlayTriggerAction {
+    let on_press_kind = overlay_to_trigger(overlay_on_press);
+    let current_kind = overlay_to_trigger(current_active);
+
+    match on_press_kind {
+        Some(pressed) if pressed == target => match current_kind {
+            Some(cur) if cur == target => {
+                OverlayTriggerAction::Dismiss(dismiss_method_for_trigger(target))
+            }
+            Some(_) => OverlayTriggerAction::Dismiss(DismissMethod::Escape),
+            None => OverlayTriggerAction::NoOp,
+        },
+        Some(_) => {
+            if current_kind == Some(target) {
+                OverlayTriggerAction::NoOp
+            } else {
+                OverlayTriggerAction::Switch {
+                    dismiss_current: current_kind.map(|_| DismissMethod::Escape),
+                    open_target: target,
+                }
+            }
+        }
+        None => match current_kind {
+            Some(cur) if cur == target => {
+                OverlayTriggerAction::Dismiss(dismiss_method_for_trigger(target))
+            }
+            Some(_) => OverlayTriggerAction::Switch {
+                dismiss_current: Some(DismissMethod::Escape),
+                open_target: target,
+            },
+            None => OverlayTriggerAction::OpenImmediate(target),
+        },
     }
 }
 
@@ -158,38 +441,54 @@ pub fn decide_system_button_action(
     current_active: ActiveShellOverlay,
     target: SystemButtonKind,
 ) -> SystemButtonAction {
-    let on_press_kind = overlay_to_system_button(overlay_on_press);
-    let current_kind = overlay_to_system_button(current_active);
-
-    match on_press_kind {
-        Some(pressed) if pressed == target => match current_kind {
-            Some(cur) if cur == target => {
-                SystemButtonAction::Dismiss(dismiss_method_for_button(target))
-            }
-            Some(_) => SystemButtonAction::Dismiss(DismissMethod::Escape),
-            None => SystemButtonAction::NoOp,
-        },
-        Some(_) => {
-            if current_kind == Some(target) {
-                SystemButtonAction::NoOp
-            } else {
-                SystemButtonAction::Switch {
-                    dismiss_current: current_kind.map(|_| DismissMethod::Escape),
-                    open_target: target,
-                }
-            }
+    match decide_overlay_trigger_action(overlay_on_press, current_active, target.into()) {
+        OverlayTriggerAction::NoOp => SystemButtonAction::NoOp,
+        OverlayTriggerAction::Dismiss(m) => SystemButtonAction::Dismiss(m),
+        OverlayTriggerAction::OpenImmediate(t) => {
+            SystemButtonAction::OpenImmediate(t.to_system_button().unwrap_or(target))
         }
-        None => match current_kind {
-            Some(cur) if cur == target => {
-                SystemButtonAction::Dismiss(dismiss_method_for_button(target))
-            }
-            Some(_) => SystemButtonAction::Switch {
-                dismiss_current: Some(DismissMethod::Escape),
-                open_target: target,
-            },
-            None => SystemButtonAction::OpenImmediate(target),
+        OverlayTriggerAction::Switch {
+            dismiss_current,
+            open_target,
+        } => SystemButtonAction::Switch {
+            dismiss_current,
+            open_target: open_target.to_system_button().unwrap_or(target),
         },
     }
+}
+
+/// Pure guard deciding whether keyboard layout indicator updates (`EVENT_SYSTEM_FOREGROUND`
+/// and `TIMER_KEYBOARD_LAYOUT_POLL`) must stay frozen while a tray donor probe or external
+/// tray context menu session (including `PinnedContextMenuSession`) is active.
+pub fn should_freeze_keyboard_layout_updates(
+    overflow_donor_probe_active: bool,
+    overflow_context_menu_active: bool,
+    pinned_menu_session_active: bool,
+) -> bool {
+    overflow_donor_probe_active || overflow_context_menu_active || pinned_menu_session_active
+}
+
+/// Applies `candidate` keyboard layout state to `current` only when tray-session freeze is inactive.
+/// Returns `true` when `current` changed.
+pub fn apply_keyboard_layout_if_unfrozen(
+    current: &mut KeyboardLayoutState,
+    candidate: KeyboardLayoutState,
+    overflow_donor_probe_active: bool,
+    overflow_context_menu_active: bool,
+    pinned_menu_session_active: bool,
+) -> bool {
+    if should_freeze_keyboard_layout_updates(
+        overflow_donor_probe_active,
+        overflow_context_menu_active,
+        pinned_menu_session_active,
+    ) {
+        return false;
+    }
+    if *current == candidate {
+        return false;
+    }
+    *current = candidate;
+    true
 }
 
 pub fn stage1_desired_widths(is_primary: bool) -> (f32, f32, f32) {
@@ -225,7 +524,7 @@ pub struct MonitorTaskbar {
     base_layout: MonitorLayout,
     left: Option<SegmentWindow>,
     center: SegmentWindow,
-    right: SegmentWindow,
+    right: Option<SegmentWindow>,
     trigger: EdgeTriggerWindow,
     shyness: ShynessStateMachine,
     popup_locked: bool,
@@ -234,6 +533,7 @@ pub struct MonitorTaskbar {
     slide_progress_permille: u16,
     anim_last_tick: Option<Instant>,
     center_items: Vec<CenterItemLayout>,
+    right_items: Vec<TrayItemLayout>,
     delay_timer_id: usize,
     anim_timer_id: usize,
     keep_alive_timer_id: usize,
@@ -247,16 +547,24 @@ impl MonitorTaskbar {
         monitor: MonitorInfo,
         coordinator_hwnd: HWND,
         config: &AuraConfig,
+        tray_snapshot: &TrayVisualSnapshot,
         render_ctx: &Rc<RenderContext>,
         icon_cache: &Rc<RefCell<IconCache>>,
     ) -> Result<Self> {
-        let (_, center_w, right_w) = stage1_desired_widths(monitor.is_primary);
+        let (_, center_w, _) = stage1_desired_widths(monitor.is_primary);
+        let right_plan = build_right_items(
+            &config.tray,
+            &config.taskbar,
+            monitor.is_primary,
+            tray_snapshot,
+        );
+        let desired_right_dip = right_plan.as_ref().map_or(0.0, |p| p.desired_right_dip);
         let base_layout = compute_monitor_layout(
             &monitor,
             &config.taskbar,
             STAGE1_LEFT_WIDTH_DIP,
             center_w,
-            right_w,
+            desired_right_dip,
         );
 
         let left = match base_layout.left {
@@ -288,18 +596,25 @@ impl MonitorTaskbar {
             Rc::clone(icon_cache),
         )?;
 
-        let right = SegmentWindow::create(
-            SegmentKind::Right,
-            monitor.hmonitor_raw,
-            coordinator_hwnd,
-            base_layout.right,
-            monitor.dpi_x,
-            tray_placeholder_label().to_string(),
-            config.appearance.clone(),
-            config.taskbar.size_preset,
-            Rc::clone(render_ctx),
-            Rc::clone(icon_cache),
-        )?;
+        let (right, right_items) = match (base_layout.right, right_plan) {
+            (Some(rect), Some(plan)) => {
+                let mut win = SegmentWindow::create(
+                    SegmentKind::Right,
+                    monitor.hmonitor_raw,
+                    coordinator_hwnd,
+                    rect,
+                    monitor.dpi_x,
+                    String::new(),
+                    config.appearance.clone(),
+                    config.taskbar.size_preset,
+                    Rc::clone(render_ctx),
+                    Rc::clone(icon_cache),
+                )?;
+                win.set_right_model(plan.items.clone(), tray_snapshot.clone());
+                (Some(win), plan.items)
+            }
+            _ => (None, Vec::new()),
+        };
 
         let trigger = EdgeTriggerWindow::create(
             monitor.hmonitor_raw,
@@ -322,11 +637,20 @@ impl MonitorTaskbar {
             slide_progress_permille: 0,
             anim_last_tick: None,
             center_items: Vec::new(),
+            right_items,
             delay_timer_id: TIMER_DELAY_BASE + idx,
             anim_timer_id: TIMER_ANIM_BASE + idx,
             keep_alive_timer_id: TIMER_KEEP_ALIVE_BASE + idx,
             keep_alive_timer_active: false,
         })
+    }
+
+    fn is_right_segment_visible(&self) -> bool {
+        self.right.is_some()
+            && matches!(
+                self.shyness.state(),
+                ShynessState::Visible | ShynessState::Showing | ShynessState::Hiding
+            )
     }
 
     fn current_y_offset_px(&self) -> i32 {
@@ -439,8 +763,10 @@ impl MonitorTaskbar {
                         }
                         self.center
                             .ensure_visible_topmost(self.base_layout.center, y_off);
-                        self.right
-                            .ensure_visible_topmost(self.base_layout.right, y_off);
+                        if let (Some(right), Some(rect)) = (&mut self.right, self.base_layout.right)
+                        {
+                            right.ensure_visible_topmost(rect, y_off);
+                        }
                     }
                     let interval = animation_frame_interval_ms(self.monitor.refresh_hz);
                     unsafe {
@@ -469,8 +795,10 @@ impl MonitorTaskbar {
                         }
                         self.center
                             .ensure_visible_topmost(self.base_layout.center, 0);
-                        self.right
-                            .ensure_visible_topmost(self.base_layout.right, 0);
+                        if let (Some(right), Some(rect)) = (&mut self.right, self.base_layout.right)
+                        {
+                            right.ensure_visible_topmost(rect, 0);
+                        }
                     } else {
                         if let Some(left) = &mut self.left {
                             left.set_slide_position(
@@ -481,8 +809,10 @@ impl MonitorTaskbar {
                         }
                         self.center
                             .set_slide_position(self.base_layout.center, y_off, visible);
-                        self.right
-                            .set_slide_position(self.base_layout.right, y_off, visible);
+                        if let (Some(right), Some(rect)) = (&mut self.right, self.base_layout.right)
+                        {
+                            right.set_slide_position(rect, y_off, visible);
+                        }
                     }
                 }
             }
@@ -490,10 +820,12 @@ impl MonitorTaskbar {
         self.sync_keep_alive_timer(coordinator_hwnd);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_config(
         &mut self,
         coordinator_hwnd: HWND,
         config: &AuraConfig,
+        tray_snapshot: &TrayVisualSnapshot,
         windows: &[TrackedWindow],
         all_monitors: &[isize],
         render_ctx: &Rc<RenderContext>,
@@ -505,33 +837,52 @@ impl MonitorTaskbar {
         let shy_actions = self.shyness.update_config(config.shyness.clone());
         self.execute_shyness_actions(coordinator_hwnd, shy_actions);
 
-        self.sync_windows(coordinator_hwnd, windows, all_monitors, config, render_ctx, icon_cache);
+        self.sync_windows(
+            coordinator_hwnd,
+            windows,
+            all_monitors,
+            config,
+            tray_snapshot,
+            render_ctx,
+            icon_cache,
+        );
 
         if let Some(left) = &mut self.left {
             left.update_style(&config.appearance, config.taskbar.size_preset);
         }
         self.center
             .update_style(&config.appearance, config.taskbar.size_preset);
-        self.right
-            .update_style(&config.appearance, config.taskbar.size_preset);
+        if let Some(right) = &mut self.right {
+            right.update_style(&config.appearance, config.taskbar.size_preset);
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sync_windows(
         &mut self,
         coordinator_hwnd: HWND,
         windows: &[TrackedWindow],
         all_monitors: &[isize],
         config: &AuraConfig,
+        tray_snapshot: &TrayVisualSnapshot,
         render_ctx: &Rc<RenderContext>,
         icon_cache: &Rc<RefCell<IconCache>>,
     ) {
+        let right_plan = build_right_items(
+            &config.tray,
+            &config.taskbar,
+            self.monitor.is_primary,
+            tray_snapshot,
+        );
+        let desired_right_dip = right_plan.as_ref().map_or(0.0, |p| p.desired_right_dip);
+
         let plan = build_center_items(
             &self.monitor,
             &config.taskbar,
             windows,
             all_monitors,
             STAGE1_LEFT_WIDTH_DIP,
-            STAGE1_RIGHT_WIDTH_DIP,
+            desired_right_dip,
         );
 
         self.base_layout = compute_monitor_layout(
@@ -539,7 +890,7 @@ impl MonitorTaskbar {
             &config.taskbar,
             STAGE1_LEFT_WIDTH_DIP,
             plan.desired_center_dip,
-            STAGE1_RIGHT_WIDTH_DIP,
+            desired_right_dip,
         );
 
         let y_off = self.current_y_offset_px();
@@ -583,12 +934,59 @@ impl MonitorTaskbar {
 
         self.center
             .set_rect_with_offset(self.base_layout.center, y_off, self.monitor.dpi_x, visible);
-        self.right
-            .set_rect_with_offset(self.base_layout.right, y_off, self.monitor.dpi_x, visible);
+
+        match (self.base_layout.right, right_plan, &mut self.right) {
+            (Some(rect), Some(rplan), Some(win)) => {
+                win.set_rect_with_offset(rect, y_off, self.monitor.dpi_x, visible);
+                self.right_items = rplan.items.clone();
+                win.set_right_model(rplan.items, tray_snapshot.clone());
+            }
+            (Some(rect), Some(rplan), None) => {
+                let shifted = RectPx::new(
+                    rect.left,
+                    rect.top + y_off,
+                    rect.right,
+                    rect.bottom + y_off,
+                );
+                if let Ok(mut win) = SegmentWindow::create(
+                    SegmentKind::Right,
+                    self.monitor.hmonitor_raw,
+                    coordinator_hwnd,
+                    shifted,
+                    self.monitor.dpi_x,
+                    String::new(),
+                    config.appearance.clone(),
+                    config.taskbar.size_preset,
+                    Rc::clone(render_ctx),
+                    Rc::clone(icon_cache),
+                ) {
+                    if !visible {
+                        win.set_slide_position(rect, y_off, false);
+                    }
+                    win.set_right_model(rplan.items.clone(), tray_snapshot.clone());
+                    self.right_items = rplan.items;
+                    self.right = Some(win);
+                }
+            }
+            (_, _, slot @ Some(_)) => {
+                *slot = None;
+                self.right_items.clear();
+                self.hovered_segments_mask &= !segment_bit(SegmentKind::Right);
+            }
+            (_, _, None) => {
+                self.right_items.clear();
+            }
+        }
 
         self.center_items = plan.items.clone();
         self.center
             .set_center_model(plan.items, plan.separator_x_dip);
+    }
+
+    fn update_tray_snapshot(&mut self, snapshot: &TrayVisualSnapshot) {
+        if let Some(right) = &mut self.right {
+            right.set_tray_snapshot(snapshot.clone());
+        }
     }
 
     fn assert_topmost(&self) {
@@ -596,8 +994,20 @@ impl MonitorTaskbar {
             left.assert_topmost();
         }
         self.center.assert_topmost();
-        self.right.assert_topmost();
+        if let Some(right) = &self.right {
+            right.assert_topmost();
+        }
         self.trigger.assert_topmost_if_active();
+    }
+
+    fn set_notopmost(&self) {
+        if let Some(left) = &self.left {
+            left.set_notopmost();
+        }
+        self.center.set_notopmost();
+        if let Some(right) = &self.right {
+            right.set_notopmost();
+        }
     }
 
     fn sync_shyness_lock(&mut self, coordinator_hwnd: HWND) {
@@ -634,7 +1044,11 @@ impl MonitorTaskbar {
         if self.center.contains_screen_point(pt.x, pt.y) {
             new_mask |= segment_bit(SegmentKind::Center);
         }
-        if self.right.contains_screen_point(pt.x, pt.y) {
+        if self
+            .right
+            .as_ref()
+            .is_some_and(|w| w.contains_screen_point(pt.x, pt.y))
+        {
             new_mask |= segment_bit(SegmentKind::Right);
         }
 
@@ -668,12 +1082,29 @@ pub struct TaskbarManager {
     render_ctx: Rc<RenderContext>,
     icon_cache: Rc<RefCell<IconCache>>,
     monitors: Vec<MonitorTaskbar>,
+    tray: TrayService,
+    last_fg_hwnd_raw: isize,
     active_overlay: ActiveShellOverlay,
     active_overlay_info: Option<ShellOverlayWindowInfo>,
     last_closed_overlay: Option<(ActiveShellOverlay, Instant)>,
-    overlay_on_press: Option<(SystemButtonKind, ActiveShellOverlay)>,
-    pending_overlay_switch: Option<(SystemButtonKind, isize)>,
+    overlay_on_press: Option<(OverlayTriggerKind, ActiveShellOverlay)>,
+    pending_overlay_switch: Option<(OverlayTriggerKind, isize)>,
     pending_overlay_target: Option<PendingOverlayTarget>,
+    extra_locked_hmonitor_raw: Option<isize>,
+    pending_layout_verify_hkl: Option<isize>,
+    pending_tooltip: Option<(isize, TrayItemKind)>,
+    pending_overflow: Option<PendingOverflowState>,
+    rmb_fsm: RmbDispatchFsm,
+    rmb_epoch: Instant,
+    rmb_started_at: Option<Instant>,
+    overflow_context_menu_active: bool,
+    native_overflow_lowering_active: bool,
+    fallback_overflow_hmonitor: Option<isize>,
+    overflow_was_open_on_press: bool,
+    overflow_wake_guard_active: bool,
+    pinned_tray_debounce_armed: bool,
+    pinned_menu_session: Option<PinnedContextMenuSession>,
+    layout_poll_active: bool,
     launcher_visible: Option<bool>,
     config: AuraConfig,
 }
@@ -684,29 +1115,234 @@ impl TaskbarManager {
         render_ctx: Rc<RenderContext>,
         config: AuraConfig,
     ) -> Result<Self> {
+        let tray = TrayService::new(
+            coordinator_hwnd,
+            Rc::clone(&render_ctx),
+            config.tray.clock_show_seconds,
+            0,
+        );
         let mut mgr = Self {
             coordinator_hwnd,
             render_ctx,
             icon_cache: Rc::new(RefCell::new(IconCache::new())),
             monitors: Vec::new(),
+            tray,
+            last_fg_hwnd_raw: 0,
             active_overlay: ActiveShellOverlay::None,
             active_overlay_info: None,
             last_closed_overlay: None,
             overlay_on_press: None,
             pending_overlay_switch: None,
             pending_overlay_target: None,
+            extra_locked_hmonitor_raw: None,
+            pending_layout_verify_hkl: None,
+            pending_tooltip: None,
+            pending_overflow: None,
+            rmb_fsm: RmbDispatchFsm::new(),
+            rmb_epoch: Instant::now(),
+            rmb_started_at: None,
+            overflow_context_menu_active: false,
+            native_overflow_lowering_active: false,
+            fallback_overflow_hmonitor: None,
+            overflow_was_open_on_press: false,
+            overflow_wake_guard_active: false,
+            pinned_tray_debounce_armed: false,
+            pinned_menu_session: None,
+            layout_poll_active: false,
             launcher_visible: None,
             config,
         };
+        mgr.refresh_pinned_tray_entries_only();
         mgr.rebuild_for_monitors()?;
+        mgr.arm_clock_timer();
         Ok(mgr)
     }
 
-    fn trigger_system_button_hotkey(&self, target: SystemButtonKind) {
+    fn any_right_segment_shows_pinned(&self) -> bool {
+        self.config.tray.show_pinned_icons
+            && self.config.tray.max_pinned_icons > 0
+            && self.monitors.iter().any(|tb| {
+                tb.right.is_some()
+                    && (tb.monitor.is_primary
+                        || self.config.tray.show_pinned_on_secondary_monitors)
+            })
+    }
+
+    fn refresh_pinned_tray_entries_only(&mut self) -> (bool, bool) {
+        if !self.config.tray.show_pinned_icons || self.config.tray.max_pinned_icons == 0 {
+            let had = !self.tray.pinned_visuals.is_empty();
+            self.tray.overflow.clear_pinned_entries();
+            self.tray.pinned_visuals.clear();
+            return (had, had);
+        }
+        let ignore = self.config.tray.overflow_ignore.clone();
+        let max_pinned = self.config.tray.max_pinned_icons;
+        let _ = self
+            .tray
+            .overflow
+            .scan_pinned_shell_tray_icons(&ignore, max_pinned);
+        let mut cache = self.icon_cache.borrow_mut();
+        self.tray
+            .sync_pinned_visuals_from_entries(&self.render_ctx, &mut cache)
+    }
+
+    /// Schedules a debounced (`280ms`) resync of pinned tray icons directly from `Shell_TrayWnd`.
+    pub fn schedule_pinned_tray_resync(&mut self) {
+        if self.coordinator_hwnd.is_invalid() {
+            return;
+        }
+        self.pinned_tray_debounce_armed = true;
+        unsafe {
+            let _ = SetTimer(
+                Some(self.coordinator_hwnd),
+                TIMER_PINNED_TRAY_DEBOUNCE,
+                PINNED_TRAY_DEBOUNCE_MS,
+                None,
+            );
+        }
+    }
+
+    /// Scans `Shell_TrayWnd` pinned icons directly (without touching overflow), updates cached
+    /// visuals, and re-layouts or repaints the right segment only when content actually changed.
+    pub fn sync_pinned_tray_icons(&mut self, windows: &[TrackedWindow]) {
+        if self.is_overflow_donor_probe_active() || self.rmb_fsm.is_active() {
+            self.schedule_pinned_tray_resync();
+            return;
+        }
+        let (changed, count_changed) = self.refresh_pinned_tray_entries_only();
+        if count_changed {
+            self.sync_windows(windows);
+        } else if changed {
+            self.push_tray_snapshot();
+            if self.tray.tooltip.is_visible() {
+                if let Some((hmon, kind @ TrayItemKind::PinnedIcon(_))) = self.pending_tooltip {
+                    self.show_tooltip_for_monitor_item(hmon, kind);
+                }
+            }
+        }
+    }
+
+    fn current_tray_snapshot(&self) -> TrayVisualSnapshot {
+        self.tray.build_snapshot(self.active_overlay)
+    }
+
+    fn arm_clock_timer(&self) {
+        if !self.coordinator_hwnd.is_invalid() && self.config.tray.show_clock {
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.coordinator_hwnd),
+                    TIMER_CLOCK,
+                    self.tray.next_clock_interval_ms.max(50),
+                    None,
+                );
+            }
+        } else if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_CLOCK);
+            }
+        }
+    }
+
+    fn sync_layout_poll_timer(&mut self) {
+        let should_poll = self.config.tray.show_keyboard_layout
+            && self.monitors.iter().any(MonitorTaskbar::is_right_segment_visible);
+        if should_poll && !self.layout_poll_active {
+            self.layout_poll_active = true;
+            if !self.coordinator_hwnd.is_invalid() {
+                unsafe {
+                    let _ = SetTimer(
+                        Some(self.coordinator_hwnd),
+                        TIMER_KEYBOARD_LAYOUT_POLL,
+                        KEYBOARD_LAYOUT_POLL_MS,
+                        None,
+                    );
+                }
+            }
+        } else if !should_poll && self.layout_poll_active {
+            self.layout_poll_active = false;
+            if !self.coordinator_hwnd.is_invalid() {
+                unsafe {
+                    let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_KEYBOARD_LAYOUT_POLL);
+                }
+            }
+        }
+    }
+
+    fn cancel_tooltip(&mut self) {
+        self.pending_tooltip = None;
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_TRAY_TOOLTIP);
+            }
+        }
+        self.tray.hide_tooltip();
+    }
+
+    fn show_tooltip_for_monitor_item(&mut self, hmonitor_raw: isize, kind: TrayItemKind) {
+        let Some(tb) = self
+            .monitors
+            .iter()
+            .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+        else {
+            self.tray.hide_tooltip();
+            return;
+        };
+        let Some(right_win) = &tb.right else {
+            self.tray.hide_tooltip();
+            return;
+        };
+        if !tb.is_right_segment_visible() {
+            self.tray.hide_tooltip();
+            return;
+        }
+        let Some(item) = tb.right_items.iter().find(|it| it.kind == kind) else {
+            self.tray.hide_tooltip();
+            return;
+        };
+        let [l, _, r, _] = item.rect_dip;
+        let anchor_cx = right_win.rect().left + dip_to_px((l + r) * 0.5, tb.monitor.scale);
+        let anchor_top = right_win.rect().top;
+        self.tray.show_tooltip(
+            tb.monitor.bounds,
+            tb.monitor.dpi_x,
+            anchor_cx,
+            anchor_top,
+            kind,
+            &self.config.appearance,
+        );
+    }
+
+    fn push_tray_snapshot(&mut self) {
+        let snap = self.current_tray_snapshot();
+        for tb in &mut self.monitors {
+            tb.update_tray_snapshot(&snap);
+        }
+    }
+
+    fn push_tray_snapshot_and_relayout_if_needed(&mut self, windows: &[TrackedWindow]) {
+        let prev_time_len = self.tray.clock.time_text.len();
+        let prev_date_len = self.tray.clock.date_text.len();
+        let prev_lang_len = self.tray.layout_lang.short_code.len();
+        let snap = self.current_tray_snapshot();
+        let needs_resize = snap.clock_time.len() != prev_time_len
+            || snap.clock_date.len() != prev_date_len
+            || snap.lang_code.len() != prev_lang_len;
+        if needs_resize {
+            self.sync_windows(windows);
+        } else {
+            for tb in &mut self.monitors {
+                tb.update_tray_snapshot(&snap);
+            }
+        }
+    }
+
+    fn trigger_overlay_hotkey(&self, target: OverlayTriggerKind) {
         match target {
-            SystemButtonKind::Start => handle_start_button_click(&self.config.start_menu),
-            SystemButtonKind::Search => send_win_combo(VK_S),
-            SystemButtonKind::TaskView => send_win_combo(VK_TAB),
+            OverlayTriggerKind::Start => handle_start_button_click(&self.config.start_menu),
+            OverlayTriggerKind::Search => send_win_combo(VK_S),
+            OverlayTriggerKind::TaskView => send_win_combo(VK_TAB),
+            OverlayTriggerKind::QuickSettings => send_win_combo(VK_A),
+            OverlayTriggerKind::NotificationCenter => send_win_combo(VK_N),
         }
     }
 
@@ -736,12 +1372,174 @@ impl TaskbarManager {
         self.kill_overlay_verify_timer();
     }
 
-    fn begin_pending_overlay_open(&mut self, target: SystemButtonKind, target_hmonitor_raw: isize) {
-        let kind = match target {
-            SystemButtonKind::Start => Some(ShellOverlayKind::Start),
-            SystemButtonKind::Search => Some(ShellOverlayKind::Search),
-            SystemButtonKind::TaskView => None,
-        };
+    fn arm_overflow_verify_timer(&self, delay_ms: u32) {
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.coordinator_hwnd),
+                    TIMER_OVERFLOW_VERIFY,
+                    delay_ms.max(1),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn kill_overflow_verify_timer(&self) {
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERFLOW_VERIFY);
+            }
+        }
+    }
+
+    fn arm_overflow_rmb_stage_timer(&self, delay_ms: u32) {
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.coordinator_hwnd),
+                    TIMER_OVERFLOW_RMB_STAGE,
+                    delay_ms.max(1),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn kill_overflow_rmb_stage_timer(&self) {
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERFLOW_RMB_STAGE);
+            }
+        }
+    }
+
+    fn arm_overflow_donor_cleanup_timer(&self, delay_ms: u32) {
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.coordinator_hwnd),
+                    TIMER_OVERFLOW_DONOR_CLEANUP,
+                    delay_ms.max(1),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn kill_overflow_donor_cleanup_timer(&self) {
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERFLOW_DONOR_CLEANUP);
+            }
+        }
+    }
+
+    fn arm_overflow_menu_guard_timer(&self, delay_ms: u32) {
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.coordinator_hwnd),
+                    TIMER_OVERFLOW_MENU_GUARD,
+                    delay_ms.max(1),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn kill_overflow_menu_guard_timer(&self) {
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERFLOW_MENU_GUARD);
+            }
+        }
+    }
+
+    fn rmb_now_ms(&self) -> u64 {
+        self.rmb_epoch.elapsed().as_millis() as u64
+    }
+
+    /// Returns `true` while AuraBar is internally waking `0x3027E` (`TopLevelWindowForOverflowXamlIsland`)
+    /// to collect icons (`AwaitPopulation`) or dispatch RMB Phases 1–3 (`is_donor_busy`).
+    pub fn is_overflow_donor_probe_active(&self) -> bool {
+        matches!(
+            self.pending_overflow,
+            Some(PendingOverflowState {
+                phase: PendingOverflowPhase::AwaitPopulation { .. },
+                ..
+            })
+        ) || self.rmb_fsm.is_donor_busy()
+            || is_overflow_donor_active()
+    }
+
+    fn sync_overflow_donor_probe_flag(&self) {
+        set_overflow_donor_probe_active(self.is_overflow_donor_probe_active());
+    }
+
+    /// Lightweight re-suppression of `0x3027E` during internal probing without running `EnumWindows`.
+    pub fn maintain_overflow_donor_suppression_if_probing(&self) {
+        if matches!(
+            self.pending_overflow,
+            Some(PendingOverflowState {
+                phase: PendingOverflowPhase::AwaitPopulation { .. },
+                ..
+            })
+        ) || self.rmb_fsm.is_preparing_overflow_donor()
+        {
+            prepare_all_overflow_donors_invisibly(self.rmb_fsm.is_preparing_overflow_donor());
+        }
+    }
+
+    fn sync_overflow_wake_guard(&mut self) {
+        let should_guard = (is_shell_tray_wake_active()
+            || is_shell_tray_hit_test_active()
+            || is_overflow_donor_active())
+            && self.pending_overflow.is_none()
+            && !self.rmb_fsm.is_donor_busy();
+        if should_guard && !self.overflow_wake_guard_active {
+            self.overflow_wake_guard_active = true;
+            if !self.coordinator_hwnd.is_invalid() {
+                unsafe {
+                    let _ = SetTimer(
+                        Some(self.coordinator_hwnd),
+                        TIMER_OVERFLOW_WAKE_GUARD,
+                        OVERFLOW_WAKE_GUARD_MS,
+                        None,
+                    );
+                }
+            }
+        } else if !should_guard && self.overflow_wake_guard_active {
+            self.overflow_wake_guard_active = false;
+            if !self.coordinator_hwnd.is_invalid() {
+                unsafe {
+                    let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERFLOW_WAKE_GUARD);
+                }
+            }
+        }
+    }
+
+    fn finish_overflow_wake_if_closed(&mut self) {
+        if self.pending_overflow.is_none()
+            && !self.rmb_fsm.is_donor_busy()
+            && (is_shell_tray_wake_active()
+                || is_shell_tray_hit_test_active()
+                || is_overflow_donor_active())
+            && !is_native_overflow_visible()
+        {
+            dismiss_and_hide_all_overflow_donors();
+            set_shell_tray_hit_testable(false);
+            sleep_shell_tray_after_overflow_wake();
+        }
+        self.sync_overflow_wake_guard();
+    }
+
+    fn begin_pending_overlay_open(
+        &mut self,
+        target: OverlayTriggerKind,
+        target_hmonitor_raw: isize,
+    ) {
+        let kind = target.to_shell_overlay_kind();
         if let Some(kind) = kind {
             let fg_hwnd = unsafe { GetForegroundWindow() };
             let fg_hmon = if !fg_hwnd.is_invalid() {
@@ -754,7 +1552,7 @@ impl TaskbarManager {
                 target_hmonitor = target_hmonitor_raw,
                 fg_hmonitor = fg_hmon,
                 ttl_ms = PENDING_OVERLAY_TARGET_TTL_MS,
-                "Recorded pending_overlay_target for system button click"
+                "Recorded pending_overlay_target for overlay trigger click"
             );
             self.pending_overlay_target = Some(PendingOverlayTarget {
                 kind,
@@ -763,11 +1561,20 @@ impl TaskbarManager {
                 seen_open: false,
                 repositioned_once: false,
             });
+            if matches!(
+                kind,
+                ShellOverlayKind::QuickSettings | ShellOverlayKind::NotificationCenter
+            ) {
+                self.extra_locked_hmonitor_raw = Some(target_hmonitor_raw);
+            } else {
+                self.extra_locked_hmonitor_raw = None;
+            }
             self.arm_overlay_verify_timer();
         } else {
+            self.extra_locked_hmonitor_raw = None;
             self.clear_pending_overlay_target();
         }
-        self.trigger_system_button_hotkey(target);
+        self.trigger_overlay_hotkey(target);
     }
 
     fn fallback_start_hmonitor_raw(&self) -> isize {
@@ -826,18 +1633,25 @@ impl TaskbarManager {
                 let cur_hmon =
                     unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize };
                 if cur_hmon != pending.target_hmonitor_raw {
-                    if let Some(new_rect) = reposition_shell_overlay_window(
+                    let align = match pending.kind {
+                        ShellOverlayKind::QuickSettings
+                        | ShellOverlayKind::NotificationCenter => OverlayHorizontalAlign::RightEdge,
+                        _ => OverlayHorizontalAlign::Center,
+                    };
+                    if let Some(new_rect) = reposition_shell_overlay_window_aligned(
                         hwnd,
                         pending.target_hmonitor_raw,
                         dst_bounds,
                         dst_bar_top,
+                        align,
                     ) {
                         pending.repositioned_once = true;
                         self.arm_overlay_verify_timer();
-                        *eval = evaluate_monitors_occlusion_with_hints(
+                        *eval = evaluate_monitors_occlusion_with_hints_and_pending(
                             targets,
                             self.launcher_visible,
                             pending.target_hmonitor_raw,
+                            Some(pending.kind),
                         );
                         if eval.active_overlay.kind() == Some(pending.kind)
                             && eval.active_overlay.hmonitor_raw()
@@ -903,7 +1717,7 @@ impl TaskbarManager {
         }
     }
 
-    fn schedule_overlay_switch(&mut self, target: SystemButtonKind, target_hmonitor_raw: isize) {
+    fn schedule_overlay_switch(&mut self, target: OverlayTriggerKind, target_hmonitor_raw: isize) {
         self.cancel_pending_overlay_switch();
         self.pending_overlay_switch = Some((target, target_hmonitor_raw));
         if !self.coordinator_hwnd.is_invalid() {
@@ -925,6 +1739,7 @@ impl TaskbarManager {
     }
 
     fn sync_active_overlay_highlights(&mut self) {
+        let snap = self.current_tray_snapshot();
         for tb in &mut self.monitors {
             let active_btn = if self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw) {
                 overlay_to_system_button(self.active_overlay)
@@ -932,12 +1747,62 @@ impl TaskbarManager {
                 None
             };
             tb.center.set_active_system_button(active_btn);
+            let mon_snap = if self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw)
+                || self.extra_locked_hmonitor_raw == Some(tb.monitor.hmonitor_raw)
+                || self.fallback_overflow_hmonitor == Some(tb.monitor.hmonitor_raw)
+            {
+                if self.fallback_overflow_hmonitor == Some(tb.monitor.hmonitor_raw) {
+                    TrayVisualSnapshot {
+                        active_overflow: true,
+                        ..snap.clone()
+                    }
+                } else {
+                    snap.clone()
+                }
+            } else {
+                TrayVisualSnapshot {
+                    active_quick_settings: false,
+                    active_notifications: false,
+                    active_overflow: false,
+                    ..snap.clone()
+                }
+            };
+            tb.update_tray_snapshot(&mon_snap);
         }
     }
 
     pub fn kill_all_timers(&mut self) {
         self.cancel_pending_overlay_switch();
         self.clear_pending_overlay_target();
+        self.cancel_tooltip();
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_CLOCK);
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_KEYBOARD_LAYOUT_POLL);
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_LAYOUT_SWITCH_VERIFY);
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERFLOW_VERIFY);
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERFLOW_WAKE_GUARD);
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERFLOW_RMB_STAGE);
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERFLOW_DONOR_CLEANUP);
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_OVERFLOW_MENU_GUARD);
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_PINNED_TRAY_DEBOUNCE);
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_PINNED_MENU_WATCHDOG);
+            }
+        }
+        self.layout_poll_active = false;
+        self.pending_layout_verify_hkl = None;
+        self.pending_overflow = None;
+        self.rmb_fsm = RmbDispatchFsm::new();
+        self.rmb_started_at = None;
+        self.overflow_context_menu_active = false;
+        self.native_overflow_lowering_active = false;
+        self.overflow_was_open_on_press = false;
+        self.overflow_wake_guard_active = false;
+        self.pinned_tray_debounce_armed = false;
+        self.pinned_menu_session = None;
+        let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+        self.tray.overflow.clear_active_rmb_entry();
+        set_overflow_donor_probe_active(false);
         for tb in &mut self.monitors {
             tb.kill_timers(self.coordinator_hwnd);
         }
@@ -945,12 +1810,15 @@ impl TaskbarManager {
 
     pub fn rebuild_for_monitors(&mut self) -> Result<()> {
         self.kill_all_timers();
+        dismiss_and_hide_all_overflow_donors();
+        sleep_shell_tray_after_overflow_wake();
         self.overlay_on_press = None;
         self.clear_pending_overlay_target();
         self.monitors.clear();
 
         let detected = enumerate_monitors();
         info!(count = detected.len(), "Building taskbar segments for monitors");
+        let snap = self.current_tray_snapshot();
 
         for (idx, mon) in detected.into_iter().enumerate() {
             let tb = MonitorTaskbar::create(
@@ -958,12 +1826,15 @@ impl TaskbarManager {
                 mon,
                 self.coordinator_hwnd,
                 &self.config,
+                &snap,
                 &self.render_ctx,
                 &self.icon_cache,
             )?;
             self.monitors.push(tb);
         }
         self.sync_active_overlay_highlights();
+        self.arm_clock_timer();
+        self.sync_layout_poll_timer();
         Ok(())
     }
 
@@ -971,22 +1842,1155 @@ impl TaskbarManager {
         self.icon_cache.borrow_mut().invalidate_hwnd(hwnd_raw);
     }
 
+    /// Returns `true` while keyboard layout indicator updates must remain frozen
+    /// (`overflow_donor_probe_active`, `overflow_context_menu_active`, or active
+    /// `PinnedContextMenuSession`).
+    pub fn is_keyboard_layout_frozen(&self) -> bool {
+        should_freeze_keyboard_layout_updates(
+            self.is_overflow_donor_probe_active()
+                || crate::shyness::occlusion::is_overflow_donor_probe_active(),
+            self.overflow_context_menu_active,
+            self.pinned_menu_session.is_some(),
+        )
+    }
+
+    pub fn set_last_foreground_hwnd(&mut self, hwnd_raw: isize) {
+        if self.is_keyboard_layout_frozen() {
+            return;
+        }
+        self.last_fg_hwnd_raw = hwnd_raw;
+    }
+
+    pub fn reset_overflow_cache(&mut self) {
+        self.tray.overflow.reset_cache();
+    }
+
+    pub fn set_fallback_overflow_active(&mut self, hmonitor_raw: isize, active: bool) {
+        self.fallback_overflow_hmonitor = if active { Some(hmonitor_raw) } else { None };
+        if active {
+            self.cancel_tooltip();
+        }
+        self.sync_active_overlay_highlights();
+    }
+
+    fn sync_native_overflow_zorder(&mut self) {
+        let want_lower = self.config.tray.overflow_mode == OverflowMode::Native
+            && (matches!(self.active_overlay, ActiveShellOverlay::TrayOverflow { .. })
+                || matches!(
+                    self.pending_overflow,
+                    Some(PendingOverflowState {
+                        phase: PendingOverflowPhase::AwaitNativeOpen { .. },
+                        ..
+                    })
+                ));
+        if want_lower == self.native_overflow_lowering_active {
+            return;
+        }
+        self.native_overflow_lowering_active = want_lower;
+        if want_lower {
+            for tb in &self.monitors {
+                tb.set_notopmost();
+            }
+        } else if !self.overflow_context_menu_active {
+            for tb in &self.monitors {
+                if matches!(tb.shyness.state(), ShynessState::Visible | ShynessState::Showing)
+                    && (!tb.shyness.is_occluded()
+                        || self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw)
+                        || self.fallback_overflow_hmonitor == Some(tb.monitor.hmonitor_raw))
+                {
+                    tb.assert_topmost();
+                }
+            }
+        }
+    }
+
+    /// Re-asserts `HWND_TOPMOST` on AuraBar's trigger strips and visible segments after a native
+    /// Windows taskbar window attempted to reveal itself behind AuraBar.
+    pub fn reassert_topmost_after_native_taskbar_event(&self) {
+        if self.overflow_context_menu_active || self.native_overflow_lowering_active {
+            for tb in &self.monitors {
+                if matches!(tb.shyness.state(), ShynessState::Hidden | ShynessState::Peeking) {
+                    tb.trigger.assert_topmost_if_active();
+                }
+            }
+            return;
+        }
+        for tb in &self.monitors {
+            match tb.shyness.state() {
+                ShynessState::Hidden | ShynessState::Peeking => {
+                    tb.trigger.assert_topmost_if_active();
+                }
+                ShynessState::Visible | ShynessState::Showing
+                    if !tb.shyness.is_occluded()
+                        || self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw)
+                        || self.fallback_overflow_hmonitor == Some(tb.monitor.hmonitor_raw) =>
+                {
+                    tb.assert_topmost();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn set_right_segments_click_through(&mut self, enabled: bool) {
+        let pinned_hmon = self.pinned_menu_session.as_ref().map(|s| s.hmonitor_raw);
+        for tb in &mut self.monitors {
+            if enabled {
+                let target_mon = tb.monitor.is_primary
+                    || self.fallback_overflow_hmonitor == Some(tb.monitor.hmonitor_raw)
+                    || pinned_hmon == Some(tb.monitor.hmonitor_raw);
+                if target_mon {
+                    if let Some(right) = &mut tb.right {
+                        right.set_click_through(true);
+                    }
+                }
+            } else if let Some(right) = &mut tb.right {
+                right.set_click_through(false);
+            }
+        }
+    }
+
+    fn release_rmb_click_through(&mut self) {
+        set_active_overflow_grid_click_through(false);
+        self.set_right_segments_click_through(false);
+    }
+
+    /// Toggles `overflow_context_menu_active`: cancels taskbar tooltips and temporarily lowers
+    /// AuraBar segments from `HWND_TOPMOST` so donor windows (`Shell_TrayWnd` / overflow island)
+    /// and external tray context menus sit reliably on top (including under `uiAccess="true"`).
+    pub fn set_overflow_context_menu_active(&mut self, active: bool) {
+        if self.overflow_context_menu_active == active {
+            if !active {
+                self.release_rmb_click_through();
+            }
+            return;
+        }
+        self.overflow_context_menu_active = active;
+        debug!(active, "Updated overflow_context_menu_active");
+        if active {
+            self.cancel_tooltip();
+            for tb in &self.monitors {
+                tb.set_notopmost();
+            }
+        } else {
+            self.release_rmb_click_through();
+            if !self.native_overflow_lowering_active {
+                for tb in &self.monitors {
+                    if matches!(tb.shyness.state(), ShynessState::Visible | ShynessState::Showing)
+                        && (!tb.shyness.is_occluded()
+                            || self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw)
+                            || self.fallback_overflow_hmonitor == Some(tb.monitor.hmonitor_raw))
+                    {
+                        tb.assert_topmost();
+                    }
+                }
+            }
+        }
+    }
+
+    fn perform_rmb_donor_cleanup(
+        &mut self,
+        donor_kind: RmbDonorKind,
+        restore_cursor: Option<(i32, i32)>,
+        send_inactive: bool,
+    ) {
+        if let Some((rx, ry)) = restore_cursor {
+            let mut cur = POINT::default();
+            if unsafe { GetCursorPos(&mut cur).is_ok() }
+                && ((cur.x - rx).abs() > 2 || (cur.y - ry).abs() > 2)
+            {
+                let inside_tray = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                        windows::core::w!("Shell_TrayWnd"),
+                        windows::core::PCWSTR::null(),
+                    )
+                }
+                .ok()
+                .filter(|h| !h.is_invalid())
+                .is_some_and(|tray| {
+                    let mut r = windows::Win32::Foundation::RECT::default();
+                    let got_rect = unsafe { GetWindowRect(tray, &mut r).is_ok() };
+                    got_rect
+                        && cur.x >= r.left
+                        && cur.x < r.right
+                        && cur.y >= r.top
+                        && cur.y < r.bottom
+                });
+                if inside_tray {
+                    unsafe {
+                        let _ = SetCursorPos(rx, ry);
+                    }
+                }
+            }
+        }
+
+        let used_overflow_donor = donor_kind == RmbDonorKind::Overflow;
+        let used_shell_tray_donor = donor_kind == RmbDonorKind::MainTray;
+
+        // End any temporary tray-menu rcWork reservation BEFORE sleeping Shell_TrayWnd so
+        // `tray_wake_verify` scheduled by `sleep_shell_tray_after_overflow_wake` verifies 1080px.
+        let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+
+        if used_overflow_donor || is_overflow_donor_active() {
+            cleanup_overflow_donors_after_rmb(send_inactive);
+        }
+        if used_shell_tray_donor || is_shell_tray_hit_test_active() || is_shell_tray_wake_active() {
+            set_shell_tray_hit_testable(false);
+            sleep_shell_tray_after_overflow_wake();
+            dismiss_explorer_tooltips();
+        }
+        let duration_ms = self
+            .rmb_started_at
+            .map_or(0, |s| s.elapsed().as_millis());
+        debug!(
+            duration_ms,
+            used_overflow_donor,
+            used_shell_tray_donor,
+            send_inactive,
+            "Phase 3: finished overflow RMB donor cleanup"
+        );
+        log_tray_donor_states("rmb_after");
+    }
+
+    fn compute_tray_menu_floor_for_monitor(
+        &self,
+        hmonitor_raw: isize,
+    ) -> Option<(HMONITOR, RectPx, i32)> {
+        let tb = self
+            .monitors
+            .iter()
+            .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)?;
+        let mon_rect = tb.monitor.bounds;
+        let right_rect = tb
+            .base_layout
+            .right
+            .or_else(|| tb.right.as_ref().map(|w| w.rect()))
+            .unwrap_or(tb.base_layout.center);
+        let menu_floor_y = compute_tray_menu_floor_y(right_rect, mon_rect);
+        Some((HMONITOR(hmonitor_raw as *mut _), mon_rect, menu_floor_y))
+    }
+
+    fn is_pinned_session_menu_alive(session: &PinnedContextMenuSession) -> bool {
+        if session.saw_win32_menu {
+            return session.win32_menu_depth > 0;
+        }
+        if session.tracked_menu_hwnd_raw != 0 {
+            let tracked = HWND(session.tracked_menu_hwnd_raw as *mut _);
+            return is_window_visible_uncloaked(tracked);
+        }
+        false
+    }
+
+    /// Best-effort single reposition check for a newly opened tray context menu popup that still
+    /// extends below `menu_floor_y` (`right_segment_rect.top - 4`).
+    /// Calmly ignores `ERROR_ACCESS_DENIED` from antivirus/self-protected processes.
+    fn try_reposition_pinned_popup_above_bar(
+        &mut self,
+        candidate_hwnd_raw: isize,
+        is_win32_menu: bool,
+    ) {
+        let Some((session_hmon, session_mon_rect, session_floor_y)) =
+            self.pinned_menu_session.as_ref().and_then(|s| {
+                if s.repositioned_once {
+                    None
+                } else {
+                    Some((s.hmonitor_raw, s.monitor_rect, s.menu_floor_y))
+                }
+            })
+        else {
+            return;
+        };
+
+        let menu_hwnd = if is_win32_menu {
+            let direct = if candidate_hwnd_raw != 0 {
+                Some(HWND(candidate_hwnd_raw as *mut _))
+            } else {
+                None
+            }
+            .filter(|&h| is_window_visible_uncloaked(h) && window_class_name(h) == "#32768");
+
+            direct.or_else(|| {
+                unsafe { FindWindowW(w!("#32768"), PCWSTR::null()) }
+                    .ok()
+                    .filter(|&h| is_window_visible_uncloaked(h))
+            })
+        } else if candidate_hwnd_raw != 0 {
+            let h = HWND(candidate_hwnd_raw as *mut _);
+            if is_window_visible_uncloaked(h) {
+                Some(h)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(menu_hwnd) = menu_hwnd else {
+            return;
+        };
+        let Some(menu_rect) = read_window_rect_px(menu_hwnd) else {
+            return;
+        };
+        if menu_rect.width() < 16 || menu_rect.height() < 16 {
+            return;
+        }
+
+        let popup_hmon_raw =
+            unsafe { MonitorFromWindow(menu_hwnd, MONITOR_DEFAULTTONEAREST).0 as isize };
+        let (target_mon_rect, target_floor_y) = if popup_hmon_raw == session_hmon {
+            (session_mon_rect, session_floor_y)
+        } else if let Some((_, mon_rect, floor_y)) =
+            self.compute_tray_menu_floor_for_monitor(popup_hmon_raw)
+        {
+            (mon_rect, floor_y)
+        } else {
+            (session_mon_rect, session_floor_y)
+        };
+
+        let Some(new_top) =
+            compute_repositioned_popup_top(menu_rect, target_floor_y, target_mon_rect)
+        else {
+            return;
+        };
+
+        if let Some(sess) = self.pinned_menu_session.as_mut() {
+            sess.repositioned_once = true;
+        }
+
+        let res = unsafe {
+            SetWindowPos(
+                menu_hwnd,
+                None,
+                menu_rect.left,
+                new_top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        match res {
+            Ok(()) => debug!(
+                hwnd = format_args!("0x{:X}", menu_hwnd.0 as isize),
+                old_rect = ?menu_rect,
+                new_top,
+                menu_floor_y = target_floor_y,
+                "Repositioned tray context menu popup above right segment"
+            ),
+            Err(err) => debug!(
+                hwnd = format_args!("0x{:X}", menu_hwnd.0 as isize),
+                old_rect = ?menu_rect,
+                new_top,
+                menu_floor_y = target_floor_y,
+                error = %err,
+                "Best-effort SetWindowPos on tray context menu popup denied/failed; ignoring"
+            ),
+        }
+    }
+
+    fn reset_stuck_overflow_context_menu(&mut self) {
+        let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+        debug!(
+            was_active = self.overflow_context_menu_active,
+            fallback_hmon = ?self.fallback_overflow_hmonitor,
+            has_pinned_session = self.pinned_menu_session.is_some(),
+            "Auto-resetting stuck overflow_context_menu_active after 1200ms menu guard timeout"
+        );
+        if let Some(session) = self.pinned_menu_session.as_ref() {
+            if Self::is_pinned_session_menu_alive(session) {
+                debug!(
+                    tracked_hwnd = format_args!("0x{:X}", session.tracked_menu_hwnd_raw),
+                    saw_win32_menu = session.saw_win32_menu,
+                    win32_menu_depth = session.win32_menu_depth,
+                    "1200ms menu guard fired while pinned tray menu is still visibly open; preserving HWND_NOTOPMOST"
+                );
+                self.release_rmb_click_through();
+                return;
+            }
+            self.end_pinned_context_menu_session();
+            return;
+        }
+        self.release_rmb_click_through();
+        self.set_overflow_context_menu_active(false);
+        if let Some(hmon) = self.fallback_overflow_hmonitor {
+            self.set_monitor_lock(hmon, false);
+            self.refresh_pointer_presence(hmon);
+        } else {
+            let coord = self.coordinator_hwnd;
+            for tb in &mut self.monitors {
+                if tb.popup_locked {
+                    tb.set_popup_lock(coord, false);
+                }
+            }
+        }
+        close_active_overflow_grid();
+    }
+
+    fn end_pinned_context_menu_session(&mut self) {
+        let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+        let Some(session) = self.pinned_menu_session.take() else {
+            return;
+        };
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_PINNED_MENU_WATCHDOG);
+            }
+        }
+        drop(session._monitor);
+        self.tray.overflow.clear_active_rmb_entry();
+        self.set_overflow_context_menu_active(false);
+        self.set_monitor_lock(session.hmonitor_raw, false);
+        self.refresh_pointer_presence(session.hmonitor_raw);
+        debug!(
+            hmonitor = session.hmonitor_raw,
+            saw_win32_menu = session.saw_win32_menu,
+            tracked_hwnd = format_args!("0x{:X}", session.tracked_menu_hwnd_raw),
+            repositioned_once = session.repositioned_once,
+            elapsed_ms = session.started_at.elapsed().as_millis(),
+            "Ended pinned tray icon context-menu session (LockChanged=false, HWND_TOPMOST restored)"
+        );
+    }
+
+    fn begin_pinned_right_click(
+        &mut self,
+        hmonitor_raw: isize,
+        pin_index: usize,
+        cursor_x: i32,
+        cursor_y: i32,
+    ) {
+        self.cancel_tooltip();
+        self.end_pinned_context_menu_session();
+        self.finish_overflow_donor_cleanup();
+        self.rmb_started_at = Some(Instant::now());
+        set_overflow_donor_probe_active(true);
+
+        let pre_click_fg_hwnd_raw = unsafe { GetForegroundWindow() }.0 as isize;
+        let (monitor_rect, menu_floor_y) =
+            if let Some((hmon, mon_rect, floor_y)) =
+                self.compute_tray_menu_floor_for_monitor(hmonitor_raw)
+            {
+                // Silently reserve rcWork.bottom = right_segment_rect.top - 4 (fWinIni = 0, NO
+                // SPIF_SENDCHANGE) BEFORE sending RMB so self-protected apps like QHSafeTray.exe
+                // anchor their popup cleanly above AuraBar's right segment without jittering windows.
+                let _ = NativeTaskbarGuard::begin_temporary_tray_menu_work_area(hmon, floor_y);
+                (mon_rect, floor_y)
+            } else {
+                (RectPx::default(), 0)
+            };
+
+        // Lower Z-order first so any shyness slide triggered by LockChanged(true) keeps
+        // HWND_NOTOPMOST, then enable click-through on the right segment for Phases 1-2.
+        self.set_overflow_context_menu_active(true);
+        self.set_monitor_lock(hmonitor_raw, true);
+        self.set_right_segments_click_through(true);
+
+        let monitor = PinnedMenuMonitor::start(self.coordinator_hwnd);
+        self.pinned_menu_session = Some(PinnedContextMenuSession {
+            hmonitor_raw,
+            monitor_rect,
+            menu_floor_y,
+            _monitor: monitor,
+            started_at: Instant::now(),
+            menu_opened_at: None,
+            saw_win32_menu: false,
+            win32_menu_depth: 0,
+            tracked_menu_hwnd_raw: 0,
+            tracked_menu_pid: 0,
+            pre_click_fg_hwnd_raw,
+            repositioned_once: false,
+        });
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.coordinator_hwnd),
+                    TIMER_PINNED_MENU_WATCHDOG,
+                    PINNED_MENU_WATCHDOG_MS,
+                    None,
+                );
+            }
+        }
+
+        log_tray_donor_states("pinned_rmb_before");
+        let outcome = self
+            .tray
+            .overflow
+            .dispatch_pinned_right_click_start(pin_index, cursor_x, cursor_y);
+        self.apply_rmb_dispatch_outcome(pin_index, cursor_x, cursor_y, outcome);
+    }
+
+    /// Processes WinEvents from the temporary [`PinnedMenuMonitor`] while an external context menu
+    /// launched via RMB on a pinned right-segment tray icon is active.
+    pub fn handle_pinned_menu_events(&mut self) {
+        let events = drain_pinned_menu_events();
+        if self.pinned_menu_session.is_none() || events.is_empty() {
+            return;
+        }
+        let our_pid = unsafe { GetCurrentProcessId() };
+        let mut should_end = false;
+
+        for ev in events {
+            if self.pinned_menu_session.is_none() {
+                break;
+            }
+            match ev.event {
+                EVENT_SYSTEM_MENUPOPUPSTART => {
+                    if let Some(session) = self.pinned_menu_session.as_mut() {
+                        session.saw_win32_menu = true;
+                        session.win32_menu_depth = session.win32_menu_depth.saturating_add(1);
+                        if session.menu_opened_at.is_none() {
+                            session.menu_opened_at = Some(Instant::now());
+                        }
+                    }
+                    self.try_reposition_pinned_popup_above_bar(ev.hwnd_raw, true);
+                    let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+                    self.on_overflow_external_menu_started(ExternalMenuSignal::Win32MenuPopupStart);
+                }
+                EVENT_SYSTEM_MENUPOPUPEND => {
+                    if let Some(session) = self.pinned_menu_session.as_mut() {
+                        if session.saw_win32_menu {
+                            session.win32_menu_depth = session.win32_menu_depth.saturating_sub(1);
+                            if session.win32_menu_depth == 0 {
+                                should_end = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_SHOW => {
+                    if ev.hwnd_raw == 0 {
+                        continue;
+                    }
+                    let hwnd = HWND(ev.hwnd_raw as *mut _);
+                    let pid = window_process_id(hwnd);
+                    let is_aurabar = pid == 0 || pid == our_pid;
+                    let exe_path = if pid != 0 { process_image_path(pid) } else { None };
+                    let is_explorer = is_explorer_exe(exe_path.as_deref());
+                    let is_visible = is_window_visible_uncloaked(hwnd);
+                    let signal = ExternalMenuSignal::ForeignPopupWindow {
+                        hwnd_raw: ev.hwnd_raw,
+                        is_visible,
+                        is_explorer,
+                        is_aurabar,
+                    };
+                    let after_right_down = !self.rmb_fsm.is_click_through_phase()
+                        || matches!(self.rmb_fsm.phase(), RmbDispatchPhase::RightDown { .. });
+                    if signal.is_valid_foreign_popup() {
+                        if after_right_down {
+                            let popup_rect = read_window_rect_px(hwnd);
+                            let non_trivial_popup =
+                                popup_rect.is_some_and(|r| r.width() >= 16 && r.height() >= 16);
+                            if !non_trivial_popup {
+                                continue;
+                            }
+
+                            let mut should_try_reposition = false;
+                            let mut should_end_temp_work = false;
+                            if let Some(sess) = self.pinned_menu_session.as_mut() {
+                                if sess.tracked_menu_hwnd_raw == 0 {
+                                    sess.tracked_menu_hwnd_raw = ev.hwnd_raw;
+                                    sess.tracked_menu_pid = pid;
+                                    if sess.menu_opened_at.is_none() {
+                                        sess.menu_opened_at = Some(Instant::now());
+                                    }
+                                    should_try_reposition = true;
+                                    should_end_temp_work = true;
+                                } else if sess.tracked_menu_hwnd_raw == ev.hwnd_raw {
+                                    should_try_reposition = !sess.repositioned_once;
+                                    should_end_temp_work = true;
+                                } else if !sess.saw_win32_menu {
+                                    let prev_hwnd = HWND(sess.tracked_menu_hwnd_raw as *mut _);
+                                    let prev_visible = is_window_visible_uncloaked(prev_hwnd);
+                                    if pid != 0 && pid == sess.tracked_menu_pid {
+                                        // Same process opened a submenu or replaced an auxiliary
+                                        // window with the actual menu: keep HWND_NOTOPMOST active.
+                                        let new_area = popup_rect.map_or(0i64, |r| {
+                                            (r.width() as i64) * (r.height() as i64)
+                                        });
+                                        let prev_area = read_window_rect_px(prev_hwnd)
+                                            .map_or(0i64, |r| {
+                                                (r.width() as i64) * (r.height() as i64)
+                                            });
+                                        let within_grace = sess.menu_opened_at.is_none_or(|t| {
+                                            (t.elapsed().as_millis() as u64)
+                                                < PINNED_MENU_OPEN_GRACE_MS
+                                        });
+                                        if !prev_visible || (within_grace && new_area > prev_area) {
+                                            sess.tracked_menu_hwnd_raw = ev.hwnd_raw;
+                                            should_try_reposition = !sess.repositioned_once;
+                                        }
+                                        should_end_temp_work = true;
+                                    } else if ev.event == EVENT_SYSTEM_FOREGROUND
+                                        && !prev_visible
+                                        && sess.menu_opened_at.is_some_and(|t| {
+                                            t.elapsed().as_millis() as u64
+                                                >= PINNED_MENU_OPEN_GRACE_MS
+                                        })
+                                    {
+                                        should_end = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if should_try_reposition {
+                                self.try_reposition_pinned_popup_above_bar(ev.hwnd_raw, false);
+                            }
+                            if should_end_temp_work {
+                                let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+                            }
+                            if !self.rmb_fsm.is_click_through_phase() {
+                                self.on_overflow_external_menu_started(signal);
+                            }
+                        }
+                    } else if ev.event == EVENT_SYSTEM_FOREGROUND
+                        && !self.rmb_fsm.is_click_through_phase()
+                        && !is_explorer
+                    {
+                        if let Some(sess) = self.pinned_menu_session.as_ref() {
+                            if !sess.saw_win32_menu
+                                && sess.tracked_menu_hwnd_raw != 0
+                                && !is_window_visible_uncloaked(HWND(
+                                    sess.tracked_menu_hwnd_raw as *mut _,
+                                ))
+                                && sess.menu_opened_at.is_some_and(|t| {
+                                    t.elapsed().as_millis() as u64 >= PINNED_MENU_OPEN_GRACE_MS
+                                })
+                            {
+                                should_end = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY => {
+                    if let Some(sess) = self.pinned_menu_session.as_ref() {
+                        if !sess.saw_win32_menu
+                            && sess.tracked_menu_hwnd_raw != 0
+                            && ev.hwnd_raw == sess.tracked_menu_hwnd_raw
+                        {
+                            should_end = true;
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if should_end {
+            self.end_pinned_context_menu_session();
+        }
+    }
+
+    fn poll_pinned_menu_watchdog(&mut self) {
+        if self.pinned_menu_session.is_none() {
+            if !self.coordinator_hwnd.is_invalid() {
+                unsafe {
+                    let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_PINNED_MENU_WATCHDOG);
+                }
+            }
+            return;
+        }
+
+        // Fallback adoption if a custom popup took foreground without emitting an observed
+        // post-RIGHTUP WinEvent (e.g. reused HWND or opened during RightDown).
+        if !self.rmb_fsm.is_click_through_phase() {
+            let need_adopt = self.pinned_menu_session.as_ref().and_then(|s| {
+                if !s.saw_win32_menu && s.tracked_menu_hwnd_raw == 0 {
+                    Some((s.pre_click_fg_hwnd_raw, s.monitor_rect))
+                } else {
+                    None
+                }
+            });
+            if let Some((pre_fg, mon_rect)) = need_adopt {
+                let fg = unsafe { GetForegroundWindow() };
+                let fg_raw = fg.0 as isize;
+                if fg_raw != 0 && fg_raw != pre_fg && is_window_visible_uncloaked(fg) {
+                    let our_pid = unsafe { GetCurrentProcessId() };
+                    let pid = window_process_id(fg);
+                    let is_aurabar = pid == 0 || pid == our_pid;
+                    let exe_path = if pid != 0 { process_image_path(pid) } else { None };
+                    let is_explorer = is_explorer_exe(exe_path.as_deref());
+                    if !is_aurabar && !is_explorer && is_popup_like_window(fg, mon_rect) {
+                        if let Some(sess) = self.pinned_menu_session.as_mut() {
+                            sess.tracked_menu_hwnd_raw = fg_raw;
+                            sess.tracked_menu_pid = pid;
+                            if sess.menu_opened_at.is_none() {
+                                sess.menu_opened_at = Some(Instant::now());
+                            }
+                        }
+                        self.try_reposition_pinned_popup_above_bar(fg_raw, false);
+                        let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+                        self.on_overflow_external_menu_started(
+                            ExternalMenuSignal::ForeignPopupWindow {
+                                hwnd_raw: fg_raw,
+                                is_visible: true,
+                                is_explorer: false,
+                                is_aurabar: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // Wait while RMB Phases 1-3 or 1200ms guard are actively managing the transition.
+        if self.rmb_fsm.is_active() {
+            return;
+        }
+
+        let Some(session) = self.pinned_menu_session.as_ref() else {
+            return;
+        };
+
+        let mut should_end = false;
+        if session.saw_win32_menu {
+            if session.win32_menu_depth == 0 {
+                should_end = true;
+            }
+        } else if session.tracked_menu_hwnd_raw != 0 {
+            let tracked = HWND(session.tracked_menu_hwnd_raw as *mut _);
+            let still_visible = is_window_visible_uncloaked(tracked);
+            let past_grace = session
+                .menu_opened_at
+                .is_none_or(|t| t.elapsed().as_millis() as u64 >= PINNED_MENU_OPEN_GRACE_MS);
+            if !still_visible && past_grace {
+                should_end = true;
+            }
+        } else if session.started_at.elapsed().as_millis() as u64 >= PINNED_MENU_IDLE_TIMEOUT_MS {
+            should_end = true;
+        }
+
+        if should_end {
+            self.end_pinned_context_menu_session();
+        }
+    }
+
+    fn execute_rmb_actions(&mut self, actions: Vec<RmbDispatchAction>) {
+        for action in actions {
+            match action {
+                RmbDispatchAction::ArmStageTimer { delay_ms } => {
+                    self.arm_overflow_rmb_stage_timer(delay_ms);
+                }
+                RmbDispatchAction::CancelStageTimer => {
+                    self.kill_overflow_rmb_stage_timer();
+                }
+                RmbDispatchAction::PollHydration {
+                    index,
+                    cursor_x,
+                    cursor_y,
+                    is_final_attempt,
+                } => {
+                    let outcome = self.tray.overflow.dispatch_right_click_hydrate_poll(
+                        index,
+                        cursor_x,
+                        cursor_y,
+                        is_final_attempt,
+                    );
+                    self.apply_rmb_dispatch_outcome(index, cursor_x, cursor_y, outcome);
+                }
+                RmbDispatchAction::ExecutePhase2aPointerWake {
+                    index,
+                    cursor_x,
+                    cursor_y,
+                    donor_kind,
+                    donor_hwnd_raw,
+                    local_center,
+                    target_point,
+                } => {
+                    let outcome = self.tray.overflow.dispatch_right_click_pointer_wake(
+                        index,
+                        cursor_x,
+                        cursor_y,
+                        donor_kind,
+                        donor_hwnd_raw,
+                        local_center,
+                        target_point,
+                    );
+                    self.apply_rmb_dispatch_outcome(index, cursor_x, cursor_y, outcome);
+                }
+                RmbDispatchAction::ExecutePhase2MainTrayAtomic {
+                    index,
+                    cursor_x,
+                    cursor_y,
+                    donor_hwnd_raw,
+                    local_center,
+                    target_point,
+                } => {
+                    // Ensure right segment still carries WS_EX_TRANSPARENT + HWND_NOTOPMOST right
+                    // before the sub-millisecond atomic SendInput batch hits Shell_TrayWnd.
+                    self.set_right_segments_click_through(true);
+                    let outcome = self.tray.overflow.dispatch_right_click_main_tray_atomic(
+                        index,
+                        cursor_x,
+                        cursor_y,
+                        donor_hwnd_raw,
+                        local_center,
+                        target_point,
+                    );
+                    self.apply_rmb_dispatch_outcome(index, cursor_x, cursor_y, outcome);
+                }
+                RmbDispatchAction::ExecutePhase2bRightDown {
+                    index,
+                    cursor_x,
+                    cursor_y,
+                    donor_kind,
+                    donor_hwnd_raw,
+                    restore_cursor,
+                    pre_inject_fg_raw,
+                } => {
+                    let outcome = self.tray.overflow.dispatch_right_click_right_down(
+                        index,
+                        donor_kind,
+                        donor_hwnd_raw,
+                        restore_cursor,
+                        pre_inject_fg_raw,
+                    );
+                    self.apply_rmb_dispatch_outcome(index, cursor_x, cursor_y, outcome);
+                }
+                RmbDispatchAction::ExecutePhase2cRightUp {
+                    index,
+                    cursor_x,
+                    cursor_y,
+                    donor_kind,
+                    donor_hwnd_raw,
+                    restore_cursor,
+                    pre_inject_fg_raw,
+                } => {
+                    let outcome = self.tray.overflow.dispatch_right_click_right_up(
+                        index,
+                        donor_kind,
+                        donor_hwnd_raw,
+                        restore_cursor,
+                        pre_inject_fg_raw,
+                    );
+                    self.apply_rmb_dispatch_outcome(index, cursor_x, cursor_y, outcome);
+                }
+                RmbDispatchAction::ReleaseClickThrough => {
+                    self.release_rmb_click_through();
+                }
+                RmbDispatchAction::ReleaseStuckRightButton => {
+                    send_synthetic_right_up();
+                }
+                RmbDispatchAction::ArmCleanupTimer { delay_ms } => {
+                    self.arm_overflow_donor_cleanup_timer(delay_ms);
+                }
+                RmbDispatchAction::CancelCleanupTimer => {
+                    self.kill_overflow_donor_cleanup_timer();
+                }
+                RmbDispatchAction::ArmMenuGuardTimer { delay_ms } => {
+                    self.arm_overflow_menu_guard_timer(delay_ms);
+                }
+                RmbDispatchAction::CancelMenuGuardTimer => {
+                    self.kill_overflow_menu_guard_timer();
+                }
+                RmbDispatchAction::CleanupDonor {
+                    donor_kind,
+                    restore_cursor,
+                    send_inactive,
+                } => {
+                    self.perform_rmb_donor_cleanup(donor_kind, restore_cursor, send_inactive);
+                }
+                RmbDispatchAction::ResetStuckContextMenu => {
+                    self.reset_stuck_overflow_context_menu();
+                }
+            }
+        }
+        self.sync_overflow_wake_guard();
+        self.sync_overflow_donor_probe_flag();
+    }
+
+    fn apply_rmb_dispatch_outcome(
+        &mut self,
+        index: usize,
+        cursor_x: i32,
+        cursor_y: i32,
+        outcome: RightClickDispatchOutcome,
+    ) {
+        let now_ms = self.rmb_now_ms();
+        match outcome {
+            RightClickDispatchOutcome::CompletedNoCleanupNeeded => {
+                self.release_rmb_click_through();
+                let pre_fg = unsafe { GetForegroundWindow() }.0 as isize;
+                notify_overflow_grid_rmb_injected(pre_fg);
+                let actions = self
+                    .rmb_fsm
+                    .handle_event(RmbDispatchEvent::ImmediatePostCompleted { now_ms });
+                self.execute_rmb_actions(actions);
+                debug!(
+                    index,
+                    duration_ms = self.rmb_started_at.map_or(0, |s| s.elapsed().as_millis()),
+                    "Overflow RMB completed via classic PostMessage (1200ms menu guard armed)"
+                );
+                log_tray_donor_states("rmb_after");
+            }
+            RightClickDispatchOutcome::AwaitingHydration => {
+                if !matches!(self.rmb_fsm.phase(), RmbDispatchPhase::HydrateWait { .. }) {
+                    let actions = self
+                        .rmb_fsm
+                        .handle_event(RmbDispatchEvent::BeginHydrateWait {
+                            index,
+                            cursor_x,
+                            cursor_y,
+                            max_attempts: OVERFLOW_RMB_HYDRATE_MAX_ATTEMPTS,
+                        });
+                    self.execute_rmb_actions(actions);
+                } else {
+                    self.arm_overflow_rmb_stage_timer(OVERFLOW_RMB_HYDRATE_RETRY_DELAY_MS);
+                }
+            }
+            RightClickDispatchOutcome::AlignedAwaitingSettle {
+                donor_kind,
+                donor_hwnd_raw,
+                local_center,
+                target_point,
+            } => {
+                if donor_kind == RmbDonorKind::MainTray {
+                    self.set_right_segments_click_through(true);
+                }
+                let actions = self
+                    .rmb_fsm
+                    .handle_event(RmbDispatchEvent::DonorAlignedForSettle {
+                        index,
+                        cursor_x,
+                        cursor_y,
+                        donor_kind,
+                        donor_hwnd_raw,
+                        local_center,
+                        target_point,
+                    });
+                self.execute_rmb_actions(actions);
+            }
+            RightClickDispatchOutcome::PointerWakeSent {
+                donor_kind,
+                donor_hwnd_raw,
+                restore_cursor,
+                pre_inject_fg_raw,
+            } => {
+                let actions = self
+                    .rmb_fsm
+                    .handle_event(RmbDispatchEvent::PointerWakeCompleted {
+                        index,
+                        cursor_x,
+                        cursor_y,
+                        donor_kind,
+                        donor_hwnd_raw,
+                        restore_cursor,
+                        pre_inject_fg_raw,
+                    });
+                self.execute_rmb_actions(actions);
+            }
+            RightClickDispatchOutcome::RightDownSent {
+                donor_kind,
+                donor_hwnd_raw,
+                restore_cursor,
+                pre_inject_fg_raw,
+            } => {
+                let actions = self
+                    .rmb_fsm
+                    .handle_event(RmbDispatchEvent::RightDownCompleted {
+                        index,
+                        cursor_x,
+                        cursor_y,
+                        donor_kind,
+                        donor_hwnd_raw,
+                        restore_cursor,
+                        pre_inject_fg_raw,
+                    });
+                self.execute_rmb_actions(actions);
+            }
+            RightClickDispatchOutcome::RightUpCompleted {
+                donor_kind,
+                restore_cursor,
+                pre_inject_fg_raw,
+            } => {
+                // Immediately release WS_EX_TRANSPARENT from grid & right segment right after
+                // RIGHTUP (leaving HWND_NOTOPMOST until the context menu closes).
+                self.release_rmb_click_through();
+                notify_overflow_grid_rmb_injected(pre_inject_fg_raw);
+                let actions = self
+                    .rmb_fsm
+                    .handle_event(RmbDispatchEvent::RightUpCompleted {
+                        donor_kind,
+                        restore_cursor,
+                        now_ms,
+                    });
+                self.execute_rmb_actions(actions);
+            }
+            RightClickDispatchOutcome::Failed => {
+                let actions = self.rmb_fsm.handle_event(RmbDispatchEvent::Abort);
+                self.execute_rmb_actions(actions);
+                self.release_rmb_click_through();
+                if is_overflow_donor_active() {
+                    cleanup_overflow_donors_after_rmb(true);
+                }
+                if is_shell_tray_hit_test_active() || is_shell_tray_wake_active() {
+                    set_shell_tray_hit_testable(false);
+                    sleep_shell_tray_after_overflow_wake();
+                }
+                debug!(
+                    index,
+                    duration_ms = self.rmb_started_at.map_or(0, |s| s.elapsed().as_millis()),
+                    "Overflow RMB dispatch failed; donors restored and context-menu state reset"
+                );
+                self.reset_stuck_overflow_context_menu();
+                log_tray_donor_states("rmb_after");
+            }
+        }
+        self.sync_overflow_wake_guard();
+        self.sync_overflow_donor_probe_flag();
+    }
+
+    /// Starts the non-blocking multi-step targeted right-click on a cached overflow icon entry.
+    pub fn begin_overflow_right_click(&mut self, index: usize, cursor_x: i32, cursor_y: i32) {
+        self.cancel_tooltip();
+        self.finish_overflow_donor_cleanup();
+        if let Some(hmon_raw) = self.fallback_overflow_hmonitor {
+            if let Some((hmon, _, floor_y)) = self.compute_tray_menu_floor_for_monitor(hmon_raw) {
+                let _ = NativeTaskbarGuard::begin_temporary_tray_menu_work_area(hmon, floor_y);
+            }
+        }
+        self.rmb_started_at = Some(Instant::now());
+        set_overflow_donor_probe_active(true);
+        // Keep the overflow grid visible with temporary WS_EX_TRANSPARENT + HWND_NOTOPMOST
+        // during Phases 1-2; for MainTray also add WS_EX_TRANSPARENT + HWND_NOTOPMOST on the
+        // right segment so Shell_TrayWnd receives hits cleanly (including under uiAccess).
+        set_active_overflow_grid_click_through(true);
+        if self.tray.overflow.entry_source(index) == Some(TrayIconSource::MainTray) {
+            self.set_right_segments_click_through(true);
+        }
+        log_tray_donor_states("rmb_before");
+        let outcome = self
+            .tray
+            .overflow
+            .dispatch_right_click_start(index, cursor_x, cursor_y);
+        self.apply_rmb_dispatch_outcome(index, cursor_x, cursor_y, outcome);
+    }
+
+    /// Called when an external context menu opened (`EVENT_SYSTEM_MENUPOPUPSTART` or a verified
+    /// visible foreign popup/foreground after Phase 2c `RIGHTUP`): forwards the typed signal to
+    /// `RmbDispatchFsm` so Win32 menus trigger immediate early cleanup while custom popups respect
+    /// the `120ms` Phase 3 guard.
+    pub fn on_overflow_external_menu_started(&mut self, signal: ExternalMenuSignal) {
+        if !self.rmb_fsm.is_click_through_phase()
+            && (signal == ExternalMenuSignal::Win32MenuPopupStart || signal.is_valid_foreign_popup())
+        {
+            let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+        }
+        let now_ms = self.rmb_now_ms();
+        let actions = self
+            .rmb_fsm
+            .handle_event(RmbDispatchEvent::MenuPopupStarted { signal, now_ms });
+        self.execute_rmb_actions(actions);
+    }
+
+    /// Immediately hides/restores any active overflow or `Shell_TrayWnd` donor windows and
+    /// cancels pending RMB staging, cleanup, and menu-guard timers.
+    pub fn finish_overflow_donor_cleanup(&mut self) {
+        let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+        let had_active_fsm = self.rmb_fsm.is_active();
+        let actions = self.rmb_fsm.handle_event(RmbDispatchEvent::Abort);
+        self.execute_rmb_actions(actions);
+
+        if !had_active_fsm
+            && self.pending_overflow.is_none()
+            && (is_overflow_donor_active()
+                || is_shell_tray_hit_test_active()
+                || is_shell_tray_wake_active())
+        {
+            cleanup_overflow_donors_after_rmb(true);
+            set_shell_tray_hit_testable(false);
+            sleep_shell_tray_after_overflow_wake();
+            log_tray_donor_states("rmb_after_defensive");
+        }
+        self.sync_overflow_wake_guard();
+        self.sync_overflow_donor_probe_flag();
+    }
+
+    pub fn mark_fallback_overflow_closed(&mut self, hmonitor_raw: isize) {
+        self.last_closed_overlay = Some((
+            ActiveShellOverlay::TrayOverflow { hmonitor_raw },
+            Instant::now(),
+        ));
+        self.finish_overflow_donor_cleanup();
+        self.tray.overflow.clear_fallback_entries();
+    }
+
+    pub fn handle_tray_event(&mut self, event_code: usize) {
+        if event_code == TRAY_EVENT_PINNED_CHANGED {
+            self.schedule_pinned_tray_resync();
+            return;
+        }
+        let changed = match event_code {
+            TRAY_EVENT_VOLUME_CHANGED => self.tray.volume.sync_from_notification(),
+            TRAY_EVENT_AUDIO_DEVICE_CHANGED => self.tray.volume.rebind_default_endpoint(),
+            TRAY_EVENT_NETWORK_CHANGED => self.tray.network.refresh(),
+            _ => false,
+        };
+        if changed {
+            self.push_tray_snapshot();
+            if self.tray.tooltip.is_visible() {
+                if let Some((hmon, kind)) = self.pending_tooltip {
+                    self.show_tooltip_for_monitor_item(hmon, kind);
+                }
+            }
+        }
+    }
+
+    pub fn handle_time_change(&mut self, windows: &[TrackedWindow]) {
+        let _ = self.tray.refresh_clock(self.config.tray.clock_show_seconds);
+        self.arm_clock_timer();
+        self.push_tray_snapshot_and_relayout_if_needed(windows);
+    }
+
+    pub fn handle_input_lang_change(&mut self, windows: &[TrackedWindow]) {
+        if self.is_keyboard_layout_frozen() {
+            return;
+        }
+        if self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw) {
+            self.push_tray_snapshot_and_relayout_if_needed(windows);
+        }
+    }
+
+    pub fn refresh_tray_after_display_or_power(&mut self, windows: &[TrackedWindow]) {
+        let _ = self.tray.refresh_clock(self.config.tray.clock_show_seconds);
+        let _ = self.tray.volume.rebind_default_endpoint();
+        let _ = self.tray.network.refresh();
+        let _ = self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw);
+        let (_, pinned_count_changed) = self.refresh_pinned_tray_entries_only();
+        self.arm_clock_timer();
+        if pinned_count_changed {
+            self.sync_windows(windows);
+        } else {
+            self.push_tray_snapshot_and_relayout_if_needed(windows);
+        }
+        self.schedule_pinned_tray_resync();
+        self.sync_layout_poll_timer();
+    }
+
     pub fn apply_config(&mut self, config: AuraConfig, windows: &[TrackedWindow]) {
         self.config = config;
+        let _ = self.tray.refresh_clock(self.config.tray.clock_show_seconds);
+        let _ = self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw);
+        let _ = self.refresh_pinned_tray_entries_only();
+        let snap = self.current_tray_snapshot();
         let all_monitors: Vec<isize> = self.monitors.iter().map(|m| m.monitor.hmonitor_raw).collect();
         for tb in &mut self.monitors {
             tb.apply_config(
                 self.coordinator_hwnd,
                 &self.config,
+                &snap,
                 windows,
                 &all_monitors,
                 &self.render_ctx,
                 &self.icon_cache,
             );
         }
+        self.sync_active_overlay_highlights();
+        self.arm_clock_timer();
+        self.sync_layout_poll_timer();
     }
 
     pub fn sync_windows(&mut self, windows: &[TrackedWindow]) {
+        let snap = self.current_tray_snapshot();
         let all_monitors: Vec<isize> = self.monitors.iter().map(|m| m.monitor.hmonitor_raw).collect();
         for tb in &mut self.monitors {
             tb.sync_windows(
@@ -994,9 +2998,26 @@ impl TaskbarManager {
                 windows,
                 &all_monitors,
                 &self.config,
+                &snap,
                 &self.render_ctx,
                 &self.icon_cache,
             );
+        }
+        self.sync_active_overlay_highlights();
+        self.sync_layout_poll_timer();
+    }
+
+    /// Refreshes each monitor's cached `work_area` (`rcWork`) from live `GetMonitorInfoW`.
+    pub fn refresh_monitor_work_areas(&mut self) {
+        for tb in &mut self.monitors {
+            let hmon = HMONITOR(tb.monitor.hmonitor_raw as *mut _);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(hmon, &mut info).as_bool() } {
+                tb.monitor.work_area = RectPx::from(info.rcWork);
+            }
         }
     }
 
@@ -1012,17 +3033,48 @@ impl TaskbarManager {
             })
             .collect();
 
-        let mut eval = evaluate_monitors_occlusion_with_hints(
+        let pending_hint = self.pending_overlay_target.and_then(|p| {
+            let ttl = Duration::from_millis(PENDING_OVERLAY_TARGET_TTL_MS);
+            if p.is_active_for(p.kind, Instant::now(), ttl) {
+                Some(p.kind)
+            } else {
+                None
+            }
+        });
+        let mut eval = evaluate_monitors_occlusion_with_hints_and_pending(
             &targets,
             self.launcher_visible,
             self.fallback_start_hmonitor_raw(),
+            pending_hint,
         );
         self.apply_pending_overlay_reposition(&mut eval, &targets);
+
+        if matches!(
+            self.pending_overflow,
+            Some(PendingOverflowState {
+                phase: PendingOverflowPhase::AwaitPopulation { .. },
+                ..
+            })
+        ) || self.rmb_fsm.is_preparing_overflow_donor()
+        {
+            prepare_all_overflow_donors_invisibly(self.rmb_fsm.is_preparing_overflow_donor());
+        }
 
         if self.active_overlay != eval.active_overlay {
             let prev_overlay = self.active_overlay;
             if prev_overlay.is_active() && !eval.active_overlay.is_active() {
                 self.last_closed_overlay = Some((prev_overlay, Instant::now()));
+                self.extra_locked_hmonitor_raw = None;
+            }
+            if !matches!(
+                eval.active_overlay,
+                ActiveShellOverlay::QuickSettings { .. }
+                    | ActiveShellOverlay::NotificationCenter { .. }
+                    | ActiveShellOverlay::TrayOverflow { .. }
+            ) && self.pending_overlay_target.is_none()
+                && self.pending_overflow.is_none()
+            {
+                self.extra_locked_hmonitor_raw = None;
             }
             let log_info = eval
                 .overlay_info
@@ -1047,13 +3099,26 @@ impl TaskbarManager {
             self.active_overlay = eval.active_overlay;
             self.active_overlay_info = eval.overlay_info;
             self.sync_active_overlay_highlights();
+            if matches!(prev_overlay, ActiveShellOverlay::TrayOverflow { .. })
+                && !matches!(eval.active_overlay, ActiveShellOverlay::TrayOverflow { .. })
+            {
+                self.schedule_pinned_tray_resync();
+            }
         } else {
             self.active_overlay_info = eval.overlay_info;
         }
 
         let coord = self.coordinator_hwnd;
+        let pending_overflow_hmon = self.pending_overflow.map(|p| p.anchor.hmonitor_raw);
         for (tb, occluder) in self.monitors.iter_mut().zip(eval.per_monitor) {
-            let overlay_applies = self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw);
+            let overlay_applies = self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw)
+                || pending_overflow_hmon == Some(tb.monitor.hmonitor_raw)
+                || (matches!(
+                    self.active_overlay,
+                    ActiveShellOverlay::QuickSettings { .. }
+                        | ActiveShellOverlay::NotificationCenter { .. }
+                        | ActiveShellOverlay::TrayOverflow { .. }
+                ) && self.extra_locked_hmonitor_raw == Some(tb.monitor.hmonitor_raw));
             let occluded = occluder.is_some();
             if tb.shyness.is_occluded() != occluded {
                 match occluder {
@@ -1078,7 +3143,10 @@ impl TaskbarManager {
                     .shyness
                     .handle_event(ShynessEvent::OcclusionChanged(occluded));
                 tb.execute_shyness_actions(coord, acts);
-                if matches!(tb.shyness.state(), ShynessState::Visible | ShynessState::Showing) {
+                if !self.overflow_context_menu_active
+                    && !self.native_overflow_lowering_active
+                    && matches!(tb.shyness.state(), ShynessState::Visible | ShynessState::Showing)
+                {
                     tb.assert_topmost();
                 }
             } else {
@@ -1089,11 +3157,24 @@ impl TaskbarManager {
                 tb.set_overlay_lock(coord, false);
             }
         }
+        if self.pending_overflow.is_none()
+            && !self.rmb_fsm.is_donor_busy()
+            && !matches!(self.active_overlay, ActiveShellOverlay::TrayOverflow { .. })
+        {
+            self.finish_overflow_wake_if_closed();
+        } else {
+            self.sync_overflow_wake_guard();
+        }
+        self.sync_native_overflow_zorder();
+        self.sync_layout_poll_timer();
     }
 
     /// Re-asserts Z-order after a foreground window switch: keeps hidden monitors' 2px
     /// trigger windows on top and visible unoccluded (or overlay-held) bars above newly focused windows.
     pub fn on_foreground_changed(&self) {
+        if self.overflow_context_menu_active || self.native_overflow_lowering_active {
+            return;
+        }
         for tb in &self.monitors {
             match tb.shyness.state() {
                 ShynessState::Hidden | ShynessState::Peeking => {
@@ -1115,6 +3196,7 @@ impl TaskbarManager {
             let acts = tb.shyness.handle_event(ShynessEvent::DisplayOrPowerReset);
             tb.execute_shyness_actions(self.coordinator_hwnd, acts);
         }
+        self.sync_layout_poll_timer();
     }
 
     pub fn handle_trigger_event(&mut self, event: TriggerUiEvent) {
@@ -1136,10 +3218,426 @@ impl TaskbarManager {
             let acts = tb.shyness.handle_event(shy_ev);
             tb.execute_shyness_actions(coord, acts);
         }
+        self.sync_layout_poll_timer();
     }
 
-    pub fn handle_timer(&mut self, timer_id: usize) -> bool {
+    fn resolve_overflow_grid_items(&self) -> Vec<OverflowGridItem> {
+        let entries: Vec<(
+            usize,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<Vec<u8>>,
+            Option<String>,
+            Option<Rc<crate::render::icons::IconImage>>,
+        )> = self
+            .tray
+            .overflow
+            .fallback_entries()
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                (
+                    i,
+                    e.name.clone(),
+                    e.exe_path.clone(),
+                    e.aumid.clone(),
+                    e.icon_snapshot.clone(),
+                    e.snapshot_cache_key.clone(),
+                    e.captured_icon.clone(),
+                )
+            })
+            .collect();
+
+        let mut resolved = Vec::with_capacity(entries.len());
+        let mut cache = self.icon_cache.borrow_mut();
+        let wic = &self.render_ctx.wic_factory;
+        for (
+            index,
+            name,
+            exe_path,
+            aumid,
+            icon_snapshot,
+            snapshot_cache_key,
+            captured_icon,
+        ) in entries
+        {
+            let mut image = None;
+            if let Some(bytes) = icon_snapshot.as_deref() {
+                let key = snapshot_cache_key
+                    .as_deref()
+                    .unwrap_or(name.as_str());
+                image = cache.resolve_bytes_icon(wic, key, bytes).map(|ci| ci.image);
+            }
+            if image.is_none() {
+                if let Some(path) = exe_path.as_deref() {
+                    image = cache.resolve_exe_icon(wic, path).map(|ci| ci.image);
+                }
+            }
+            if image.is_none() {
+                if let Some(id) = aumid.as_deref() {
+                    let target = format!("shell:AppsFolder\\{id}");
+                    image = cache.resolve_shell_item_icon(wic, &target).map(|ci| ci.image);
+                }
+            }
+            if image.is_none() {
+                image = captured_icon;
+            }
+            resolved.push(OverflowGridItem {
+                index,
+                name,
+                icon: image,
+            });
+        }
+        resolved
+    }
+
+    fn build_overflow_popup_from_cached(&self, anchor: PendingOverflowAnchor) -> PendingPopup {
+        let resolved = self.resolve_overflow_grid_items();
+
+        match self.config.tray.overflow_style {
+            OverflowStyle::Grid => PendingPopup::OverflowGrid(PendingOverflowGrid {
+                hmonitor_raw: anchor.hmonitor_raw,
+                monitor_bounds: anchor.monitor_bounds,
+                dpi: anchor.dpi,
+                anchor_center_x: anchor.anchor_center_x,
+                anchor_top_y: anchor.anchor_top_y,
+                icon_size_dip: self.config.tray.overflow_icon_size_dip,
+                tile_size_dip: self.config.tray.overflow_tile_size_dip,
+                appearance: self.config.appearance.clone(),
+                render_ctx: Rc::clone(&self.render_ctx),
+                items: resolved,
+            }),
+            OverflowStyle::List => {
+                let mut rows = Vec::with_capacity(resolved.len() + 1);
+                rows.push(MenuRow::Header("Скрытые значки".to_string()));
+                if resolved.is_empty() {
+                    rows.push(MenuRow::Item {
+                        label: "Нет доступных значков".to_string(),
+                        icon: MenuRowIcon::Glyph(MenuGlyph::AppFallback),
+                        command: PopupMenuCommand::OpenSettings,
+                        checked: false,
+                        enabled: false,
+                    });
+                } else {
+                    for item in resolved {
+                        let icon = item
+                            .icon
+                            .map(MenuRowIcon::Bitmap)
+                            .unwrap_or(MenuRowIcon::Glyph(MenuGlyph::AppFallback));
+                        rows.push(MenuRow::Item {
+                            label: item.name,
+                            icon,
+                            command: PopupMenuCommand::InvokeOverflowIcon {
+                                index: item.index,
+                                right_click: false,
+                            },
+                            checked: false,
+                            enabled: true,
+                        });
+                    }
+                }
+                PendingPopup::OverflowList(PendingPopupMenu {
+                    hmonitor_raw: anchor.hmonitor_raw,
+                    monitor_bounds: anchor.monitor_bounds,
+                    dpi: anchor.dpi,
+                    anchor_center_x: anchor.anchor_center_x,
+                    anchor_top_y: anchor.anchor_top_y,
+                    appearance: self.config.appearance.clone(),
+                    render_ctx: Rc::clone(&self.render_ctx),
+                    rows,
+                })
+            }
+        }
+    }
+
+    fn try_complete_overflow_open(
+        &mut self,
+        anchor: PendingOverflowAnchor,
+        retries_left: u8,
+        last_overflow_count: Option<usize>,
+        started_at: Instant,
+    ) -> Option<PendingPopup> {
+        let ignore = self.config.tray.overflow_ignore.clone();
+        let show_pinned = self.config.tray.show_pinned_icons;
+        let any_shows_pinned = self.any_right_segment_shows_pinned();
+        let max_pinned = self.config.tray.max_pinned_icons;
+        let scan = self.tray.overflow.scan_and_maybe_commit_snapshot(
+            &ignore,
+            retries_left,
+            show_pinned,
+            any_shows_pinned,
+            max_pinned,
+        );
+        let should_retry_partial = should_retry_partial_overflow_hydration(
+            scan.overflow_count,
+            scan.prev_overflow_count,
+            last_overflow_count,
+            retries_left,
+        );
+        if scan.decision == SnapshotCommitDecision::RetryOverflowScan || should_retry_partial {
+            debug!(
+                retries_left,
+                overflow_count = scan.overflow_count,
+                prev_overflow_count = scan.prev_overflow_count,
+                last_overflow_count = ?last_overflow_count,
+                main_tray_count = scan.main_tray_count,
+                "Overflow XAML island empty or partially hydrated; retrying scan via short Win32 timer"
+            );
+            self.pending_overflow = Some(PendingOverflowState {
+                anchor,
+                phase: PendingOverflowPhase::AwaitPopulation {
+                    retries_left: retries_left.saturating_sub(1),
+                    last_overflow_count: Some(scan.overflow_count),
+                    started_at,
+                },
+            });
+            self.arm_overflow_verify_timer(OVERFLOW_POPULATE_RETRY_DELAY_MS);
+            self.sync_overflow_donor_probe_flag();
+            return None;
+        }
+
+        // Cleanly hide & restore both donor windows immediately after snapshot collection.
+        dismiss_and_hide_all_overflow_donors();
+        sleep_shell_tray_after_overflow_wake();
+        self.pending_overflow = None;
+        self.extra_locked_hmonitor_raw = None;
+        self.sync_overflow_wake_guard();
+        self.sync_overflow_donor_probe_flag();
+        if show_pinned && max_pinned > 0 {
+            let (changed, count_changed) = {
+                let mut cache = self.icon_cache.borrow_mut();
+                self.tray
+                    .sync_pinned_visuals_from_entries(&self.render_ctx, &mut cache)
+            };
+            if count_changed {
+                self.schedule_pinned_tray_resync();
+            } else if changed {
+                self.push_tray_snapshot();
+            }
+        }
+        debug!(
+            overflow_count = scan.overflow_count,
+            main_tray_count = scan.main_tray_count,
+            total_count = scan.total_count,
+            decision = ?scan.decision,
+            elapsed_ms = started_at.elapsed().as_millis(),
+            "Opening AuraBar overflow popup with cached snapshot"
+        );
+        log_tray_donor_states("chevron_open_after");
+        if is_overflow_grid_open() {
+            let items = self.resolve_overflow_grid_items();
+            let _ = update_active_overflow_grid_items(items);
+            return None;
+        }
+        Some(self.build_overflow_popup_from_cached(anchor))
+    }
+
+    pub fn handle_timer(
+        &mut self,
+        timer_id: usize,
+        windows: &[TrackedWindow],
+    ) -> (bool, Option<PendingPopup>) {
         let coord = self.coordinator_hwnd;
+        if timer_id == TIMER_CLOCK {
+            let changed = self.tray.refresh_clock(self.config.tray.clock_show_seconds);
+            self.arm_clock_timer();
+            if changed {
+                self.push_tray_snapshot_and_relayout_if_needed(windows);
+                if self.tray.tooltip.is_visible() {
+                    if let Some((hmon, TrayItemKind::Clock)) = self.pending_tooltip {
+                        self.show_tooltip_for_monitor_item(hmon, TrayItemKind::Clock);
+                    }
+                }
+            }
+            return (true, None);
+        }
+        if timer_id == TIMER_KEYBOARD_LAYOUT_POLL {
+            let any_visible = self.config.tray.show_keyboard_layout
+                && self.monitors.iter().any(MonitorTaskbar::is_right_segment_visible);
+            if !any_visible {
+                self.sync_layout_poll_timer();
+                return (true, None);
+            }
+            if self.is_keyboard_layout_frozen() {
+                return (true, None);
+            }
+            if self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw) {
+                self.push_tray_snapshot_and_relayout_if_needed(windows);
+            }
+            return (true, None);
+        }
+        if timer_id == TIMER_LAYOUT_SWITCH_VERIFY {
+            if !coord.is_invalid() {
+                unsafe {
+                    let _ = KillTimer(Some(coord), TIMER_LAYOUT_SWITCH_VERIFY);
+                }
+            }
+            if let Some(before_hkl) = self.pending_layout_verify_hkl.take() {
+                let changed = self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw);
+                if self.tray.layout_lang.hkl_raw == before_hkl {
+                    fallback_switch_with_win_space();
+                    let _ = self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw);
+                    self.push_tray_snapshot_and_relayout_if_needed(windows);
+                } else if changed {
+                    self.push_tray_snapshot_and_relayout_if_needed(windows);
+                }
+            }
+            return (true, None);
+        }
+        if timer_id == TIMER_TRAY_TOOLTIP {
+            if !coord.is_invalid() {
+                unsafe {
+                    let _ = KillTimer(Some(coord), TIMER_TRAY_TOOLTIP);
+                }
+            }
+            if self.fallback_overflow_hmonitor.is_some() || self.overflow_context_menu_active {
+                self.cancel_tooltip();
+                return (true, None);
+            }
+            if let Some((hmon, kind)) = self.pending_tooltip {
+                self.show_tooltip_for_monitor_item(hmon, kind);
+            }
+            return (true, None);
+        }
+        if timer_id == TIMER_OVERFLOW_VERIFY {
+            self.kill_overflow_verify_timer();
+            let Some(pending) = self.pending_overflow.take() else {
+                self.finish_overflow_wake_if_closed();
+                self.sync_native_overflow_zorder();
+                return (true, None);
+            };
+            match pending.phase {
+                PendingOverflowPhase::AwaitPopulation {
+                    retries_left,
+                    last_overflow_count,
+                    started_at,
+                } => {
+                    prepare_all_overflow_donors_invisibly(false);
+                    let popup = self.try_complete_overflow_open(
+                        pending.anchor,
+                        retries_left,
+                        last_overflow_count,
+                        started_at,
+                    );
+                    return (true, popup);
+                }
+                PendingOverflowPhase::AwaitNativeOpen {
+                    retries_left,
+                    repositioned_once,
+                    started_at,
+                } => {
+                    restore_all_overflow_donors_visible_for_native();
+                    if self.tray.overflow.reposition_native_overflow(&pending.anchor) {
+                        if !repositioned_once {
+                            self.pending_overflow = Some(PendingOverflowState {
+                                anchor: pending.anchor,
+                                phase: PendingOverflowPhase::AwaitNativeOpen {
+                                    retries_left: retries_left.saturating_sub(1),
+                                    repositioned_once: true,
+                                    started_at,
+                                },
+                            });
+                            self.arm_overflow_verify_timer(OVERFLOW_NATIVE_VERIFY_DELAY_MS);
+                            self.sync_native_overflow_zorder();
+                        } else {
+                            debug!(
+                                elapsed_ms = started_at.elapsed().as_millis(),
+                                "Native overflow flyout open and positioned above chevron"
+                            );
+                            self.sync_overflow_wake_guard();
+                            self.evaluate_occlusions();
+                        }
+                    } else if retries_left > 0 {
+                        self.pending_overflow = Some(PendingOverflowState {
+                            anchor: pending.anchor,
+                            phase: PendingOverflowPhase::AwaitNativeOpen {
+                                retries_left: retries_left.saturating_sub(1),
+                                repositioned_once,
+                                started_at,
+                            },
+                        });
+                        self.arm_overflow_verify_timer(OVERFLOW_NATIVE_OPEN_DELAY_MS);
+                        self.sync_native_overflow_zorder();
+                    } else {
+                        debug!(
+                            elapsed_ms = started_at.elapsed().as_millis(),
+                            "Native overflow flyout did not become visible after chevron invoke"
+                        );
+                        self.extra_locked_hmonitor_raw = None;
+                        self.finish_overflow_wake_if_closed();
+                        self.sync_native_overflow_zorder();
+                    }
+                    return (true, None);
+                }
+            }
+        }
+        if timer_id == TIMER_OVERFLOW_RMB_STAGE {
+            self.kill_overflow_rmb_stage_timer();
+            let actions = self
+                .rmb_fsm
+                .handle_event(RmbDispatchEvent::StageTimerFired);
+            self.execute_rmb_actions(actions);
+            return (true, None);
+        }
+        if timer_id == TIMER_OVERFLOW_DONOR_CLEANUP {
+            let now_ms = self.rmb_now_ms();
+            let actions = self
+                .rmb_fsm
+                .handle_event(RmbDispatchEvent::CleanupTimerFired { now_ms });
+            self.execute_rmb_actions(actions);
+            return (true, None);
+        }
+        if timer_id == TIMER_OVERFLOW_MENU_GUARD {
+            let now_ms = self.rmb_now_ms();
+            let actions = self
+                .rmb_fsm
+                .handle_event(RmbDispatchEvent::MenuGuardTimerFired { now_ms });
+            self.execute_rmb_actions(actions);
+            return (true, None);
+        }
+        if timer_id == TIMER_PINNED_TRAY_DEBOUNCE {
+            if !coord.is_invalid() {
+                unsafe {
+                    let _ = KillTimer(Some(coord), TIMER_PINNED_TRAY_DEBOUNCE);
+                }
+            }
+            self.pinned_tray_debounce_armed = false;
+            self.sync_pinned_tray_icons(windows);
+            return (true, None);
+        }
+        if timer_id == TIMER_PINNED_MENU_WATCHDOG {
+            self.poll_pinned_menu_watchdog();
+            return (true, None);
+        }
+        if timer_id == TIMER_OVERFLOW_WAKE_GUARD {
+            if !is_shell_tray_wake_active()
+                && !is_shell_tray_hit_test_active()
+                && !is_overflow_donor_active()
+            {
+                self.overflow_wake_guard_active = false;
+                if !coord.is_invalid() {
+                    unsafe {
+                        let _ = KillTimer(Some(coord), TIMER_OVERFLOW_WAKE_GUARD);
+                    }
+                }
+            } else if self.pending_overflow.is_none()
+                && !self.rmb_fsm.is_donor_busy()
+                && !is_native_overflow_visible()
+            {
+                dismiss_and_hide_all_overflow_donors();
+                set_shell_tray_hit_testable(false);
+                sleep_shell_tray_after_overflow_wake();
+                self.overflow_wake_guard_active = false;
+                if !coord.is_invalid() {
+                    unsafe {
+                        let _ = KillTimer(Some(coord), TIMER_OVERFLOW_WAKE_GUARD);
+                    }
+                }
+                self.evaluate_occlusions();
+            }
+            return (true, None);
+        }
         if timer_id == TIMER_SYSTEM_OVERLAY_SWITCH {
             if !coord.is_invalid() {
                 unsafe {
@@ -1154,7 +3652,7 @@ impl TaskbarManager {
                 );
                 self.begin_pending_overlay_open(target, target_hmonitor_raw);
             }
-            return true;
+            return (true, None);
         }
         if timer_id == TIMER_OVERLAY_REPOSITION_VERIFY {
             self.kill_overlay_verify_timer();
@@ -1162,8 +3660,11 @@ impl TaskbarManager {
             if let Some(pending) = self.pending_overlay_target {
                 let confirmed = self.active_overlay.kind() == Some(pending.kind)
                     && self.active_overlay.hmonitor_raw() == Some(pending.target_hmonitor_raw);
-                let expired =
-                    !pending.is_active_for(pending.kind, Instant::now(), Duration::from_millis(PENDING_OVERLAY_TARGET_TTL_MS));
+                let expired = !pending.is_active_for(
+                    pending.kind,
+                    Instant::now(),
+                    Duration::from_millis(PENDING_OVERLAY_TARGET_TTL_MS),
+                );
                 if confirmed || expired {
                     debug!(
                         kind = ?pending.kind,
@@ -1175,8 +3676,10 @@ impl TaskbarManager {
                     self.pending_overlay_target = None;
                 }
             }
-            return true;
+            return (true, None);
         }
+        let mut handled_mon_timer = false;
+        let mut hide_tip = false;
         for tb in &mut self.monitors {
             if timer_id == tb.delay_timer_id {
                 unsafe {
@@ -1184,7 +3687,9 @@ impl TaskbarManager {
                 }
                 let acts = tb.shyness.handle_event(ShynessEvent::TimerTick);
                 tb.execute_shyness_actions(coord, acts);
-                return true;
+                hide_tip = !tb.is_right_segment_visible();
+                handled_mon_timer = true;
+                break;
             }
             if timer_id == tb.anim_timer_id {
                 let now = Instant::now();
@@ -1197,7 +3702,9 @@ impl TaskbarManager {
                     .shyness
                     .handle_event(ShynessEvent::AnimationStep { dt_ms });
                 tb.execute_shyness_actions(coord, acts);
-                return true;
+                hide_tip = !tb.is_right_segment_visible();
+                handled_mon_timer = true;
+                break;
             }
             if timer_id == tb.keep_alive_timer_id {
                 if tb.shyness.should_poll_keep_alive() {
@@ -1205,10 +3712,18 @@ impl TaskbarManager {
                 } else {
                     tb.sync_keep_alive_timer(coord);
                 }
-                return true;
+                handled_mon_timer = true;
+                break;
             }
         }
-        false
+        if handled_mon_timer {
+            self.sync_layout_poll_timer();
+            if hide_tip {
+                self.cancel_tooltip();
+            }
+            return (true, None);
+        }
+        (false, None)
     }
 
     pub fn set_monitor_lock(&mut self, hmonitor_raw: isize, locked: bool) {
@@ -1233,9 +3748,62 @@ impl TaskbarManager {
         }
     }
 
-    /// Processes a single UI event from a segment HWND. Returns a `PendingPopupMenu` when a
-    /// click should display the dark Fluent menu outside any `RefCell` borrow.
-    pub fn handle_segment_event(&mut self, event: SegmentUiEvent) -> Option<PendingPopupMenu> {
+    fn execute_overlay_trigger_click(&mut self, trigger: OverlayTriggerKind, hmonitor_raw: isize) {
+        self.evaluate_occlusions();
+        let pressed = self.overlay_on_press.take();
+        let overlay_on_press = match pressed {
+            Some((btn, snap)) if btn == trigger => snap,
+            _ => resolve_overlay_on_press(
+                self.active_overlay,
+                self.last_closed_overlay,
+                Instant::now(),
+                Duration::from_millis(OVERLAY_LIGHT_DISMISS_GRACE_MS),
+            ),
+        };
+        let action = decide_overlay_trigger_action(overlay_on_press, self.active_overlay, trigger);
+        debug!(
+            hmonitor = hmonitor_raw,
+            target = ?trigger,
+            ?overlay_on_press,
+            current_active = ?self.active_overlay,
+            ?action,
+            "Overlay trigger click decision"
+        );
+        self.last_closed_overlay = None;
+        match action {
+            OverlayTriggerAction::NoOp => {
+                self.clear_pending_overlay_target();
+            }
+            OverlayTriggerAction::Dismiss(DismissMethod::Escape) => {
+                self.clear_pending_overlay_target();
+                send_escape_key();
+            }
+            OverlayTriggerAction::Dismiss(DismissMethod::WinKey) => {
+                self.clear_pending_overlay_target();
+                send_win_key();
+            }
+            OverlayTriggerAction::OpenImmediate(target) => {
+                self.begin_pending_overlay_open(target, hmonitor_raw);
+            }
+            OverlayTriggerAction::Switch {
+                dismiss_current,
+                open_target,
+            } => {
+                self.clear_pending_overlay_target();
+                if let Some(method) = dismiss_current {
+                    match method {
+                        DismissMethod::Escape => send_escape_key(),
+                        DismissMethod::WinKey => send_win_key(),
+                    }
+                }
+                self.schedule_overlay_switch(open_target, hmonitor_raw);
+            }
+        }
+    }
+
+    /// Processes a single UI event from a segment HWND. Returns a `PendingPopup` when a
+    /// click should display a dark Fluent menu or overflow grid outside any `RefCell` borrow.
+    pub fn handle_segment_event(&mut self, event: SegmentUiEvent) -> Option<PendingPopup> {
         let coord = self.coordinator_hwnd;
         match event {
             SegmentUiEvent::PointerEnter { hmonitor_raw, kind } => {
@@ -1258,9 +3826,13 @@ impl TaskbarManager {
                         tb.execute_shyness_actions(coord, acts);
                     }
                 }
+                self.sync_layout_poll_timer();
                 None
             }
             SegmentUiEvent::PointerLeave { hmonitor_raw, kind } => {
+                if kind == SegmentKind::Right {
+                    self.cancel_tooltip();
+                }
                 if let Some(tb) = self
                     .monitors
                     .iter_mut()
@@ -1276,23 +3848,140 @@ impl TaskbarManager {
                         tb.execute_shyness_actions(coord, acts);
                     }
                 }
+                self.sync_layout_poll_timer();
+                None
+            }
+            SegmentUiEvent::HoverItemChanged {
+                hmonitor_raw,
+                kind,
+                item_index,
+            } => {
+                if kind != SegmentKind::Right {
+                    return None;
+                }
+                if self.fallback_overflow_hmonitor.is_some() || self.overflow_context_menu_active {
+                    self.cancel_tooltip();
+                    return None;
+                }
+                let tray_kind = item_index.and_then(|idx| {
+                    self.monitors
+                        .iter()
+                        .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+                        .and_then(|tb| tb.right_items.get(idx))
+                        .map(|it| it.kind)
+                });
+                match tray_kind {
+                    Some(tk) => {
+                        self.pending_tooltip = Some((hmonitor_raw, tk));
+                        if self.tray.tooltip.is_visible() {
+                            self.show_tooltip_for_monitor_item(hmonitor_raw, tk);
+                        } else if !coord.is_invalid() {
+                            unsafe {
+                                let _ = SetTimer(
+                                    Some(coord),
+                                    TIMER_TRAY_TOOLTIP,
+                                    TRAY_TOOLTIP_DELAY_MS,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        self.cancel_tooltip();
+                    }
+                }
+                None
+            }
+            SegmentUiEvent::MouseWheel {
+                hmonitor_raw,
+                kind,
+                item_index,
+                delta,
+            } => {
+                if kind != SegmentKind::Right {
+                    return None;
+                }
+                let tray_kind = self
+                    .monitors
+                    .iter()
+                    .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+                    .and_then(|tb| tb.right_items.get(item_index))
+                    .map(|it| it.kind);
+                if tray_kind == Some(TrayItemKind::Volume) {
+                    let changed = self
+                        .tray
+                        .volume
+                        .adjust_volume_by_wheel(delta, self.config.tray.volume_wheel_step);
+                    if changed {
+                        self.push_tray_snapshot();
+                    }
+                    // Immediately show/refresh percentage tooltip while scrolling volume.
+                    self.pending_tooltip = Some((hmonitor_raw, TrayItemKind::Volume));
+                    if !coord.is_invalid() {
+                        unsafe {
+                            let _ = KillTimer(Some(coord), TIMER_TRAY_TOOLTIP);
+                        }
+                    }
+                    self.show_tooltip_for_monitor_item(hmonitor_raw, TrayItemKind::Volume);
+                }
                 None
             }
             SegmentUiEvent::LeftButtonDown {
                 hmonitor_raw,
+                kind,
                 item_index,
             } => {
                 self.cancel_pending_overlay_switch();
-                let sys_btn = self
-                    .monitors
-                    .iter()
-                    .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
-                    .and_then(|tb| tb.center_items.get(item_index))
-                    .and_then(|item| match item.kind {
-                        CenterItemKind::System(sys) => Some(sys),
-                        _ => None,
-                    });
-                if let Some(sys) = sys_btn {
+                self.cancel_tooltip();
+                let trigger = match kind {
+                    SegmentKind::Center => self
+                        .monitors
+                        .iter()
+                        .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+                        .and_then(|tb| tb.center_items.get(item_index))
+                        .and_then(|item| match item.kind {
+                            CenterItemKind::System(sys) => Some(OverlayTriggerKind::from(sys)),
+                            _ => None,
+                        }),
+                    SegmentKind::Right => self
+                        .monitors
+                        .iter()
+                        .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+                        .and_then(|tb| tb.right_items.get(item_index))
+                        .and_then(|item| match item.kind {
+                            TrayItemKind::Volume | TrayItemKind::Network => {
+                                Some(OverlayTriggerKind::QuickSettings)
+                            }
+                            TrayItemKind::Clock | TrayItemKind::Notifications => {
+                                Some(OverlayTriggerKind::NotificationCenter)
+                            }
+                            TrayItemKind::Chevron
+                            | TrayItemKind::PinnedIcon(_)
+                            | TrayItemKind::KeyboardLayout => None,
+                        }),
+                    SegmentKind::Left => None,
+                };
+                let is_chevron_down = kind == SegmentKind::Right
+                    && self
+                        .monitors
+                        .iter()
+                        .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+                        .and_then(|tb| tb.right_items.get(item_index))
+                        .is_some_and(|item| item.kind == TrayItemKind::Chevron);
+                if is_chevron_down {
+                    let snap = resolve_overlay_on_press(
+                        self.active_overlay,
+                        self.last_closed_overlay,
+                        Instant::now(),
+                        Duration::from_millis(OVERLAY_LIGHT_DISMISS_GRACE_MS),
+                    );
+                    self.overflow_was_open_on_press = is_native_overflow_visible()
+                        || matches!(snap, ActiveShellOverlay::TrayOverflow { .. });
+                    self.overlay_on_press = None;
+                } else {
+                    self.overflow_was_open_on_press = false;
+                }
+                if let Some(trig) = trigger {
                     self.evaluate_occlusions();
                     let snap = resolve_overlay_on_press(
                         self.active_overlay,
@@ -1301,12 +3990,12 @@ impl TaskbarManager {
                         Duration::from_millis(OVERLAY_LIGHT_DISMISS_GRACE_MS),
                     );
                     debug!(
-                        target = ?sys,
+                        target = ?trig,
                         ?snap,
                         active = ?self.active_overlay,
                         "Captured overlay_on_press"
                     );
-                    self.overlay_on_press = Some((sys, snap));
+                    self.overlay_on_press = Some((trig, snap));
                 } else {
                     self.overlay_on_press = None;
                 }
@@ -1314,11 +4003,202 @@ impl TaskbarManager {
             }
             SegmentUiEvent::LeftClick {
                 hmonitor_raw,
+                kind,
                 item_index,
-                screen_x: _,
-                screen_y: _,
+                screen_x,
+                screen_y,
             } => {
                 self.cancel_pending_overlay_switch();
+                self.cancel_tooltip();
+                self.end_pinned_context_menu_session();
+
+                if kind == SegmentKind::Right {
+                    let (tray_kind, anchor_opt) = {
+                        let Some(tb) = self
+                            .monitors
+                            .iter()
+                            .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+                        else {
+                            return None;
+                        };
+                        let Some(it) = tb.right_items.get(item_index) else {
+                            return None;
+                        };
+                        let anchor = tb.right.as_ref().map(|rw| {
+                            let [l, _, r, _] = it.rect_dip;
+                            PendingOverflowAnchor {
+                                hmonitor_raw,
+                                monitor_bounds: tb.monitor.bounds,
+                                dpi: tb.monitor.dpi_x,
+                                scale: tb.monitor.scale,
+                                anchor_center_x: rw.rect().left
+                                    + dip_to_px((l + r) * 0.5, tb.monitor.scale),
+                                anchor_top_y: rw.rect().top,
+                            }
+                        });
+                        (it.kind, anchor)
+                    };
+
+                    match tray_kind {
+                        TrayItemKind::Chevron => {
+                            self.clear_pending_overlay_target();
+                            self.overlay_on_press = None;
+                            let was_open_on_press =
+                                std::mem::take(&mut self.overflow_was_open_on_press);
+                            if is_native_overflow_visible() && !is_overflow_donor_active() {
+                                self.kill_overflow_verify_timer();
+                                self.pending_overflow = None;
+                                dismiss_and_hide_all_overflow_donors();
+                                let _ = dismiss_native_overflow();
+                                self.finish_overflow_wake_if_closed();
+                                self.sync_native_overflow_zorder();
+                                return None;
+                            }
+                            if was_open_on_press {
+                                self.kill_overflow_verify_timer();
+                                self.pending_overflow = None;
+                                self.finish_overflow_wake_if_closed();
+                                self.sync_native_overflow_zorder();
+                                return None;
+                            }
+                            let Some(anchor) = anchor_opt else {
+                                return None;
+                            };
+                            self.kill_overflow_verify_timer();
+                            self.pending_overflow = None;
+                            self.finish_overflow_donor_cleanup();
+                            let started_at = Instant::now();
+                            log_tray_donor_states("chevron_open_before");
+
+                            if self.config.tray.overflow_mode == OverflowMode::Native {
+                                restore_all_overflow_donors_visible_for_native();
+                                let _ = wake_shell_tray_invisibly();
+                                let (_invoked, _) =
+                                    self.tray.overflow.ensure_overflow_invoked_if_closed();
+                                let repositioned_once =
+                                    self.tray.overflow.reposition_native_overflow(&anchor);
+                                self.extra_locked_hmonitor_raw = Some(anchor.hmonitor_raw);
+                                self.pending_overflow = Some(PendingOverflowState {
+                                    anchor,
+                                    phase: PendingOverflowPhase::AwaitNativeOpen {
+                                        retries_left: OVERFLOW_NATIVE_MAX_RETRIES,
+                                        repositioned_once,
+                                        started_at,
+                                    },
+                                });
+                                self.sync_native_overflow_zorder();
+                                let delay = if repositioned_once {
+                                    OVERFLOW_NATIVE_VERIFY_DELAY_MS
+                                } else {
+                                    OVERFLOW_NATIVE_OPEN_DELAY_MS
+                                };
+                                self.arm_overflow_verify_timer(delay);
+                                self.sync_overflow_wake_guard();
+                                self.schedule_pinned_tray_resync();
+                                return None;
+                            }
+
+                            set_overflow_donor_probe_active(true);
+                            let _ = wake_shell_tray_invisibly();
+                            prepare_all_overflow_donors_invisibly(false);
+                            let ov_status = probe_overflow_window_status();
+                            if !should_invoke_chevron_to_open(ov_status, false) {
+                                // Already open and readable: never toggle it closed!
+                                return self.try_complete_overflow_open(
+                                    anchor,
+                                    OVERFLOW_POPULATE_MAX_RETRIES,
+                                    None,
+                                    started_at,
+                                );
+                            }
+                            let (invoked, _) =
+                                self.tray.overflow.ensure_overflow_invoked_if_closed();
+                            prepare_all_overflow_donors_invisibly(false);
+                            if invoked {
+                                self.extra_locked_hmonitor_raw = Some(anchor.hmonitor_raw);
+                                self.pending_overflow = Some(PendingOverflowState {
+                                    anchor,
+                                    phase: PendingOverflowPhase::AwaitPopulation {
+                                        retries_left: OVERFLOW_POPULATE_MAX_RETRIES,
+                                        last_overflow_count: None,
+                                        started_at,
+                                    },
+                                });
+                                self.arm_overflow_verify_timer(OVERFLOW_POPULATE_RETRY_DELAY_MS);
+                                self.sync_overflow_wake_guard();
+                                self.sync_overflow_donor_probe_flag();
+                                return None;
+                            }
+                            // Chevron unreachable: try immediate scan with zero retry if overflow absent.
+                            return self.try_complete_overflow_open(anchor, 0, None, started_at);
+                        }
+                        TrayItemKind::PinnedIcon(pin_idx) => {
+                            self.clear_pending_overlay_target();
+                            self.overlay_on_press = None;
+                            if !self.tray.overflow.invoke_pinned_icon_uia(pin_idx) {
+                                let mut pt = POINT {
+                                    x: screen_x,
+                                    y: screen_y,
+                                };
+                                let _ = unsafe { GetCursorPos(&mut pt) };
+                                self.set_right_segments_click_through(true);
+                                let _ = self
+                                    .tray
+                                    .overflow
+                                    .execute_pinned_left_click_passthrough(pin_idx, (pt.x, pt.y));
+                                self.set_right_segments_click_through(false);
+                                if !self.overflow_context_menu_active
+                                    && !self.native_overflow_lowering_active
+                                {
+                                    for tb in &self.monitors {
+                                        if matches!(
+                                            tb.shyness.state(),
+                                            ShynessState::Visible | ShynessState::Showing
+                                        ) && !tb.shyness.is_occluded()
+                                        {
+                                            tb.assert_topmost();
+                                        }
+                                    }
+                                }
+                            }
+                            self.schedule_pinned_tray_resync();
+                        }
+                        TrayItemKind::Volume | TrayItemKind::Network => {
+                            self.execute_overlay_trigger_click(
+                                OverlayTriggerKind::QuickSettings,
+                                hmonitor_raw,
+                            );
+                        }
+                        TrayItemKind::Clock | TrayItemKind::Notifications => {
+                            self.execute_overlay_trigger_click(
+                                OverlayTriggerKind::NotificationCenter,
+                                hmonitor_raw,
+                            );
+                        }
+                        TrayItemKind::KeyboardLayout => {
+                            self.clear_pending_overlay_target();
+                            self.overlay_on_press = None;
+                            if let Some(before_hkl) = request_layout_switch(self.last_fg_hwnd_raw) {
+                                self.pending_layout_verify_hkl = Some(before_hkl);
+                                if !coord.is_invalid() {
+                                    unsafe {
+                                        let _ = SetTimer(
+                                            Some(coord),
+                                            TIMER_LAYOUT_SWITCH_VERIFY,
+                                            LAYOUT_SWITCH_VERIFY_MS,
+                                            None,
+                                        );
+                                    }
+                                }
+                            } else {
+                                let _ = self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw);
+                                self.push_tray_snapshot();
+                            }
+                        }
+                    }
+                    return None;
+                }
+
                 let sys_btn = self
                     .monitors
                     .iter()
@@ -1329,56 +4209,7 @@ impl TaskbarManager {
                         _ => None,
                     });
                 if let Some(sys) = sys_btn {
-                    self.evaluate_occlusions();
-                    let pressed = self.overlay_on_press.take();
-                    let overlay_on_press = match pressed {
-                        Some((btn, snap)) if btn == sys => snap,
-                        _ => resolve_overlay_on_press(
-                            self.active_overlay,
-                            self.last_closed_overlay,
-                            Instant::now(),
-                            Duration::from_millis(OVERLAY_LIGHT_DISMISS_GRACE_MS),
-                        ),
-                    };
-                    let action = decide_system_button_action(overlay_on_press, self.active_overlay, sys);
-                    debug!(
-                        hmonitor = hmonitor_raw,
-                        target = ?sys,
-                        ?overlay_on_press,
-                        current_active = ?self.active_overlay,
-                        ?action,
-                        "System button click decision"
-                    );
-                    self.last_closed_overlay = None;
-                    match action {
-                        SystemButtonAction::NoOp => {
-                            self.clear_pending_overlay_target();
-                        }
-                        SystemButtonAction::Dismiss(DismissMethod::Escape) => {
-                            self.clear_pending_overlay_target();
-                            send_escape_key();
-                        }
-                        SystemButtonAction::Dismiss(DismissMethod::WinKey) => {
-                            self.clear_pending_overlay_target();
-                            send_win_key();
-                        }
-                        SystemButtonAction::OpenImmediate(target) => {
-                            self.begin_pending_overlay_open(target, hmonitor_raw);
-                        }
-                        SystemButtonAction::Switch {
-                            dismiss_current,
-                            open_target,
-                        } => {
-                            self.clear_pending_overlay_target();
-                            if let Some(method) = dismiss_current {
-                                match method {
-                                    DismissMethod::Escape => send_escape_key(),
-                                    DismissMethod::WinKey => send_win_key(),
-                                }
-                            }
-                            self.schedule_overlay_switch(open_target, hmonitor_raw);
-                        }
-                    }
+                    self.execute_overlay_trigger_click(sys.into(), hmonitor_raw);
                     return None;
                 }
 
@@ -1449,7 +4280,7 @@ impl TaskbarManager {
                             }
                         }
 
-                        Some(PendingPopupMenu {
+                        Some(PendingPopup::Menu(PendingPopupMenu {
                             hmonitor_raw,
                             monitor_bounds: tb.monitor.bounds,
                             dpi: tb.monitor.dpi_x,
@@ -1458,17 +4289,31 @@ impl TaskbarManager {
                             appearance: self.config.appearance.clone(),
                             render_ctx: Rc::clone(&self.render_ctx),
                             rows,
-                        })
+                        }))
                     }
                 }
             }
             SegmentUiEvent::MiddleClick {
                 hmonitor_raw,
+                kind,
                 item_index,
             } => {
                 self.cancel_pending_overlay_switch();
                 self.clear_pending_overlay_target();
+                self.cancel_tooltip();
                 self.overlay_on_press = None;
+                if kind == SegmentKind::Right {
+                    let tray_kind = self
+                        .monitors
+                        .iter()
+                        .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+                        .and_then(|tb| tb.right_items.get(item_index))
+                        .map(|it| it.kind);
+                    if tray_kind == Some(TrayItemKind::Volume) && self.tray.volume.toggle_mute() {
+                        self.push_tray_snapshot();
+                    }
+                    return None;
+                }
                 let tb = self
                     .monitors
                     .iter()
@@ -1509,6 +4354,7 @@ impl TaskbarManager {
             } => {
                 self.cancel_pending_overlay_switch();
                 self.clear_pending_overlay_target();
+                self.cancel_tooltip();
                 self.overlay_on_press = None;
                 debug!(
                     hmonitor = hmonitor_raw,
@@ -1522,11 +4368,6 @@ impl TaskbarManager {
                     .monitors
                     .iter()
                     .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)?;
-                let item = if kind == SegmentKind::Center {
-                    item_index.and_then(|idx| tb.center_items.get(idx))
-                } else {
-                    None
-                };
 
                 let seg_rect = match kind {
                     SegmentKind::Left => tb
@@ -1535,7 +4376,132 @@ impl TaskbarManager {
                         .map(|w| w.rect())
                         .unwrap_or(tb.base_layout.center),
                     SegmentKind::Center => tb.center.rect(),
-                    SegmentKind::Right => tb.right.rect(),
+                    SegmentKind::Right => tb
+                        .right
+                        .as_ref()
+                        .map(|w| w.rect())
+                        .unwrap_or(tb.base_layout.center),
+                };
+
+                if kind == SegmentKind::Right {
+                    let tray_item = item_index.and_then(|idx| tb.right_items.get(idx)).cloned();
+                    if let Some(TrayItemKind::PinnedIcon(pin_idx)) = tray_item.as_ref().map(|it| it.kind)
+                    {
+                        self.begin_pinned_right_click(hmonitor_raw, pin_idx, screen_x, screen_y);
+                        return None;
+                    }
+                    self.end_pinned_context_menu_session();
+                    let tb = self
+                        .monitors
+                        .iter()
+                        .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)?;
+                    let (anchor_center_x, anchor_top_y) =
+                        match (tray_item.as_ref(), tb.right.as_ref()) {
+                            (Some(it), Some(rw)) => {
+                                let [l, _, r, _] = it.rect_dip;
+                                (
+                                    rw.rect().left + dip_to_px((l + r) * 0.5, tb.monitor.scale),
+                                    rw.rect().top,
+                                )
+                            }
+                            _ => (screen_x, seg_rect.top),
+                        };
+                    let mut rows = Vec::new();
+                    match tray_item.as_ref().map(|it| it.kind) {
+                        Some(TrayItemKind::PinnedIcon(_)) => unreachable!(),
+                        Some(TrayItemKind::Chevron) | None => {
+                            rows.push(MenuRow::Item {
+                                label: "Значки области уведомлений".to_string(),
+                                icon: MenuRowIcon::Glyph(MenuGlyph::Settings),
+                                command: PopupMenuCommand::OpenSettingsUri(
+                                    "ms-settings:taskbar".to_string(),
+                                ),
+                                checked: false,
+                                enabled: true,
+                            });
+                            rows.push(MenuRow::Separator);
+                            push_standard_taskbar_menu_rows(&mut rows);
+                        }
+                        Some(TrayItemKind::Volume) => {
+                            let vol = self.tray.volume.state();
+                            rows.push(MenuRow::Item {
+                                label: if vol.muted {
+                                    "Включить звук"
+                                } else {
+                                    "Выключить звук"
+                                }
+                                .to_string(),
+                                icon: MenuRowIcon::Glyph(if vol.muted {
+                                    MenuGlyph::Volume
+                                } else {
+                                    MenuGlyph::VolumeMute
+                                }),
+                                command: PopupMenuCommand::ToggleMute,
+                                checked: vol.muted,
+                                enabled: vol.available,
+                            });
+                            rows.push(MenuRow::Item {
+                                label: "Открыть микшер громкости".to_string(),
+                                icon: MenuRowIcon::Glyph(MenuGlyph::Mixer),
+                                command: PopupMenuCommand::OpenSettingsUri(
+                                    "ms-settings:apps-volume".to_string(),
+                                ),
+                                checked: false,
+                                enabled: true,
+                            });
+                            rows.push(MenuRow::Item {
+                                label: "Параметры звука".to_string(),
+                                icon: MenuRowIcon::Glyph(MenuGlyph::Settings),
+                                command: PopupMenuCommand::OpenSettingsUri(
+                                    "ms-settings:sound".to_string(),
+                                ),
+                                checked: false,
+                                enabled: true,
+                            });
+                        }
+                        Some(TrayItemKind::Network) => {
+                            rows.push(MenuRow::Item {
+                                label: "Параметры сети и Интернета".to_string(),
+                                icon: MenuRowIcon::Glyph(MenuGlyph::Network),
+                                command: PopupMenuCommand::OpenSettingsUri(
+                                    "ms-settings:network".to_string(),
+                                ),
+                                checked: false,
+                                enabled: true,
+                            });
+                        }
+                        Some(TrayItemKind::Clock) => {
+                            rows.push(MenuRow::Item {
+                                label: "Настройка даты и времени".to_string(),
+                                icon: MenuRowIcon::Glyph(MenuGlyph::Clock),
+                                command: PopupMenuCommand::OpenSettingsUri(
+                                    "ms-settings:dateandtime".to_string(),
+                                ),
+                                checked: false,
+                                enabled: true,
+                            });
+                        }
+                        _ => {
+                            push_standard_taskbar_menu_rows(&mut rows);
+                        }
+                    }
+
+                    return Some(PendingPopup::Menu(PendingPopupMenu {
+                        hmonitor_raw,
+                        monitor_bounds: tb.monitor.bounds,
+                        dpi: tb.monitor.dpi_x,
+                        anchor_center_x,
+                        anchor_top_y,
+                        appearance: self.config.appearance.clone(),
+                        render_ctx: Rc::clone(&self.render_ctx),
+                        rows,
+                    }));
+                }
+
+                let item = if kind == SegmentKind::Center {
+                    item_index.and_then(|idx| tb.center_items.get(idx))
+                } else {
+                    None
                 };
 
                 let (anchor_center_x, anchor_top_y) = match item {
@@ -1729,32 +4695,11 @@ impl TaskbarManager {
                         });
                     }
                     Some(CenterItemKind::System(_)) | None => {
-                        rows.push(MenuRow::Item {
-                            label: "Диспетчер задач".to_string(),
-                            icon: MenuRowIcon::Glyph(MenuGlyph::TaskManager),
-                            command: PopupMenuCommand::LaunchTaskManager,
-                            checked: false,
-                            enabled: true,
-                        });
-                        rows.push(MenuRow::Item {
-                            label: "Настройки AuraBar".to_string(),
-                            icon: MenuRowIcon::Glyph(MenuGlyph::Settings),
-                            command: PopupMenuCommand::OpenSettings,
-                            checked: false,
-                            enabled: is_settings_available(),
-                        });
-                        rows.push(MenuRow::Separator);
-                        rows.push(MenuRow::Item {
-                            label: "Выход из AuraBar".to_string(),
-                            icon: MenuRowIcon::Glyph(MenuGlyph::Exit),
-                            command: PopupMenuCommand::ExitAuraBar,
-                            checked: false,
-                            enabled: true,
-                        });
+                        push_standard_taskbar_menu_rows(&mut rows);
                     }
                 }
 
-                Some(PendingPopupMenu {
+                Some(PendingPopup::Menu(PendingPopupMenu {
                     hmonitor_raw,
                     monitor_bounds: tb.monitor.bounds,
                     dpi: tb.monitor.dpi_x,
@@ -1763,7 +4708,7 @@ impl TaskbarManager {
                     appearance: self.config.appearance.clone(),
                     render_ctx: Rc::clone(&self.render_ctx),
                     rows,
-                })
+                }))
             }
         }
     }
@@ -1804,6 +4749,28 @@ impl TaskbarManager {
                 close_windows_async(&hwnds);
                 false
             }
+            PopupMenuCommand::ToggleMute => {
+                if self.tray.volume.toggle_mute() {
+                    self.push_tray_snapshot();
+                }
+                false
+            }
+            PopupMenuCommand::OpenSettingsUri(uri) => {
+                launch_command(&uri);
+                false
+            }
+            PopupMenuCommand::InvokeOverflowIcon { index, right_click } => {
+                if right_click {
+                    let mut pt = POINT::default();
+                    let _ = unsafe { GetCursorPos(&mut pt) };
+                    self.set_overflow_context_menu_active(true);
+                    self.begin_overflow_right_click(index, pt.x, pt.y);
+                } else {
+                    let _ = self.tray.overflow.invoke_fallback_icon(index, false);
+                    self.finish_overflow_donor_cleanup();
+                }
+                false
+            }
             PopupMenuCommand::OpenSettings => {
                 debug!("AuraBar Settings placeholder clicked (Stage 4)");
                 false
@@ -1838,6 +4805,9 @@ impl TaskbarManager {
     }
 
     pub fn assert_topmost(&self) {
+        if self.overflow_context_menu_active || self.native_overflow_lowering_active {
+            return;
+        }
         for tb in &self.monitors {
             tb.assert_topmost();
         }
@@ -1846,8 +4816,38 @@ impl TaskbarManager {
 
 impl Drop for TaskbarManager {
     fn drop(&mut self) {
+        let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
         self.kill_all_timers();
+        self.finish_overflow_donor_cleanup();
+        dismiss_and_hide_all_overflow_donors();
+        sleep_shell_tray_after_overflow_wake();
+        set_overflow_donor_probe_active(false);
     }
+}
+
+fn push_standard_taskbar_menu_rows(rows: &mut Vec<MenuRow>) {
+    rows.push(MenuRow::Item {
+        label: "Диспетчер задач".to_string(),
+        icon: MenuRowIcon::Glyph(MenuGlyph::TaskManager),
+        command: PopupMenuCommand::LaunchTaskManager,
+        checked: false,
+        enabled: true,
+    });
+    rows.push(MenuRow::Item {
+        label: "Настройки AuraBar".to_string(),
+        icon: MenuRowIcon::Glyph(MenuGlyph::Settings),
+        command: PopupMenuCommand::OpenSettings,
+        checked: false,
+        enabled: is_settings_available(),
+    });
+    rows.push(MenuRow::Separator);
+    rows.push(MenuRow::Item {
+        label: "Выход из AuraBar".to_string(),
+        icon: MenuRowIcon::Glyph(MenuGlyph::Exit),
+        command: PopupMenuCommand::ExitAuraBar,
+        checked: false,
+        enabled: true,
+    });
 }
 
 fn push_jump_list_rows(rows: &mut Vec<MenuRow>, jl: jumplist::AppJumpList) {
@@ -2073,5 +5073,167 @@ mod tests {
             created + Duration::from_millis(PENDING_OVERLAY_TARGET_TTL_MS + 1),
             ttl
         ));
+    }
+
+    #[test]
+    fn quick_settings_and_notification_center_matrix_and_light_dismiss() {
+        let qs = ActiveShellOverlay::QuickSettings { hmonitor_raw: 1 };
+        let nc = ActiveShellOverlay::NotificationCenter { hmonitor_raw: 1 };
+        let start = ActiveShellOverlay::Start { hmonitor_raw: 1 };
+        let closed_at = Instant::now();
+        let grace = Duration::from_millis(OVERLAY_LIGHT_DISMISS_GRACE_MS);
+
+        // Light-dismiss within grace returns NoOp so re-clicking closes rather than reopens.
+        let on_press_qs = resolve_overlay_on_press(
+            ActiveShellOverlay::None,
+            Some((qs, closed_at)),
+            closed_at + Duration::from_millis(100),
+            grace,
+        );
+        assert_eq!(
+            decide_overlay_trigger_action(
+                on_press_qs,
+                ActiveShellOverlay::None,
+                OverlayTriggerKind::QuickSettings
+            ),
+            OverlayTriggerAction::NoOp
+        );
+
+        let on_press_nc = resolve_overlay_on_press(
+            ActiveShellOverlay::None,
+            Some((nc, closed_at)),
+            closed_at + Duration::from_millis(100),
+            grace,
+        );
+        assert_eq!(
+            decide_overlay_trigger_action(
+                on_press_nc,
+                ActiveShellOverlay::None,
+                OverlayTriggerKind::NotificationCenter
+            ),
+            OverlayTriggerAction::NoOp
+        );
+
+        // Still-open re-click dismisses with Escape.
+        assert_eq!(
+            decide_overlay_trigger_action(qs, qs, OverlayTriggerKind::QuickSettings),
+            OverlayTriggerAction::Dismiss(DismissMethod::Escape)
+        );
+        assert_eq!(
+            decide_overlay_trigger_action(nc, nc, OverlayTriggerKind::NotificationCenter),
+            OverlayTriggerAction::Dismiss(DismissMethod::Escape)
+        );
+
+        // Cross-switching between QuickSettings, NotificationCenter, and Start.
+        assert_eq!(
+            decide_overlay_trigger_action(qs, qs, OverlayTriggerKind::NotificationCenter),
+            OverlayTriggerAction::Switch {
+                dismiss_current: Some(DismissMethod::Escape),
+                open_target: OverlayTriggerKind::NotificationCenter,
+            }
+        );
+        assert_eq!(
+            decide_overlay_trigger_action(nc, nc, OverlayTriggerKind::QuickSettings),
+            OverlayTriggerAction::Switch {
+                dismiss_current: Some(DismissMethod::Escape),
+                open_target: OverlayTriggerKind::QuickSettings,
+            }
+        );
+        assert_eq!(
+            decide_overlay_trigger_action(start, ActiveShellOverlay::None, OverlayTriggerKind::QuickSettings),
+            OverlayTriggerAction::Switch {
+                dismiss_current: None,
+                open_target: OverlayTriggerKind::QuickSettings,
+            }
+        );
+        assert_eq!(
+            decide_overlay_trigger_action(
+                ActiveShellOverlay::None,
+                ActiveShellOverlay::None,
+                OverlayTriggerKind::NotificationCenter
+            ),
+            OverlayTriggerAction::OpenImmediate(OverlayTriggerKind::NotificationCenter)
+        );
+    }
+
+    #[test]
+    fn keyboard_layout_stays_rus_and_frozen_during_tray_session_then_resumes() {
+        let rus = KeyboardLayoutState {
+            hkl_raw: 0x0419_0419,
+            short_code: "РУС".to_string(),
+            full_name: "Русский".to_string(),
+        };
+        let eng = KeyboardLayoutState {
+            hkl_raw: 0x0409_0409,
+            short_code: "ENG".to_string(),
+            full_name: "Английский".to_string(),
+        };
+
+        let mut displayed = rus.clone();
+
+        // Donor probe active (e.g. waking Shell_TrayWnd / 0x3027E): stays РУС, no ENG flicker.
+        assert!(should_freeze_keyboard_layout_updates(true, false, false));
+        assert!(!apply_keyboard_layout_if_unfrozen(
+            &mut displayed,
+            eng.clone(),
+            true,
+            false,
+            false
+        ));
+        assert_eq!(displayed.short_code, "РУС");
+
+        // Overflow / pinned context menu active (QHSafeTray.exe / OneDrive / #32768 popup): stays РУС.
+        assert!(should_freeze_keyboard_layout_updates(false, true, false));
+        assert!(!apply_keyboard_layout_if_unfrozen(
+            &mut displayed,
+            eng.clone(),
+            false,
+            true,
+            false
+        ));
+        assert_eq!(displayed.short_code, "РУС");
+
+        // PinnedContextMenuSession active: stays РУС.
+        assert!(should_freeze_keyboard_layout_updates(false, false, true));
+        assert!(!apply_keyboard_layout_if_unfrozen(
+            &mut displayed,
+            eng.clone(),
+            false,
+            false,
+            true
+        ));
+        assert_eq!(displayed.short_code, "РУС");
+
+        // Combined active tray flags: stays РУС.
+        assert!(should_freeze_keyboard_layout_updates(true, true, true));
+        assert!(!apply_keyboard_layout_if_unfrozen(
+            &mut displayed,
+            eng.clone(),
+            true,
+            true,
+            true
+        ));
+        assert_eq!(displayed.short_code, "РУС");
+
+        // Session ended and focus returned to a normal app: layout tracking resumes normally.
+        assert!(!should_freeze_keyboard_layout_updates(false, false, false));
+        assert!(apply_keyboard_layout_if_unfrozen(
+            &mut displayed,
+            eng.clone(),
+            false,
+            false,
+            false
+        ));
+        assert_eq!(displayed, eng);
+
+        // Switching back to a РУС app updates normally again.
+        assert!(apply_keyboard_layout_if_unfrozen(
+            &mut displayed,
+            rus.clone(),
+            false,
+            false,
+            false
+        ));
+        assert_eq!(displayed, rus);
     }
 }

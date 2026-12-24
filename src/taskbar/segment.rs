@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::mem::size_of;
 use std::rc::Rc;
@@ -8,7 +8,7 @@ use tracing::{debug, warn};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, HBRUSH, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, ScreenToClient, HBRUSH, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -16,13 +16,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, IsWindow,
-    LoadCursorW, PostMessageW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_CAPTURECHANGED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetMessageExtraInfo,
+    GetWindowLongPtrW, IsWindow, LoadCursorW, PostMessageW, RegisterClassExW, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_CAPTURECHANGED,
     WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::config::{AppearanceConfig, SizePreset};
@@ -31,10 +32,11 @@ use crate::render::surface::SegmentSurface;
 use crate::render::RenderContext;
 use crate::taskbar::items::{hit_test_center_item, CenterItemLayout, SystemButtonKind};
 use crate::taskbar::layout::SegmentKind;
+use crate::tray::items::{hit_test_tray_item, TrayItemLayout, TrayVisualSnapshot};
 use crate::win32::dpi::{dpi_to_scale, px_to_dip};
 use crate::win32::dwm::apply_segment_backdrop;
 use crate::win32::monitor::RectPx;
-use crate::win32::{WM_APP_DPI_CHANGED, WM_APP_SEGMENT_EVENT};
+use crate::win32::{AURABAR_SYNTHETIC_INPUT_TAG, WM_APP_DPI_CHANGED, WM_APP_SEGMENT_EVENT};
 
 const SEGMENT_CLASS_NAME: PCWSTR = w!("AuraBarSegmentWindow");
 
@@ -50,18 +52,26 @@ pub enum SegmentUiEvent {
         hmonitor_raw: isize,
         kind: SegmentKind,
     },
+    HoverItemChanged {
+        hmonitor_raw: isize,
+        kind: SegmentKind,
+        item_index: Option<usize>,
+    },
     LeftButtonDown {
         hmonitor_raw: isize,
+        kind: SegmentKind,
         item_index: usize,
     },
     LeftClick {
         hmonitor_raw: isize,
+        kind: SegmentKind,
         item_index: usize,
         screen_x: i32,
         screen_y: i32,
     },
     MiddleClick {
         hmonitor_raw: isize,
+        kind: SegmentKind,
         item_index: usize,
     },
     RightClick {
@@ -70,6 +80,12 @@ pub enum SegmentUiEvent {
         item_index: Option<usize>,
         screen_x: i32,
         screen_y: i32,
+    },
+    MouseWheel {
+        hmonitor_raw: isize,
+        kind: SegmentKind,
+        item_index: usize,
+        delta: i16,
     },
 }
 
@@ -130,6 +146,8 @@ struct SegmentState {
     icon_cache: Rc<RefCell<IconCache>>,
     surface: SegmentSurface,
     items: Vec<CenterItemLayout>,
+    right_items: Vec<TrayItemLayout>,
+    tray_snapshot: TrayVisualSnapshot,
     separator_x_dip: Option<f32>,
     active_system_button: Option<SystemButtonKind>,
     hovered_idx: Option<usize>,
@@ -137,11 +155,23 @@ struct SegmentState {
     mouse_tracking: bool,
 }
 
+/// Pure helper toggling only `WS_EX_TRANSPARENT` on a segment's extended window style
+/// (never touches `WS_EX_LAYERED`, preserving DWM Acrylic rendering).
+pub fn apply_click_through_ex_style(cur_ex: isize, enabled: bool) -> isize {
+    if enabled {
+        cur_ex | (WS_EX_TRANSPARENT.0 as isize)
+    } else {
+        cur_ex & !(WS_EX_TRANSPARENT.0 as isize)
+    }
+}
+
 /// Independent floating Win32 HWND representing one AuraBar segment pill.
 pub struct SegmentWindow {
     hwnd: HWND,
     rect: RectPx,
     visible: bool,
+    click_through: bool,
+    lowered_notopmost: Cell<bool>,
 }
 
 impl SegmentWindow {
@@ -199,6 +229,8 @@ impl SegmentWindow {
             icon_cache,
             surface,
             items: Vec::new(),
+            right_items: Vec::new(),
+            tray_snapshot: TrayVisualSnapshot::default(),
             separator_x_dip: None,
             active_system_button: None,
             hovered_idx: None,
@@ -216,6 +248,8 @@ impl SegmentWindow {
             hwnd,
             rect,
             visible: true,
+            click_through: false,
+            lowered_notopmost: Cell::new(false),
         };
         window.invalidate();
         window.show();
@@ -262,6 +296,11 @@ impl SegmentWindow {
         }
 
         if rect_changed || (vis_changed && visible) {
+            let z_after = if self.lowered_notopmost.get() {
+                HWND_NOTOPMOST
+            } else {
+                HWND_TOPMOST
+            };
             unsafe {
                 let flags = if visible {
                     SWP_SHOWWINDOW | SWP_NOACTIVATE
@@ -270,7 +309,7 @@ impl SegmentWindow {
                 };
                 let _ = SetWindowPos(
                     self.hwnd,
-                    Some(HWND_TOPMOST),
+                    Some(z_after),
                     target_rect.left,
                     target_rect.top,
                     target_rect.width().max(1),
@@ -305,6 +344,11 @@ impl SegmentWindow {
         let moved = target_rect.left != self.rect.left || target_rect.top != self.rect.top;
 
         if moved || (vis_changed && visible) {
+            let z_after = if self.lowered_notopmost.get() {
+                HWND_NOTOPMOST
+            } else {
+                HWND_TOPMOST
+            };
             unsafe {
                 let flags = if visible {
                     SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE
@@ -313,7 +357,7 @@ impl SegmentWindow {
                 };
                 let _ = SetWindowPos(
                     self.hwnd,
-                    Some(HWND_TOPMOST),
+                    Some(z_after),
                     target_rect.left,
                     target_rect.top,
                     0,
@@ -336,7 +380,8 @@ impl SegmentWindow {
     }
 
     /// Guarantees the segment is unhidden, placed at `base_rect` shifted by `y_offset_px`,
-    /// lifted to `HWND_TOPMOST`, and repainted (used on `Hidden -> Showing` and `progress == 0`).
+    /// lifted to `HWND_TOPMOST` (or kept `HWND_NOTOPMOST` while lowered for an external menu),
+    /// and repainted (used on `Hidden -> Showing` and `progress == 0`).
     pub fn ensure_visible_topmost(&mut self, base_rect: RectPx, y_offset_px: i32) {
         let target_rect = RectPx::new(
             base_rect.left,
@@ -346,10 +391,15 @@ impl SegmentWindow {
         );
         self.rect = target_rect;
         self.visible = true;
+        let z_after = if self.lowered_notopmost.get() {
+            HWND_NOTOPMOST
+        } else {
+            HWND_TOPMOST
+        };
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
-                Some(HWND_TOPMOST),
+                Some(z_after),
                 target_rect.left,
                 target_rect.top,
                 0,
@@ -416,6 +466,61 @@ impl SegmentWindow {
         }
     }
 
+    pub fn set_right_model(
+        &mut self,
+        items: Vec<TrayItemLayout>,
+        snapshot: TrayVisualSnapshot,
+    ) {
+        let changed = unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    let diff = state.right_items != items || state.tray_snapshot != snapshot;
+                    state.right_items = items;
+                    state.tray_snapshot = snapshot;
+                    if let Some(h) = state.hovered_idx {
+                        if h >= state.right_items.len() {
+                            state.hovered_idx = None;
+                        }
+                    }
+                    if let Some(p) = state.pressed_idx {
+                        if p >= state.right_items.len() {
+                            state.pressed_idx = None;
+                        }
+                    }
+                    diff
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.invalidate();
+        }
+    }
+
+    pub fn set_tray_snapshot(&mut self, snapshot: TrayVisualSnapshot) {
+        let changed = unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    let diff = state.tray_snapshot != snapshot;
+                    state.tray_snapshot = snapshot;
+                    diff
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.invalidate();
+        }
+    }
+
     pub fn update_style(&mut self, appearance: &AppearanceConfig, preset: SizePreset) {
         apply_segment_backdrop(self.hwnd, appearance);
         unsafe {
@@ -431,6 +536,7 @@ impl SegmentWindow {
     }
 
     pub fn assert_topmost(&self) {
+        self.lowered_notopmost.set(false);
         if !self.visible {
             return;
         }
@@ -444,6 +550,97 @@ impl SegmentWindow {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
             );
+        }
+    }
+
+    pub fn set_notopmost(&self) {
+        self.lowered_notopmost.set(true);
+        if !self.visible {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Clears any highlighted item hover/pressed state without disturbing segment-level mouse tracking.
+    pub fn clear_item_hover(&self) {
+        if self.hwnd.is_invalid() || !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            return;
+        }
+        let changed = unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    let had_hover = state.hovered_idx.take().is_some();
+                    let had_press = state.pressed_idx.take().is_some();
+                    had_hover || had_press
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.invalidate();
+        }
+    }
+
+    /// Temporarily toggles `WS_EX_TRANSPARENT` on this segment (and lowers to `HWND_NOTOPMOST`
+    /// while enabled) so Phases 1–2 `MainTray` RMB clicks pass cleanly to `Shell_TrayWnd` even
+    /// under `uiAccess="true"` / `ZBID_UIACCESS`, without hiding the segment.
+    pub fn set_click_through(&mut self, enabled: bool) {
+        if enabled {
+            self.lowered_notopmost.set(true);
+        }
+        let state_changed = self.click_through != enabled;
+        self.click_through = enabled;
+        if !self.visible || self.hwnd.is_invalid() || !unsafe { IsWindow(Some(self.hwnd)).as_bool() }
+        {
+            return;
+        }
+        if enabled || state_changed {
+            self.clear_item_hover();
+        }
+        unsafe {
+            let cur_ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let next_ex = apply_click_through_ex_style(cur_ex, enabled);
+            if !state_changed && next_ex == cur_ex {
+                return;
+            }
+            if next_ex != cur_ex {
+                let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next_ex);
+            }
+            if enabled {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            } else {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                );
+            }
         }
     }
 
@@ -493,10 +690,29 @@ fn client_coords_from_lparam(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+fn hit_test_segment_item(st: &SegmentState, cx: i32, cy: i32) -> Option<usize> {
+    let scale = dpi_to_scale(st.dpi);
+    let x_dip = px_to_dip(cx, scale);
+    let y_dip = px_to_dip(cy, scale);
+    match st.kind {
+        SegmentKind::Center => hit_test_center_item(&st.items, x_dip, y_dip),
+        SegmentKind::Right => hit_test_tray_item(&st.right_items, x_dip, y_dip),
+        SegmentKind::Left => None,
+    }
+}
+
 fn to_screen_point(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
     let mut pt = POINT { x, y };
     unsafe {
         let _ = ClientToScreen(hwnd, &mut pt);
+    }
+    (pt.x, pt.y)
+}
+
+fn screen_to_client_point(hwnd: HWND, sx: i32, sy: i32) -> (i32, i32) {
+    let mut pt = POINT { x: sx, y: sy };
+    unsafe {
+        let _ = ScreenToClient(hwnd, &mut pt);
     }
     (pt.x, pt.y)
 }
@@ -516,50 +732,75 @@ unsafe extern "system" fn segment_wnd_proc(
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
             if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut state) = cell.try_borrow_mut() {
-                    if state.kind == SegmentKind::Center {
-                        let SegmentState {
-                            render_ctx,
-                            appearance,
-                            preset,
-                            items,
-                            separator_x_dip,
-                            active_system_button,
-                            hovered_idx,
-                            pressed_idx,
-                            icon_cache,
-                            surface,
-                            ..
-                        } = &mut *state;
-                        if let Ok(mut cache) = icon_cache.try_borrow_mut() {
-                            surface.paint_center_segment(
+                    match state.kind {
+                        SegmentKind::Center => {
+                            let SegmentState {
+                                render_ctx,
+                                appearance,
+                                preset,
+                                items,
+                                separator_x_dip,
+                                active_system_button,
+                                hovered_idx,
+                                pressed_idx,
+                                icon_cache,
+                                surface,
+                                ..
+                            } = &mut *state;
+                            if let Ok(mut cache) = icon_cache.try_borrow_mut() {
+                                surface.paint_center_segment(
+                                    render_ctx,
+                                    appearance,
+                                    *preset,
+                                    items,
+                                    *separator_x_dip,
+                                    *active_system_button,
+                                    *hovered_idx,
+                                    *pressed_idx,
+                                    &mut cache,
+                                );
+                            }
+                        }
+                        SegmentKind::Right => {
+                            let SegmentState {
+                                render_ctx,
+                                appearance,
+                                preset,
+                                right_items,
+                                tray_snapshot,
+                                hovered_idx,
+                                pressed_idx,
+                                surface,
+                                ..
+                            } = &mut *state;
+                            surface.paint_right_segment(
                                 render_ctx,
                                 appearance,
                                 *preset,
-                                items,
-                                *separator_x_dip,
-                                *active_system_button,
+                                right_items,
+                                tray_snapshot,
                                 *hovered_idx,
                                 *pressed_idx,
-                                &mut cache,
                             );
                         }
-                    } else {
-                        let SegmentState {
-                            render_ctx,
-                            kind,
-                            appearance,
-                            preset,
-                            label,
-                            surface,
-                            ..
-                        } = &mut *state;
-                        surface.paint_stage1_placeholder(
-                            render_ctx,
-                            *kind,
-                            appearance,
-                            *preset,
-                            label,
-                        );
+                        SegmentKind::Left => {
+                            let SegmentState {
+                                render_ctx,
+                                kind,
+                                appearance,
+                                preset,
+                                label,
+                                surface,
+                                ..
+                            } = &mut *state;
+                            surface.paint_stage1_placeholder(
+                                render_ctx,
+                                *kind,
+                                appearance,
+                                *preset,
+                                label,
+                            );
+                        }
                     }
                 }
             }
@@ -567,9 +808,12 @@ unsafe extern "system" fn segment_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            if unsafe { GetMessageExtraInfo().0 as usize } == AURABAR_SYNTHETIC_INPUT_TAG {
+                return LRESULT(0);
+            }
             let (cx, cy) = client_coords_from_lparam(lparam);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
-            let (emit_enter, needs_repaint) = match ptr.as_ref() {
+            let (emit_enter, emit_hover, needs_repaint) = match ptr.as_ref() {
                 Some(cell) => match cell.try_borrow_mut() {
                     Ok(mut st) => {
                         let mut enter = None;
@@ -586,23 +830,29 @@ unsafe extern "system" fn segment_wnd_proc(
                             }
                         }
                         let mut repaint = false;
-                        if st.kind == SegmentKind::Center {
-                            let scale = dpi_to_scale(st.dpi);
-                            let hit = hit_test_center_item(
-                                &st.items,
-                                px_to_dip(cx, scale),
-                                px_to_dip(cy, scale),
-                            );
+                        let mut hover = None;
+                        if matches!(st.kind, SegmentKind::Center | SegmentKind::Right) {
+                            let hit = hit_test_segment_item(&st, cx, cy);
                             if hit != st.hovered_idx {
                                 st.hovered_idx = hit;
                                 repaint = true;
+                                if st.kind == SegmentKind::Right {
+                                    hover = Some((
+                                        st.coordinator_hwnd,
+                                        SegmentUiEvent::HoverItemChanged {
+                                            hmonitor_raw: st.hmonitor_raw,
+                                            kind: st.kind,
+                                            item_index: hit,
+                                        },
+                                    ));
+                                }
                             }
                         }
-                        (enter, repaint)
+                        (enter, hover, repaint)
                     }
-                    Err(_) => (None, false),
+                    Err(_) => (None, None, false),
                 },
-                None => (None, false),
+                None => (None, None, false),
             };
             if needs_repaint {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -616,23 +866,46 @@ unsafe extern "system" fn segment_wnd_proc(
                     },
                 );
             }
+            if let Some((coord, ev)) = emit_hover {
+                push_segment_event(coord, ev);
+            }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
-            let (emit_leave, needs_repaint) = match ptr.as_ref() {
+            let (emit_leave, emit_hover_clear, needs_repaint) = match ptr.as_ref() {
                 Some(cell) => match cell.try_borrow_mut() {
                     Ok(mut st) => {
                         st.mouse_tracking = false;
-                        let repaint = st.hovered_idx.take().is_some() || st.pressed_idx.take().is_some();
-                        (Some((st.coordinator_hwnd, st.hmonitor_raw, st.kind)), repaint)
+                        let had_hover = st.hovered_idx.take().is_some();
+                        let had_press = st.pressed_idx.take().is_some();
+                        let hover_clear = if st.kind == SegmentKind::Right && had_hover {
+                            Some((
+                                st.coordinator_hwnd,
+                                SegmentUiEvent::HoverItemChanged {
+                                    hmonitor_raw: st.hmonitor_raw,
+                                    kind: st.kind,
+                                    item_index: None,
+                                },
+                            ))
+                        } else {
+                            None
+                        };
+                        (
+                            Some((st.coordinator_hwnd, st.hmonitor_raw, st.kind)),
+                            hover_clear,
+                            had_hover || had_press,
+                        )
                     }
-                    Err(_) => (None, false),
+                    Err(_) => (None, None, false),
                 },
-                None => (None, false),
+                None => (None, None, false),
             };
             if needs_repaint {
                 let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            if let Some((coord, ev)) = emit_hover_clear {
+                push_segment_event(coord, ev);
             }
             if let Some((coord, hmon, kind)) = emit_leave {
                 push_segment_event(
@@ -646,6 +919,9 @@ unsafe extern "system" fn segment_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            if unsafe { GetMessageExtraInfo().0 as usize } == AURABAR_SYNTHETIC_INPUT_TAG {
+                return LRESULT(0);
+            }
             let (cx, cy) = client_coords_from_lparam(lparam);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
             let mut captured = false;
@@ -653,15 +929,11 @@ unsafe extern "system" fn segment_wnd_proc(
             let mut down_event = None;
             if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut st) = cell.try_borrow_mut() {
-                    if st.kind == SegmentKind::Center {
-                        let scale = dpi_to_scale(st.dpi);
-                        let hit = hit_test_center_item(
-                            &st.items,
-                            px_to_dip(cx, scale),
-                            px_to_dip(cy, scale),
-                        );
+                    if matches!(st.kind, SegmentKind::Center | SegmentKind::Right) {
+                        let hit = hit_test_segment_item(&st, cx, cy);
                         debug!(
                             hmonitor = st.hmonitor_raw,
+                            kind = ?st.kind,
                             cx,
                             cy,
                             dpi = st.dpi,
@@ -676,6 +948,7 @@ unsafe extern "system" fn segment_wnd_proc(
                                 st.coordinator_hwnd,
                                 SegmentUiEvent::LeftButtonDown {
                                     hmonitor_raw: st.hmonitor_raw,
+                                    kind: st.kind,
                                     item_index,
                                 },
                             ));
@@ -695,6 +968,9 @@ unsafe extern "system" fn segment_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if unsafe { GetMessageExtraInfo().0 as usize } == AURABAR_SYNTHETIC_INPUT_TAG {
+                return LRESULT(0);
+            }
             let (cx, cy) = client_coords_from_lparam(lparam);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
             // Extract pressed item and hit-test BEFORE ReleaseCapture() so synchronous
@@ -704,15 +980,11 @@ unsafe extern "system" fn segment_wnd_proc(
                     Ok(mut st) => {
                         let prev_pressed = st.pressed_idx.take();
                         let repaint = prev_pressed.is_some();
-                        let click = if st.kind == SegmentKind::Center {
-                            let scale = dpi_to_scale(st.dpi);
-                            let hit = hit_test_center_item(
-                                &st.items,
-                                px_to_dip(cx, scale),
-                                px_to_dip(cy, scale),
-                            );
+                        let click = if matches!(st.kind, SegmentKind::Center | SegmentKind::Right) {
+                            let hit = hit_test_segment_item(&st, cx, cy);
                             debug!(
                                 hmonitor = st.hmonitor_raw,
+                                kind = ?st.kind,
                                 cx,
                                 cy,
                                 dpi = st.dpi,
@@ -727,6 +999,7 @@ unsafe extern "system" fn segment_wnd_proc(
                                         st.coordinator_hwnd,
                                         SegmentUiEvent::LeftClick {
                                             hmonitor_raw: st.hmonitor_raw,
+                                            kind: st.kind,
                                             item_index: h,
                                             screen_x: sx,
                                             screen_y: sy,
@@ -778,19 +1051,15 @@ unsafe extern "system" fn segment_wnd_proc(
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
             let click = ptr.as_ref().and_then(|cell| {
                 let st = cell.try_borrow().ok()?;
-                if st.kind != SegmentKind::Center {
+                if !matches!(st.kind, SegmentKind::Center | SegmentKind::Right) {
                     return None;
                 }
-                let scale = dpi_to_scale(st.dpi);
-                let hit = hit_test_center_item(
-                    &st.items,
-                    px_to_dip(cx, scale),
-                    px_to_dip(cy, scale),
-                )?;
+                let hit = hit_test_segment_item(&st, cx, cy)?;
                 Some((
                     st.coordinator_hwnd,
                     SegmentUiEvent::MiddleClick {
                         hmonitor_raw: st.hmonitor_raw,
+                        kind: st.kind,
                         item_index: hit,
                     },
                 ))
@@ -801,21 +1070,15 @@ unsafe extern "system" fn segment_wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            if unsafe { GetMessageExtraInfo().0 as usize } == AURABAR_SYNTHETIC_INPUT_TAG {
+                return LRESULT(0);
+            }
             let (cx, cy) = client_coords_from_lparam(lparam);
             let (sx, sy) = to_screen_point(hwnd, cx, cy);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
             let click = ptr.as_ref().and_then(|cell| {
                 let st = cell.try_borrow().ok()?;
-                let item_index = if st.kind == SegmentKind::Center {
-                    let scale = dpi_to_scale(st.dpi);
-                    hit_test_center_item(
-                        &st.items,
-                        px_to_dip(cx, scale),
-                        px_to_dip(cy, scale),
-                    )
-                } else {
-                    None
-                };
+                let item_index = hit_test_segment_item(&st, cx, cy);
                 Some((
                     st.coordinator_hwnd,
                     SegmentUiEvent::RightClick {
@@ -828,6 +1091,33 @@ unsafe extern "system" fn segment_wnd_proc(
                 ))
             });
             if let Some((coord, ev)) = click {
+                push_segment_event(coord, ev);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            // NOTE: WM_MOUSEWHEEL delivers screen coordinates in lparam, NOT client coordinates.
+            let (sx, sy) = client_coords_from_lparam(lparam);
+            let (cx, cy) = screen_to_client_point(hwnd, sx, sy);
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            let wheel_ev = ptr.as_ref().and_then(|cell| {
+                let st = cell.try_borrow().ok()?;
+                if st.kind != SegmentKind::Right || delta == 0 {
+                    return None;
+                }
+                let item_index = hit_test_segment_item(&st, cx, cy)?;
+                Some((
+                    st.coordinator_hwnd,
+                    SegmentUiEvent::MouseWheel {
+                        hmonitor_raw: st.hmonitor_raw,
+                        kind: st.kind,
+                        item_index,
+                        delta,
+                    },
+                ))
+            });
+            if let Some((coord, ev)) = wheel_ev {
                 push_segment_event(coord, ev);
             }
             LRESULT(0)
@@ -864,5 +1154,21 @@ unsafe extern "system" fn segment_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_click_through_toggles_only_ws_ex_transparent() {
+        let base = (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0) as isize;
+        let enabled = apply_click_through_ex_style(base, true);
+        assert_ne!((enabled as u32) & WS_EX_TRANSPARENT.0, 0);
+        assert_eq!(enabled & !(WS_EX_TRANSPARENT.0 as isize), base);
+        let disabled = apply_click_through_ex_style(enabled, false);
+        assert_eq!((disabled as u32) & WS_EX_TRANSPARENT.0, 0);
+        assert_eq!(disabled, base);
     }
 }

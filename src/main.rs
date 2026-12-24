@@ -12,6 +12,7 @@ use aurabar::config::{default_config_path, AuraConfig};
 use aurabar::render::RenderContext;
 use aurabar::taskbar::layout::compute_monitor_layout;
 use aurabar::taskbar::stage1_desired_widths;
+use aurabar::tray::overflow::{dump_tray_uia_report, dump_tray_uia_report_open};
 use aurabar::win32::dpi::init_dpi_awareness;
 use aurabar::win32::failsafe::{
     install_console_ctrl_handler, install_panic_hook, restore_native_taskbar_force,
@@ -25,6 +26,8 @@ struct CliArgs {
     help: bool,
     restore: bool,
     check_env: bool,
+    dump_tray_uia: bool,
+    dump_tray_uia_open: bool,
     no_hide_native: bool,
     config_path: Option<PathBuf>,
 }
@@ -34,6 +37,8 @@ fn parse_args() -> Result<CliArgs, String> {
         help: false,
         restore: false,
         check_env: false,
+        dump_tray_uia: false,
+        dump_tray_uia_open: false,
         no_hide_native: false,
         config_path: None,
     };
@@ -44,6 +49,8 @@ fn parse_args() -> Result<CliArgs, String> {
             "--help" | "-h" => parsed.help = true,
             "--restore" => parsed.restore = true,
             "--check-env" => parsed.check_env = true,
+            "--dump-tray-uia" => parsed.dump_tray_uia = true,
+            "--dump-tray-uia-open" => parsed.dump_tray_uia_open = true,
             "--no-hide-native" => parsed.no_hide_native = true,
             "--config" => {
                 let Some(path) = iter.next() else {
@@ -67,16 +74,49 @@ USAGE:
   aurabar.exe [OPTIONS]
 
 OPTIONS:
-  --check-env       Run read-only environment check (DPI, monitors, config, Direct2D/DirectWrite)
-  --restore         Force-restore the native Windows taskbar (Shell_TrayWnd / Secondary) and exit
-  --no-hide-native  Run AuraBar without hiding the native Windows taskbar (dev mode)
-  --config <PATH>   Use a custom config.toml path instead of %APPDATA%\\AuraBar\\config.toml
-  -h, --help        Show this help message
+  --check-env           Run read-only environment check (DPI, monitors, config, Direct2D/DirectWrite)
+  --dump-tray-uia       Read-only diagnostic dump of Shell_TrayWnd, overflow windows, and UIA tray tree
+  --dump-tray-uia-open  Invoke chevron for 150ms, dump open overflow UIA tree, and close it back
+  --restore             Force-restore the native Windows taskbar (Shell_TrayWnd / Secondary) and exit
+  --no-hide-native      Run AuraBar without hiding the native Windows taskbar (dev mode)
+  --config <PATH>       Use a custom config.toml path instead of %APPDATA%\\AuraBar\\config.toml
+  -h, --help            Show this help message
 
 EMERGENCY HOTKEY:
   Ctrl + Alt + Shift + Backspace  Restore native Windows taskbar and exit immediately",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(not(debug_assertions))]
+fn attach_parent_console_if_needed() {
+    use windows::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+    };
+    unsafe {
+        let needs_attach = match GetStdHandle(STD_OUTPUT_HANDLE) {
+            Ok(h) => h.is_invalid() || h.0.is_null(),
+            Err(_) => true,
+        };
+        if needs_attach {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn attach_parent_console_if_needed() {}
+
+fn run_dump_tray_uia(open_overflow: bool) -> Result<(), Box<dyn std::error::Error>> {
+    init_dpi_awareness();
+    let _com = ComGuard::init_sta()?;
+    let report = if open_overflow {
+        dump_tray_uia_report_open()
+    } else {
+        dump_tray_uia_report()
+    };
+    print!("{report}");
+    Ok(())
 }
 
 struct ComGuard {
@@ -120,13 +160,16 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
     let monitors = enumerate_monitors();
     let uiaccess = is_uiaccess_enabled();
 
-    println!("AuraBar Stage 2 environment check: OK");
+    println!("AuraBar Stage 3 environment check: OK");
     println!("  DPI awareness : Per-Monitor DPI v2 requested");
     println!("  UIAccess: {}", uiaccess_status_text(uiaccess));
     println!("  Config path   : {}", cfg_path.display());
     println!(
-        "  Backdrop      : {:?} (preset {:?}, left_segment={})",
-        config.appearance.backdrop, config.taskbar.size_preset, config.taskbar.enable_left_segment
+        "  Backdrop      : {:?} (preset {:?}, left_segment={}, tray_secondary={})",
+        config.appearance.backdrop,
+        config.taskbar.size_preset,
+        config.taskbar.enable_left_segment,
+        config.tray.show_on_secondary_monitors
     );
     println!("  Direct2D      : ID2D1Factory OK");
     println!("  DirectWrite   : IDWriteFactory OK");
@@ -135,7 +178,12 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
 
     for (idx, mon) in monitors.iter().enumerate() {
         let (lw, cw, rw) = stage1_desired_widths(mon.is_primary);
-        let layout = compute_monitor_layout(mon, &config.taskbar, lw, cw, rw);
+        let eff_rw = if !mon.is_primary && !config.tray.show_on_secondary_monitors {
+            0.0
+        } else {
+            rw
+        };
+        let layout = compute_monitor_layout(mon, &config.taskbar, lw, cw, eff_rw);
         println!(
             "    [{}] {} {} ({}x{} @ ({},{}) | {}x{} DPI {:.0}% | {} Hz)",
             idx,
@@ -149,6 +197,29 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
             mon.dpi_y,
             mon.scale * 100.0,
             mon.refresh_hz
+        );
+        println!(
+            "        rcMonitor: ({}, {}) -> ({}, {}) [{}x{}]",
+            mon.bounds.left,
+            mon.bounds.top,
+            mon.bounds.right,
+            mon.bounds.bottom,
+            mon.bounds.width(),
+            mon.bounds.height()
+        );
+        println!(
+            "        rcWork   : ({}, {}) -> ({}, {}) [{}x{}]{}",
+            mon.work_area.left,
+            mon.work_area.top,
+            mon.work_area.right,
+            mon.work_area.bottom,
+            mon.work_area.width(),
+            mon.work_area.height(),
+            if mon.work_area == mon.bounds {
+                " (full monitor)"
+            } else {
+                ""
+            }
         );
         if let Some(left) = layout.left {
             println!(
@@ -170,15 +241,19 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
             layout.center.width(),
             layout.center.height()
         );
-        println!(
-            "        right  : ({}, {}) -> ({}, {}) [{}x{}]",
-            layout.right.left,
-            layout.right.top,
-            layout.right.right,
-            layout.right.bottom,
-            layout.right.width(),
-            layout.right.height()
-        );
+        if let Some(right) = layout.right {
+            println!(
+                "        right  : ({}, {}) -> ({}, {}) [{}x{}]",
+                right.left,
+                right.top,
+                right.right,
+                right.bottom,
+                right.width(),
+                right.height()
+            );
+        } else {
+            println!("        right  : (hidden)");
+        }
     }
 
     Ok(())
@@ -194,16 +269,24 @@ fn init_tracing() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args().map_err(|msg| format!("{msg}\nRun with --help for usage."))?;
+    if args.help || args.check_env || args.dump_tray_uia || args.dump_tray_uia_open {
+        attach_parent_console_if_needed();
+    }
     if args.help {
         print_usage();
         return Ok(());
     }
 
+    if args.dump_tray_uia || args.dump_tray_uia_open {
+        return run_dump_tray_uia(args.dump_tray_uia_open);
+    }
+
     init_tracing();
 
     if args.restore {
+        init_dpi_awareness();
         restore_native_taskbar_force();
-        info!("Force-restored native Windows taskbars");
+        info!("Force-restored native Windows taskbars and work areas");
         return Ok(());
     }
 
@@ -239,7 +322,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Step 7: Create floating segment windows, coordinator HWND, config watcher, and run loop.
     let coordinator = AppCoordinator::new(config_path, config)?;
-    info!("AuraBar Stage 2 running (press Ctrl+Alt+Shift+Backspace for emergency exit)");
+    info!("AuraBar Stage 3 running (press Ctrl+Alt+Shift+Backspace for emergency exit)");
     coordinator.run_message_loop();
 
     // Explicit drop order: coordinator -> taskbar_guard -> com -> single_instance.

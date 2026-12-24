@@ -79,6 +79,33 @@ pub const WM_APP_DPI_CHANGED: u32 = WM_APP + 6;
 /// Posted by `IAppVisibilityEvents::LauncherVisibilityChange` when Windows Start menu visibility changes.
 pub const WM_APP_LAUNCHER_VISIBILITY: u32 = WM_APP + 7;
 
+/// Posted by background CoreAudio / NetworkListManager COM callbacks to the UI coordinator.
+pub const WM_APP_TRAY_EVENT: u32 = WM_APP + 8;
+
+/// Posted by `failsafe` (e.g. after waking/sleeping `Shell_TrayWnd`) to schedule a non-blocking
+/// work-area verification timer on the coordinator window.
+pub const WM_APP_WORK_AREA_VERIFY: u32 = WM_APP + 9;
+
+/// Posted by the temporary pinned-tray context-menu WinEvent hook to notify the coordinator
+/// when an external menu opens or closes after RMB on a pinned icon.
+pub const WM_APP_PINNED_MENU_EVENT: u32 = WM_APP + 10;
+
+/// `WM_APP_TRAY_EVENT` payload: default endpoint volume level or mute state changed.
+pub const TRAY_EVENT_VOLUME_CHANGED: usize = 1;
+
+/// `WM_APP_TRAY_EVENT` payload: audio endpoints added, removed, or default device changed.
+pub const TRAY_EVENT_AUDIO_DEVICE_CHANGED: usize = 2;
+
+/// `WM_APP_TRAY_EVENT` payload: network connectivity changed via `INetworkListManagerEvents`.
+pub const TRAY_EVENT_NETWORK_CHANGED: usize = 3;
+
+/// `WM_APP_TRAY_EVENT` payload: pinned tray icons in `Shell_TrayWnd` or `NotifyIconSettings` changed.
+pub const TRAY_EVENT_PINNED_CHANGED: usize = 4;
+
+/// Extra info tag attached to AuraBar's synthetic `SendInput` mouse events so own windows
+/// can recognize and ignore self-injected clicks via `GetMessageExtraInfo()`.
+pub const AURABAR_SYNTHETIC_INPUT_TAG: usize = 0x4155_5241;
+
 /// Encodes a Rust `&str` as a null-terminated UTF-16 buffer for Win32 `*W` APIs.
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

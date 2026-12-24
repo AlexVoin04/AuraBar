@@ -91,7 +91,7 @@ public static class AuraBarNativeMethods {
 
     if ($RestoreExe -and (Test-Path -LiteralPath $RestoreExe)) {
         Write-Host "Restoring native Windows taskbar..."
-        & $RestoreExe --restore | Out-Null
+        Start-Process -FilePath $RestoreExe -ArgumentList '--restore' -Wait
     }
 }
 

@@ -33,6 +33,7 @@ pub struct AuraConfig {
     pub taskbar: TaskbarConfig,
     pub appearance: AppearanceConfig,
     pub shyness: ShynessConfig,
+    pub tray: TrayConfig,
     pub start_menu: StartMenuConfig,
 }
 
@@ -51,6 +52,23 @@ impl AuraConfig {
         self.shyness.hide_delay_ms = self.shyness.hide_delay_ms.clamp(0, 5000);
         self.shyness.animation_ms = self.shyness.animation_ms.clamp(50, 1000);
         self.shyness.trigger_height_px = self.shyness.trigger_height_px.clamp(1, 8);
+
+        if !self.tray.volume_wheel_step.is_finite() {
+            self.tray.volume_wheel_step = 0.02;
+        }
+        self.tray.volume_wheel_step = self.tray.volume_wheel_step.clamp(0.01, 0.20);
+
+        if !self.tray.overflow_icon_size_dip.is_finite() {
+            self.tray.overflow_icon_size_dip = 16.0;
+        }
+        self.tray.overflow_icon_size_dip = self.tray.overflow_icon_size_dip.clamp(12.0, 28.0);
+
+        if !self.tray.overflow_tile_size_dip.is_finite() {
+            self.tray.overflow_tile_size_dip = 34.0;
+        }
+        let min_tile_size = (self.tray.overflow_icon_size_dip + 8.0).max(24.0);
+        self.tray.overflow_tile_size_dip = self.tray.overflow_tile_size_dip.clamp(min_tile_size, 48.0);
+        self.tray.max_pinned_icons = self.tray.max_pinned_icons.clamp(0, 16);
 
         self.start_menu.max_pinned_items = self.start_menu.max_pinned_items.clamp(1, 20);
     }
@@ -316,6 +334,106 @@ impl Default for ShynessConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum OverflowStyle {
+    #[default]
+    Grid,
+    List,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverflowMode {
+    #[default]
+    #[serde(alias = "custom", alias = "grid", alias = "auto")]
+    Aurabar,
+    Native,
+}
+
+fn default_overflow_icon_size_dip() -> f32 {
+    16.0
+}
+
+fn default_overflow_tile_size_dip() -> f32 {
+    34.0
+}
+
+fn default_show_pinned_icons() -> bool {
+    true
+}
+
+fn default_max_pinned_icons() -> usize {
+    8
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrayConfig {
+    pub show_on_secondary_monitors: bool,
+    pub show_chevron: bool,
+    #[serde(default = "default_show_pinned_icons")]
+    pub show_pinned_icons: bool,
+    #[serde(default)]
+    pub show_pinned_on_secondary_monitors: bool,
+    #[serde(default = "default_max_pinned_icons")]
+    pub max_pinned_icons: usize,
+    pub show_volume: bool,
+    pub show_network: bool,
+    pub show_keyboard_layout: bool,
+    pub show_clock: bool,
+    pub show_notifications: bool,
+    pub clock_show_seconds: bool,
+    pub volume_wheel_step: f32,
+    pub padding: SizePreset,
+    #[serde(default)]
+    pub overflow_mode: OverflowMode,
+    #[serde(default)]
+    pub overflow_style: OverflowStyle,
+    #[serde(default)]
+    pub overflow_ignore: Vec<String>,
+    #[serde(default = "default_overflow_icon_size_dip")]
+    pub overflow_icon_size_dip: f32,
+    #[serde(default = "default_overflow_tile_size_dip")]
+    pub overflow_tile_size_dip: f32,
+}
+
+impl Default for TrayConfig {
+    fn default() -> Self {
+        Self {
+            show_on_secondary_monitors: true,
+            show_chevron: true,
+            show_pinned_icons: default_show_pinned_icons(),
+            show_pinned_on_secondary_monitors: false,
+            max_pinned_icons: default_max_pinned_icons(),
+            show_volume: true,
+            show_network: true,
+            show_keyboard_layout: true,
+            show_clock: true,
+            show_notifications: true,
+            clock_show_seconds: false,
+            volume_wheel_step: 0.02,
+            padding: SizePreset::M,
+            overflow_mode: OverflowMode::Aurabar,
+            overflow_style: OverflowStyle::Grid,
+            overflow_ignore: Vec::new(),
+            overflow_icon_size_dip: default_overflow_icon_size_dip(),
+            overflow_tile_size_dip: default_overflow_tile_size_dip(),
+        }
+    }
+}
+
+impl TrayConfig {
+    pub fn any_widget_enabled(&self) -> bool {
+        self.show_chevron
+            || self.show_volume
+            || self.show_network
+            || self.show_keyboard_layout
+            || self.show_clock
+            || self.show_notifications
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum PowerAction {
     #[default]
     Shutdown,
@@ -457,6 +575,7 @@ mod tests {
         cfg.appearance.corner_radius_dip = -1.0;
         cfg.shyness.animation_ms = 5;
         cfg.shyness.trigger_height_px = 0;
+        cfg.tray.volume_wheel_step = 0.50;
         cfg.start_menu.max_pinned_items = 99;
         cfg.validate();
 
@@ -467,8 +586,129 @@ mod tests {
         assert_eq!(cfg.appearance.corner_radius_dip, 0.0);
         assert_eq!(cfg.shyness.animation_ms, 50);
         assert_eq!(cfg.shyness.trigger_height_px, 1);
+        assert!((cfg.tray.volume_wheel_step - 0.20).abs() < 1e-6);
         assert_eq!(cfg.start_menu.max_pinned_items, 20);
         assert_eq!(TaskbarConfig::default().jump_list_max_items, 13);
+
+        cfg.tray.volume_wheel_step = -0.1;
+        cfg.validate();
+        assert!((cfg.tray.volume_wheel_step - 0.01).abs() < 1e-6);
+
+        cfg.tray.volume_wheel_step = f32::NAN;
+        cfg.tray.overflow_icon_size_dip = 4.0;
+        cfg.tray.overflow_tile_size_dip = 10.0;
+        cfg.validate();
+        assert!((cfg.tray.volume_wheel_step - 0.02).abs() < 1e-6);
+        assert!((cfg.tray.overflow_icon_size_dip - 12.0).abs() < 1e-6);
+        assert!((cfg.tray.overflow_tile_size_dip - 24.0).abs() < 1e-6);
+
+        // Tile size must always stay >= icon_size + 8.0 and <= 48.0.
+        cfg.tray.overflow_icon_size_dip = 24.0;
+        cfg.tray.overflow_tile_size_dip = 26.0;
+        cfg.validate();
+        assert!((cfg.tray.overflow_icon_size_dip - 24.0).abs() < 1e-6);
+        assert!((cfg.tray.overflow_tile_size_dip - 32.0).abs() < 1e-6);
+
+        cfg.tray.overflow_icon_size_dip = 99.0;
+        cfg.tray.overflow_tile_size_dip = 99.0;
+        cfg.validate();
+        assert!((cfg.tray.overflow_icon_size_dip - 28.0).abs() < 1e-6);
+        assert!((cfg.tray.overflow_tile_size_dip - 48.0).abs() < 1e-6);
+
+        cfg.tray.overflow_icon_size_dip = f32::NAN;
+        cfg.tray.overflow_tile_size_dip = f32::INFINITY;
+        cfg.tray.max_pinned_icons = 99;
+        cfg.validate();
+        assert!((cfg.tray.overflow_icon_size_dip - 16.0).abs() < 1e-6);
+        assert!((cfg.tray.overflow_tile_size_dip - 34.0).abs() < 1e-6);
+        assert_eq!(cfg.tray.max_pinned_icons, 16);
+
+        cfg.tray.max_pinned_icons = 0;
+        cfg.validate();
+        assert_eq!(cfg.tray.max_pinned_icons, 0);
+    }
+
+    #[test]
+    fn legacy_config_without_tray_section_uses_defaults() {
+        let legacy = r#"
+[general]
+hide_native_taskbar = true
+
+[taskbar]
+size_preset = "M"
+
+[appearance]
+dark_mode = true
+
+[shyness]
+enabled = true
+"#;
+        let parsed = AuraConfig::load_from_str(legacy).expect("parse legacy config without [tray]");
+        assert_eq!(parsed.tray, TrayConfig::default());
+        assert!(parsed.tray.any_widget_enabled());
+
+        let partial_tray = AuraConfig::load_from_str(
+            "[tray]\nshow_chevron = false\nclock_show_seconds = true\nvolume_wheel_step = 0.05\npadding = \"S\"\n",
+        )
+        .expect("parse partial tray config");
+        assert!(!partial_tray.tray.show_chevron);
+        assert!(partial_tray.tray.show_volume);
+        assert!(partial_tray.tray.clock_show_seconds);
+        assert!((partial_tray.tray.volume_wheel_step - 0.05).abs() < 1e-6);
+        assert_eq!(partial_tray.tray.padding, SizePreset::S);
+        assert_eq!(partial_tray.tray.overflow_mode, OverflowMode::Aurabar);
+        assert_eq!(partial_tray.tray.overflow_style, OverflowStyle::Grid);
+        assert!(partial_tray.tray.overflow_ignore.is_empty());
+        assert!((partial_tray.tray.overflow_icon_size_dip - 16.0).abs() < 1e-6);
+        assert!((partial_tray.tray.overflow_tile_size_dip - 34.0).abs() < 1e-6);
+
+        let custom_overflow = AuraConfig::load_from_str(
+            "[tray]\noverflow_mode = \"native\"\noverflow_style = \"list\"\noverflow_ignore = [\"Foo\", \"Bar\"]\noverflow_icon_size_dip = 20.0\noverflow_tile_size_dip = 24.0\n",
+        )
+        .expect("parse custom tray overflow config");
+        assert_eq!(custom_overflow.tray.overflow_mode, OverflowMode::Native);
+        assert_eq!(custom_overflow.tray.overflow_style, OverflowStyle::List);
+        assert_eq!(
+            custom_overflow.tray.overflow_ignore,
+            vec!["Foo".to_string(), "Bar".to_string()]
+        );
+        assert!((custom_overflow.tray.overflow_icon_size_dip - 20.0).abs() < 1e-6);
+        assert!((custom_overflow.tray.overflow_tile_size_dip - 28.0).abs() < 1e-6);
+
+        let aurabar_mode = AuraConfig::load_from_str("[tray]\noverflow_mode = \"aurabar\"\n")
+            .expect("parse aurabar overflow_mode");
+        assert_eq!(aurabar_mode.tray.overflow_mode, OverflowMode::Aurabar);
+        assert!(aurabar_mode.tray.show_pinned_icons);
+        assert!(!aurabar_mode.tray.show_pinned_on_secondary_monitors);
+        assert_eq!(aurabar_mode.tray.max_pinned_icons, 8);
+    }
+
+    #[test]
+    fn tray_pinned_icon_fields_parse_clamp_and_preserve_legacy_compat() {
+        // Legacy [tray] section without pinned fields must fall back to defaults.
+        let legacy_tray = AuraConfig::load_from_str(
+            "[tray]\nshow_on_secondary_monitors = true\noverflow_mode = \"grid\"\n",
+        )
+        .expect("parse legacy [tray] without pinned fields");
+        assert!(legacy_tray.tray.show_pinned_icons);
+        assert!(!legacy_tray.tray.show_pinned_on_secondary_monitors);
+        assert_eq!(legacy_tray.tray.max_pinned_icons, 8);
+        assert_eq!(legacy_tray.tray.overflow_mode, OverflowMode::Aurabar);
+
+        // Explicit custom values including out-of-range max_pinned_icons (> 16).
+        let custom = AuraConfig::load_from_str(
+            "[tray]\nshow_pinned_icons = false\nshow_pinned_on_secondary_monitors = true\nmax_pinned_icons = 42\n",
+        )
+        .expect("parse custom pinned tray fields");
+        assert!(!custom.tray.show_pinned_icons);
+        assert!(custom.tray.show_pinned_on_secondary_monitors);
+        assert_eq!(custom.tray.max_pinned_icons, 16);
+
+        // Zero max_pinned_icons is explicitly allowed by 0..=16.
+        let zero_max = AuraConfig::load_from_str("[tray]\nmax_pinned_icons = 0\n")
+            .expect("parse max_pinned_icons = 0");
+        assert!(zero_max.tray.show_pinned_icons);
+        assert_eq!(zero_max.tray.max_pinned_icons, 0);
     }
 
     #[test]

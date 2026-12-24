@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Once;
 
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -12,34 +12,49 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, IsWindow, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_ENDSESSION, WM_HOTKEY, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    WM_ENDSESSION, WM_HOTKEY, WM_INPUTLANGCHANGE, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+    WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
 
 use crate::config::watcher::ConfigWatcher;
 use crate::config::AuraConfig;
 use crate::render::RenderContext;
+use crate::shyness::occlusion::ShellOverlayKind;
 use crate::shyness::trigger::drain_trigger_events;
 use crate::taskbar::segment::drain_segment_events;
 use crate::taskbar::window_tracker::WindowTracker;
 use crate::taskbar::{
-    show_fluent_popup_menu, PendingPopupMenu, TaskbarManager, TIMER_OCCLUSION_DEBOUNCE,
-    TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_SYSTEM_OVERLAY_SWITCH,
+    show_fluent_popup_menu, show_overflow_grid_popup, OverflowGridAction, PendingPopup,
+    TaskbarManager, TIMER_CLOCK, TIMER_KEYBOARD_LAYOUT_POLL, TIMER_LAYOUT_SWITCH_VERIFY,
+    TIMER_OCCLUSION_DEBOUNCE, TIMER_OVERFLOW_DONOR_CLEANUP, TIMER_OVERFLOW_MENU_GUARD,
+    TIMER_OVERFLOW_RMB_STAGE, TIMER_OVERFLOW_VERIFY, TIMER_OVERFLOW_WAKE_GUARD,
+    TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_PINNED_MENU_WATCHDOG, TIMER_PINNED_TRAY_DEBOUNCE,
+    TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_TOOLTIP,
 };
 use crate::win32::app_visibility::AppVisibilityMonitor;
 use crate::win32::failsafe::{
-    clear_coordinator_hwnd, register_emergency_hotkey, rehide_native_taskbar_if_active,
-    restore_native_taskbar_emergency, set_coordinator_hwnd, unregister_emergency_hotkey,
-    EMERGENCY_HOTKEY_ID,
+    any_monitor_work_area_needs_release, clear_coordinator_hwnd, is_applying_work_area,
+    is_temporary_tray_menu_work_area_active, is_work_area_release_active,
+    register_emergency_hotkey, rehide_native_taskbar_if_active, restore_native_taskbar_emergency,
+    set_coordinator_hwnd, should_allow_full_work_area_reapply,
+    should_reapply_work_area_on_setting_change, unregister_emergency_hotkey,
+    verify_and_reapply_work_areas, EMERGENCY_HOTKEY_ID,
 };
 use crate::win32::{
-    WM_APP_CONFIG_RELOADED, WM_APP_DPI_CHANGED, WM_APP_EMERGENCY_EXIT,
-    WM_APP_LAUNCHER_VISIBILITY, WM_APP_SEGMENT_EVENT, WM_APP_TRIGGER_EVENT, WM_APP_WIN_EVENT,
+    TRAY_EVENT_PINNED_CHANGED, WM_APP_CONFIG_RELOADED, WM_APP_DPI_CHANGED, WM_APP_EMERGENCY_EXIT,
+    WM_APP_LAUNCHER_VISIBILITY, WM_APP_PINNED_MENU_EVENT, WM_APP_SEGMENT_EVENT, WM_APP_TRAY_EVENT,
+    WM_APP_TRIGGER_EVENT, WM_APP_WIN_EVENT, WM_APP_WORK_AREA_VERIFY,
 };
 
 const COORDINATOR_CLASS_NAME: PCWSTR = w!("AuraBarCoordinatorWindow");
 const OCCLUSION_DEBOUNCE_MS: u32 = 40;
 const POST_MINIMIZE_OCCLUSION_DELAY_MS: u32 = 60;
+const TIMER_WORK_AREA_REAPPLY: usize = 911;
+const TIMER_WORK_AREA_VERIFY: usize = 913;
+const WORK_AREA_REAPPLY_DEBOUNCE_MS: u32 = 250;
+const WORK_AREA_VERIFY_DELAY_MS: u32 = 250;
+const TASKBAR_CREATED_WORK_AREA_DELAY_MS: u32 = 300;
 
 static REGISTER_COORDINATOR_CLASS: Once = Once::new();
 
@@ -81,6 +96,9 @@ struct CoordinatorState {
     window_tracker: WindowTracker,
     app_visibility: Option<AppVisibilityMonitor>,
     occlusion_debounce_armed: bool,
+    work_area_reapply_armed: bool,
+    work_area_verify_armed: bool,
+    work_area_verify_reason: &'static str,
     popup_menu_open: bool,
 }
 
@@ -132,9 +150,12 @@ impl AppCoordinator {
         };
         taskbar_manager
             .set_initial_launcher_visible(app_visibility.as_ref().and_then(|m| m.is_launcher_visible()));
+        taskbar_manager.set_last_foreground_hwnd(window_tracker.last_foreground_hwnd_raw());
+        taskbar_manager.handle_input_lang_change(window_tracker.windows());
         taskbar_manager.sync_windows(window_tracker.windows());
         taskbar_manager.evaluate_occlusions();
 
+        let arm_startup_work_area_verify = is_work_area_release_active();
         let state = Box::new(RefCell::new(CoordinatorState {
             config_path: config_path.clone(),
             taskbar_created_msg,
@@ -142,6 +163,9 @@ impl AppCoordinator {
             window_tracker,
             app_visibility,
             occlusion_debounce_armed: false,
+            work_area_reapply_armed: false,
+            work_area_verify_armed: arm_startup_work_area_verify,
+            work_area_verify_reason: "startup_verify",
             popup_menu_open: false,
         }));
         unsafe {
@@ -151,6 +175,16 @@ impl AppCoordinator {
         hwnd_guard.0 = None;
 
         set_coordinator_hwnd(hwnd);
+        if arm_startup_work_area_verify {
+            unsafe {
+                let _ = SetTimer(
+                    Some(hwnd),
+                    TIMER_WORK_AREA_VERIFY,
+                    WORK_AREA_VERIFY_DELAY_MS,
+                    None,
+                );
+            }
+        }
         if let Err(err) = register_emergency_hotkey(hwnd) {
             warn!(error = %err, "Proceeding without global emergency hotkey");
         }
@@ -184,6 +218,19 @@ impl Drop for AppCoordinator {
             let _ = KillTimer(Some(self.hwnd), TIMER_OCCLUSION_DEBOUNCE);
             let _ = KillTimer(Some(self.hwnd), TIMER_SYSTEM_OVERLAY_SWITCH);
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERLAY_REPOSITION_VERIFY);
+            let _ = KillTimer(Some(self.hwnd), TIMER_CLOCK);
+            let _ = KillTimer(Some(self.hwnd), TIMER_KEYBOARD_LAYOUT_POLL);
+            let _ = KillTimer(Some(self.hwnd), TIMER_LAYOUT_SWITCH_VERIFY);
+            let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_TOOLTIP);
+            let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_VERIFY);
+            let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_WAKE_GUARD);
+            let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_RMB_STAGE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_DONOR_CLEANUP);
+            let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_MENU_GUARD);
+            let _ = KillTimer(Some(self.hwnd), TIMER_PINNED_TRAY_DEBOUNCE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_PINNED_MENU_WATCHDOG);
+            let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_REAPPLY);
+            let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_VERIFY);
             if IsWindow(Some(self.hwnd)).as_bool() {
                 let raw = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0)
                     as *mut RefCell<CoordinatorState>;
@@ -197,6 +244,18 @@ impl Drop for AppCoordinator {
 }
 
 fn rebuild_for_display_or_power(hwnd: HWND, state: &mut CoordinatorState, rehide_native: bool) {
+    if state.work_area_reapply_armed {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_WORK_AREA_REAPPLY);
+        }
+        state.work_area_reapply_armed = false;
+    }
+    if state.work_area_verify_armed {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_WORK_AREA_VERIFY);
+        }
+        state.work_area_verify_armed = false;
+    }
     if rehide_native {
         rehide_native_taskbar_if_active();
     }
@@ -211,11 +270,98 @@ fn rebuild_for_display_or_power(hwnd: HWND, state: &mut CoordinatorState, rehide
         error!(error = %err, "Failed to rebuild segments after display/power/DPI change");
         return;
     }
-    state
-        .taskbar_manager
-        .sync_windows(state.window_tracker.windows());
-    state.taskbar_manager.evaluate_occlusions();
-    state.taskbar_manager.handle_display_or_power_reset();
+    let st = &mut *state;
+    st.taskbar_manager
+        .set_last_foreground_hwnd(st.window_tracker.last_foreground_hwnd_raw());
+    st.taskbar_manager
+        .refresh_tray_after_display_or_power(st.window_tracker.windows());
+    st.taskbar_manager
+        .sync_windows(st.window_tracker.windows());
+    st.taskbar_manager.evaluate_occlusions();
+    st.taskbar_manager.handle_display_or_power_reset();
+    if rehide_native && is_work_area_release_active() {
+        state.work_area_verify_reason = "display_or_power_verify";
+        state.work_area_verify_armed = true;
+        unsafe {
+            let _ = SetTimer(
+                Some(hwnd),
+                TIMER_WORK_AREA_VERIFY,
+                WORK_AREA_VERIFY_DELAY_MS,
+                None,
+            );
+        }
+    }
+}
+
+unsafe fn present_popup_outside_borrow(
+    hwnd: HWND,
+    cell: &RefCell<CoordinatorState>,
+    popup: PendingPopup,
+) -> bool {
+    let hmon = popup.hmonitor_raw();
+    let is_overflow = popup.is_overflow();
+    // RefCell borrow is strictly dropped across the popup's modal loop.
+    let chosen = match &popup {
+        PendingPopup::Menu(m) | PendingPopup::OverflowList(m) => show_fluent_popup_menu(m),
+        PendingPopup::OverflowGrid(g) => show_overflow_grid_popup(g, |action| {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                match action {
+                    OverflowGridAction::RightClick {
+                        index,
+                        cursor_x,
+                        cursor_y,
+                    } => {
+                        state
+                            .taskbar_manager
+                            .begin_overflow_right_click(index, cursor_x, cursor_y);
+                    }
+                    OverflowGridAction::AbortPendingRmb => {
+                        state.taskbar_manager.finish_overflow_donor_cleanup();
+                    }
+                    OverflowGridAction::ContextMenuModeChanged { active } => {
+                        state
+                            .taskbar_manager
+                            .set_overflow_context_menu_active(active);
+                    }
+                    OverflowGridAction::ExternalMenuStarted(signal) => {
+                        state
+                            .taskbar_manager
+                            .on_overflow_external_menu_started(signal);
+                    }
+                }
+            }
+        }),
+    };
+    let mut should_exit = false;
+    if let Ok(mut state) = cell.try_borrow_mut() {
+        state.popup_menu_open = false;
+        if is_overflow {
+            state
+                .taskbar_manager
+                .set_overflow_context_menu_active(false);
+            state.taskbar_manager.finish_overflow_donor_cleanup();
+            state
+                .taskbar_manager
+                .set_fallback_overflow_active(hmon, false);
+            state.taskbar_manager.schedule_pinned_tray_resync();
+        }
+        state.taskbar_manager.set_monitor_lock(hmon, false);
+        state.taskbar_manager.refresh_pointer_presence(hmon);
+        if let Some(cmd) = chosen {
+            let st = &mut *state;
+            should_exit = st.taskbar_manager.execute_menu_command(
+                cmd,
+                &st.config_path,
+                st.window_tracker.windows(),
+            );
+        } else if is_overflow {
+            state.taskbar_manager.mark_fallback_overflow_closed(hmon);
+        }
+    }
+    if should_exit {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    should_exit
 }
 
 unsafe extern "system" fn coordinator_wnd_proc(
@@ -229,8 +375,19 @@ unsafe extern "system" fn coordinator_wnd_proc(
     if let Some(cell) = ptr.as_ref() {
         if let Ok(mut state) = cell.try_borrow_mut() {
             if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-                info!("Explorer restarted (TaskbarCreated) — re-hiding native taskbar and refreshing IAppVisibility");
+                info!("Explorer restarted (TaskbarCreated) — re-hiding native taskbar, refreshing SPI_SETWORKAREA and IAppVisibility");
                 rehide_native_taskbar_if_active();
+                if is_work_area_release_active() {
+                    let _ = SetTimer(
+                        Some(hwnd),
+                        TIMER_WORK_AREA_REAPPLY,
+                        TASKBAR_CREATED_WORK_AREA_DELAY_MS,
+                        None,
+                    );
+                    state.work_area_reapply_armed = true;
+                }
+                state.taskbar_manager.reset_overflow_cache();
+                state.taskbar_manager.schedule_pinned_tray_resync();
                 state.app_visibility = None;
                 state.app_visibility = match AppVisibilityMonitor::subscribe(hwnd) {
                     Ok(monitor) => Some(monitor),
@@ -291,6 +448,34 @@ unsafe extern "system" fn coordinator_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SETTINGCHANGE => {
+            if !is_temporary_tray_menu_work_area_active()
+                && should_reapply_work_area_on_setting_change(
+                    is_work_area_release_active(),
+                    is_applying_work_area(),
+                    wparam.0,
+                    any_monitor_work_area_needs_release(),
+                )
+            {
+                if let Some(cell) = ptr.as_ref() {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        if !state.work_area_reapply_armed {
+                            debug!(
+                                "WM_SETTINGCHANGE(SPI_SETWORKAREA) shrank work area; scheduling debounced re-apply"
+                            );
+                            let _ = SetTimer(
+                                Some(hwnd),
+                                TIMER_WORK_AREA_REAPPLY,
+                                WORK_AREA_REAPPLY_DEBOUNCE_MS,
+                                None,
+                            );
+                            state.work_area_reapply_armed = true;
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_DPI_CHANGED => {
             info!("Monitor DPI change reported — refreshing segments and occlusion");
             if let Some(cell) = ptr.as_ref() {
@@ -335,6 +520,65 @@ unsafe extern "system" fn coordinator_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TIMECHANGE => {
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    let st = &mut *state;
+                    st.taskbar_manager
+                        .handle_time_change(st.window_tracker.windows());
+                }
+            }
+            LRESULT(0)
+        }
+        WM_INPUTLANGCHANGE => {
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    let st = &mut *state;
+                    st.taskbar_manager
+                        .handle_input_lang_change(st.window_tracker.windows());
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY_EVENT => {
+            if wparam.0 == TRAY_EVENT_PINNED_CHANGED {
+                WindowTracker::clear_pinned_tray_event_posted();
+            }
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.taskbar_manager.handle_tray_event(wparam.0);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_PINNED_MENU_EVENT => {
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.taskbar_manager.handle_pinned_menu_events();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_WORK_AREA_VERIFY => {
+            if should_allow_full_work_area_reapply(
+                is_work_area_release_active(),
+                is_temporary_tray_menu_work_area_active(),
+            ) {
+                if let Some(cell) = ptr.as_ref() {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        state.work_area_verify_reason = "tray_wake_verify";
+                        state.work_area_verify_armed = true;
+                        let _ = SetTimer(
+                            Some(hwnd),
+                            TIMER_WORK_AREA_VERIFY,
+                            WORK_AREA_VERIFY_DELAY_MS,
+                            None,
+                        );
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_LAUNCHER_VISIBILITY => {
             let visible = wparam.0 != 0;
             if let Some(cell) = ptr.as_ref() {
@@ -357,9 +601,30 @@ unsafe extern "system" fn coordinator_wnd_proc(
         }
         WM_APP_WIN_EVENT => {
             let events = WindowTracker::drain_queued_events();
+            let native_resuppressed = WindowTracker::take_native_taskbar_resuppressed();
             if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut state) = cell.try_borrow_mut() {
-                    let delta = state.window_tracker.process_events(&events);
+                    let mut delta = state.window_tracker.process_events(&events);
+                    delta.native_taskbar_resuppressed = native_resuppressed;
+                    if delta.native_taskbar_resuppressed {
+                        state
+                            .taskbar_manager
+                            .reassert_topmost_after_native_taskbar_event();
+                        if should_allow_full_work_area_reapply(
+                            is_work_area_release_active(),
+                            is_temporary_tray_menu_work_area_active(),
+                        ) && !state.work_area_reapply_armed
+                            && any_monitor_work_area_needs_release()
+                        {
+                            let _ = SetTimer(
+                                Some(hwnd),
+                                TIMER_WORK_AREA_REAPPLY,
+                                WORK_AREA_REAPPLY_DEBOUNCE_MS,
+                                None,
+                            );
+                            state.work_area_reapply_armed = true;
+                        }
+                    }
                     for destroyed in delta.destroyed_hwnds {
                         state.taskbar_manager.invalidate_icon_hwnd(destroyed);
                     }
@@ -368,8 +633,28 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         st.taskbar_manager
                             .sync_windows(st.window_tracker.windows());
                     }
+                    if delta.foreground_changed {
+                        let st = &mut *state;
+                        st.taskbar_manager
+                            .set_last_foreground_hwnd(st.window_tracker.last_foreground_hwnd_raw());
+                        st.taskbar_manager
+                            .handle_input_lang_change(st.window_tracker.windows());
+                    }
+                    if let Some(cached) = state
+                        .app_visibility
+                        .as_ref()
+                        .and_then(AppVisibilityMonitor::cached_launcher_visible)
+                    {
+                        state
+                            .taskbar_manager
+                            .sync_launcher_visibility_from_query(Some(cached));
+                    }
                     if delta.foreground_changed
-                        && delta.foreground_overlay.is_none()
+                        && delta
+                            .foreground_overlay
+                            .as_ref()
+                            .and_then(|o| o.overlay.kind())
+                            != Some(ShellOverlayKind::Start)
                         && state.taskbar_manager.is_launcher_marked_visible()
                     {
                         let queried = state
@@ -380,7 +665,22 @@ unsafe extern "system" fn coordinator_wnd_proc(
                             .taskbar_manager
                             .sync_launcher_visibility_from_query(queried);
                     }
-                    if delta.needs_occlusion_check {
+                    if state.taskbar_manager.is_overflow_donor_probe_active() {
+                        state
+                            .taskbar_manager
+                            .maintain_overflow_donor_suppression_if_probing();
+                        // Suppress immediate EnumWindows occlusion storms while AuraBar internally
+                        // wakes/moves/hides 0x3027E during icon collection or RMB Phases 1-3.
+                        if delta.needs_occlusion_check && !state.occlusion_debounce_armed {
+                            let _ = SetTimer(
+                                Some(hwnd),
+                                TIMER_OCCLUSION_DEBOUNCE,
+                                OCCLUSION_DEBOUNCE_MS,
+                                None,
+                            );
+                            state.occlusion_debounce_armed = true;
+                        }
+                    } else if delta.needs_occlusion_check {
                         if delta.location_only {
                             if !state.occlusion_debounce_armed {
                                 let _ = SetTimer(
@@ -443,16 +743,22 @@ unsafe extern "system" fn coordinator_wnd_proc(
             let events = drain_segment_events();
             if let Some(cell) = ptr.as_ref() {
                 for ev in events {
-                    let pending_menu: Option<PendingPopupMenu> = {
+                    let pending_popup: Option<PendingPopup> = {
                         match cell.try_borrow_mut() {
                             Ok(mut state) => {
-                                let menu = state.taskbar_manager.handle_segment_event(ev);
+                                let popup = state.taskbar_manager.handle_segment_event(ev);
                                 if state.popup_menu_open {
                                     None
-                                } else if let Some(m) = menu {
+                                } else if let Some(p) = popup {
+                                    let hmon = p.hmonitor_raw();
                                     state.popup_menu_open = true;
-                                    state.taskbar_manager.set_monitor_lock(m.hmonitor_raw, true);
-                                    Some(m)
+                                    state.taskbar_manager.set_monitor_lock(hmon, true);
+                                    if p.is_overflow() {
+                                        state
+                                            .taskbar_manager
+                                            .set_fallback_overflow_active(hmon, true);
+                                    }
+                                    Some(p)
                                 } else {
                                     None
                                 }
@@ -461,29 +767,8 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         }
                     };
 
-                    if let Some(menu) = pending_menu {
-                        // RefCell borrow is strictly dropped across the popup menu's modal loop.
-                        let chosen = show_fluent_popup_menu(&menu);
-                        let mut should_exit = false;
-                        if let Ok(mut state) = cell.try_borrow_mut() {
-                            state.popup_menu_open = false;
-                            state
-                                .taskbar_manager
-                                .set_monitor_lock(menu.hmonitor_raw, false);
-                            state
-                                .taskbar_manager
-                                .refresh_pointer_presence(menu.hmonitor_raw);
-                            if let Some(cmd) = chosen {
-                                let st = &mut *state;
-                                should_exit = st.taskbar_manager.execute_menu_command(
-                                    cmd,
-                                    &st.config_path,
-                                    st.window_tracker.windows(),
-                                );
-                            }
-                        }
-                        if should_exit {
-                            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    if let Some(popup) = pending_popup {
+                        if present_popup_outside_borrow(hwnd, cell, popup) {
                             break;
                         }
                     }
@@ -494,14 +779,90 @@ unsafe extern "system" fn coordinator_wnd_proc(
         WM_TIMER => {
             let timer_id = wparam.0;
             if let Some(cell) = ptr.as_ref() {
-                if let Ok(mut state) = cell.try_borrow_mut() {
-                    if timer_id == TIMER_OCCLUSION_DEBOUNCE {
-                        let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION_DEBOUNCE);
-                        state.occlusion_debounce_armed = false;
-                        state.taskbar_manager.evaluate_occlusions();
+                let pending_popup = {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        if timer_id == TIMER_OCCLUSION_DEBOUNCE {
+                            let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION_DEBOUNCE);
+                            state.occlusion_debounce_armed = false;
+                            if state.taskbar_manager.is_overflow_donor_probe_active() {
+                                let _ = SetTimer(
+                                    Some(hwnd),
+                                    TIMER_OCCLUSION_DEBOUNCE,
+                                    OCCLUSION_DEBOUNCE_MS,
+                                    None,
+                                );
+                                state.occlusion_debounce_armed = true;
+                            } else {
+                                if let Some(cached) = state
+                                    .app_visibility
+                                    .as_ref()
+                                    .and_then(AppVisibilityMonitor::cached_launcher_visible)
+                                {
+                                    state
+                                        .taskbar_manager
+                                        .sync_launcher_visibility_from_query(Some(cached));
+                                }
+                                state.taskbar_manager.evaluate_occlusions();
+                            }
+                            None
+                        } else if timer_id == TIMER_WORK_AREA_REAPPLY {
+                            let _ = KillTimer(Some(hwnd), TIMER_WORK_AREA_REAPPLY);
+                            state.work_area_reapply_armed = false;
+                            let report = verify_and_reapply_work_areas("shell_change");
+                            if report.updated > 0 {
+                                debug!(
+                                    updated = report.updated,
+                                    refreshed_windows = report.refreshed_windows,
+                                    shrunk_after = report.shrunk_after,
+                                    "Re-applied full-monitor SPI_SETWORKAREA(fWinIni=0) after shell change"
+                                );
+                                state.taskbar_manager.refresh_monitor_work_areas();
+                                state.taskbar_manager.evaluate_occlusions();
+                            }
+                            None
+                        } else if timer_id == TIMER_WORK_AREA_VERIFY {
+                            let _ = KillTimer(Some(hwnd), TIMER_WORK_AREA_VERIFY);
+                            state.work_area_verify_armed = false;
+                            let reason = state.work_area_verify_reason;
+                            let report = verify_and_reapply_work_areas(reason);
+                            if report.updated > 0 {
+                                debug!(
+                                    reason,
+                                    updated = report.updated,
+                                    refreshed_windows = report.refreshed_windows,
+                                    shrunk_after = report.shrunk_after,
+                                    "Work area verification restored full-monitor rcWork"
+                                );
+                                state.taskbar_manager.refresh_monitor_work_areas();
+                                state.taskbar_manager.evaluate_occlusions();
+                            }
+                            None
+                        } else {
+                            let st = &mut *state;
+                            let (_, popup) =
+                                st.taskbar_manager.handle_timer(timer_id, st.window_tracker.windows());
+                            if state.popup_menu_open {
+                                None
+                            } else if let Some(p) = popup {
+                                let hmon = p.hmonitor_raw();
+                                state.popup_menu_open = true;
+                                state.taskbar_manager.set_monitor_lock(hmon, true);
+                                if p.is_overflow() {
+                                    state
+                                        .taskbar_manager
+                                        .set_fallback_overflow_active(hmon, true);
+                                }
+                                Some(p)
+                            } else {
+                                None
+                            }
+                        }
                     } else {
-                        let _ = state.taskbar_manager.handle_timer(timer_id);
+                        None
                     }
+                };
+                if let Some(popup) = pending_popup {
+                    let _ = present_popup_outside_borrow(hwnd, cell, popup);
                 }
             }
             LRESULT(0)
