@@ -4,9 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tracing::{debug, warn};
 use windows::core::{w, BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -66,6 +67,8 @@ const IGNORED_OCCLUSION_CLASSES: &[&str] = &[
     "ImmersiveLauncher",
     "SearchHost",
     "Shell_InputSwitchTopLevelWindow",
+    "InputSwitchWindow",
+    "Shell_InputSwitchDismissOverlayWindow",
     "MultitaskingViewFrame",
     "XamlExplorerHostIslandWindow",
     "TaskListThumbnailWnd",
@@ -107,6 +110,7 @@ pub enum ShellOverlayKind {
     QuickSettings,
     NotificationCenter,
     TrayOverflow,
+    InputSwitcher,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -118,6 +122,7 @@ pub enum ActiveShellOverlay {
     QuickSettings { hmonitor_raw: isize },
     NotificationCenter { hmonitor_raw: isize },
     TrayOverflow { hmonitor_raw: isize },
+    InputSwitcher { hmonitor_raw: isize },
     TaskView,
 }
 
@@ -133,6 +138,7 @@ impl ActiveShellOverlay {
             Self::QuickSettings { .. } => Some(ShellOverlayKind::QuickSettings),
             Self::NotificationCenter { .. } => Some(ShellOverlayKind::NotificationCenter),
             Self::TrayOverflow { .. } => Some(ShellOverlayKind::TrayOverflow),
+            Self::InputSwitcher { .. } => Some(ShellOverlayKind::InputSwitcher),
             Self::None | Self::TaskView => None,
         }
     }
@@ -143,7 +149,8 @@ impl ActiveShellOverlay {
             | Self::Search { hmonitor_raw }
             | Self::QuickSettings { hmonitor_raw }
             | Self::NotificationCenter { hmonitor_raw }
-            | Self::TrayOverflow { hmonitor_raw } => Some(hmonitor_raw),
+            | Self::TrayOverflow { hmonitor_raw }
+            | Self::InputSwitcher { hmonitor_raw } => Some(hmonitor_raw),
             Self::None | Self::TaskView => None,
         }
     }
@@ -158,7 +165,8 @@ impl ActiveShellOverlay {
             | Self::Search { hmonitor_raw }
             | Self::QuickSettings { hmonitor_raw }
             | Self::NotificationCenter { hmonitor_raw }
-            | Self::TrayOverflow { hmonitor_raw } => {
+            | Self::TrayOverflow { hmonitor_raw }
+            | Self::InputSwitcher { hmonitor_raw } => {
                 hmonitor_raw == 0 || hmonitor_raw == target_hmonitor_raw
             }
         }
@@ -258,6 +266,48 @@ pub fn is_tray_overflow_class(class_name: &str) -> bool {
     )
 }
 
+/// Returns `true` when `exe_path` points to `TextInputHost.exe` (case-insensitive).
+pub fn is_text_input_host_exe(exe_path: Option<&str>) -> bool {
+    exe_file_name(exe_path).is_some_and(|name| name.eq_ignore_ascii_case("TextInputHost.exe"))
+}
+
+/// Returns `true` when `exe_path` may host the Windows 10/11 `Win+Space` Input Switcher popup.
+pub fn is_input_switcher_host_exe(exe_path: Option<&str>) -> bool {
+    exe_path.is_none() || is_explorer_exe(exe_path) || is_text_input_host_exe(exe_path)
+}
+
+/// Returns `true` for the Windows 10/11 `Win+Space` / `Shift+Space` Input Switcher window classes.
+pub fn is_input_switcher_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Shell_InputSwitchTopLevelWindow"
+            | "InputSwitchWindow"
+            | "Shell_InputSwitchDismissOverlayWindow"
+    )
+}
+
+/// Returns `true` for the auxiliary dismiss overlay companion class used with the Input Switcher.
+pub fn is_input_switcher_dismiss_class(class_name: &str) -> bool {
+    class_name == "Shell_InputSwitchDismissOverlayWindow"
+}
+
+/// Pure monitor fallback selector for `ActiveShellOverlay::InputSwitcher`:
+/// prefers the switcher window's own `HMONITOR`, falling back to the foreground window's
+/// monitor and then the primary monitor.
+pub fn resolve_input_switcher_monitor(
+    switcher_hmon: isize,
+    fg_hmon: isize,
+    primary_hmon: isize,
+) -> isize {
+    if switcher_hmon != 0 {
+        switcher_hmon
+    } else if fg_hmon != 0 {
+        fg_hmon
+    } else {
+        primary_hmon
+    }
+}
+
 /// Returns `true` for Windows shell overlay host processes (`StartMenuExperienceHost.exe`,
 /// `SearchHost.exe`, `SearchApp.exe`, `ShellExperienceHost.exe`, `ShellHost.exe`) that should
 /// be excluded from normal occlusion and taskbar lists.
@@ -273,14 +323,17 @@ pub fn is_classic_start_class(class_name: &str) -> bool {
     matches!(class_name, "DV2ControlHost" | "ImmersiveLauncher")
 }
 
-/// Classifies a window as `Start`, `Search`, `QuickSettings`, `NotificationCenter`, or
-/// `TrayOverflow` using its executable path, window class, and title.
+/// Classifies a window as `Start`, `Search`, `QuickSettings`, `NotificationCenter`,
+/// `TrayOverflow`, or `InputSwitcher` using its executable path, window class, and title.
 pub fn classify_shell_overlay_by_exe_class_title(
     exe_path: Option<&str>,
     class_name: &str,
     title: &str,
     pending_hint: Option<ShellOverlayKind>,
 ) -> Option<ShellOverlayKind> {
+    if is_input_switcher_class(class_name) && is_input_switcher_host_exe(exe_path) {
+        return Some(ShellOverlayKind::InputSwitcher);
+    }
     if is_tray_overflow_class(class_name) {
         return Some(ShellOverlayKind::TrayOverflow);
     }
@@ -341,6 +394,7 @@ fn overlay_from_kind(kind: ShellOverlayKind, hmonitor_raw: isize) -> ActiveShell
             ActiveShellOverlay::NotificationCenter { hmonitor_raw }
         }
         ShellOverlayKind::TrayOverflow => ActiveShellOverlay::TrayOverflow { hmonitor_raw },
+        ShellOverlayKind::InputSwitcher => ActiveShellOverlay::InputSwitcher { hmonitor_raw },
     }
 }
 
@@ -651,6 +705,22 @@ pub fn resolve_monitors_occlusion_with_launcher_and_probe(
     let mut first_qs: Option<ShellOverlayWindowInfo> = None;
     let mut first_nc: Option<ShellOverlayWindowInfo> = None;
     let mut first_tray_overflow: Option<ShellOverlayWindowInfo> = None;
+    let mut first_input_switcher: Option<ShellOverlayWindowInfo> = None;
+    let input_switcher_is_fg = !start_is_fg
+        && !search_is_fg
+        && !qs_is_fg
+        && !nc_is_fg
+        && windows.iter().any(|w| {
+            w.is_foreground
+                && is_input_switcher_class(&w.class_name)
+                && is_input_switcher_host_exe(w.exe_path.as_deref())
+        });
+    let fallback_fg_hmon = windows
+        .iter()
+        .find(|w| w.is_foreground && w.monitor_raw != 0)
+        .map(|w| w.monitor_raw)
+        .unwrap_or(0);
+    let fallback_primary_hmon = targets.first().map(|t| t.hmonitor_raw).unwrap_or(0);
 
     for (z_idx, win) in windows.iter().enumerate() {
         let exe = win.exe_path.as_deref();
@@ -658,6 +728,32 @@ pub fn resolve_monitors_occlusion_with_launcher_and_probe(
             classify_shell_overlay_by_exe_class_title(exe, &win.class_name, &win.title, None);
         let process_name = exe_file_name(exe).unwrap_or("").to_string();
         match maybe_kind {
+            Some(ShellOverlayKind::InputSwitcher) => {
+                if win.rect.width() > 16 && win.rect.height() > 16 {
+                    let is_primary_cls = !is_input_switcher_dismiss_class(&win.class_name);
+                    let replace = first_input_switcher
+                        .as_ref()
+                        .is_none_or(|prev| {
+                            is_primary_cls && is_input_switcher_dismiss_class(&prev.class_name)
+                        });
+                    if replace {
+                        let hmon = resolve_input_switcher_monitor(
+                            win.monitor_raw,
+                            fallback_fg_hmon,
+                            fallback_primary_hmon,
+                        );
+                        let overlay = ActiveShellOverlay::InputSwitcher { hmonitor_raw: hmon };
+                        first_input_switcher = Some(ShellOverlayWindowInfo {
+                            overlay,
+                            hwnd_raw: win.hwnd_raw,
+                            process_name,
+                            class_name: win.class_name.clone(),
+                            title: win.title.clone(),
+                            rect: win.rect,
+                        });
+                    }
+                }
+            }
             Some(ShellOverlayKind::Start) if first_start.is_none() => {
                 if win.rect.width() > SHELL_OVERLAY_MIN_SIZE_PX
                     && win.rect.height() > SHELL_OVERLAY_MIN_SIZE_PX
@@ -788,6 +884,11 @@ pub fn resolve_monitors_occlusion_with_launcher_and_probe(
             active_overlay = info.overlay;
             overlay_info = Some(info);
         }
+    } else if input_switcher_is_fg {
+        if let Some(info) = first_input_switcher.clone() {
+            active_overlay = info.overlay;
+            overlay_info = Some(info);
+        }
     }
 
     // Step 2 (IAppVisibility): if launcher_visible == true, resolve Start
@@ -803,9 +904,12 @@ pub fn resolve_monitors_occlusion_with_launcher_and_probe(
         }
     }
 
-    // Step 3 (Z-order fallback): TrayOverflow when no foreground overlay or launcher is active.
+    // Step 3 (Z-order fallback): InputSwitcher or TrayOverflow when no foreground overlay or launcher is active.
     if !active_overlay.is_active() {
-        if let Some(info) = first_tray_overflow {
+        if let Some(info) = first_input_switcher {
+            active_overlay = info.overlay;
+            overlay_info = Some(info);
+        } else if let Some(info) = first_tray_overflow {
             active_overlay = info.overlay;
             overlay_info = Some(info);
         }
@@ -947,18 +1051,31 @@ fn inspect_shell_overlay_hwnd(
         .unwrap_or("")
         .to_string();
 
-    debug!(
-        ?kind,
-        hwnd = format_args!("0x{:X}", hwnd.0 as isize),
-        class = %class_name,
-        process = %process_name,
-        visible,
-        cloaked,
-        rect = ?rect,
-        hmonitor = hmon_raw,
-        launcher_visible = ?launcher_visible,
-        "Inspected shell overlay window"
-    );
+    if kind == ShellOverlayKind::InputSwitcher {
+        debug!(
+            hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+            class = %class_name,
+            process = %process_name,
+            rect = ?rect,
+            visible,
+            cloaked,
+            hmonitor = hmon_raw,
+            "Inspected InputSwitcher candidate window"
+        );
+    } else {
+        debug!(
+            ?kind,
+            hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+            class = %class_name,
+            process = %process_name,
+            visible,
+            cloaked,
+            rect = ?rect,
+            hmonitor = hmon_raw,
+            launcher_visible = ?launcher_visible,
+            "Inspected shell overlay window"
+        );
+    }
 
     if !visible {
         return None;
@@ -989,15 +1106,44 @@ fn inspect_shell_overlay_hwnd(
                 return None;
             }
         }
+        ShellOverlayKind::InputSwitcher => {
+            let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+            if cloaked || (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+                return None;
+            }
+            if !is_input_switcher_dismiss_class(&class_name)
+                && unsafe { is_invisible_layered(hwnd, ex_style) }
+            {
+                return None;
+            }
+        }
     }
 
     let min_size_ok = if kind == ShellOverlayKind::TrayOverflow {
         rect.width() > 32 && rect.height() > 32
+    } else if kind == ShellOverlayKind::InputSwitcher {
+        rect.width() > 16 && rect.height() > 16
     } else {
         is_large_overlay_rect(rect)
     };
     let has_bounds = rect.width() > 0 && rect.height() > 0;
-    let target_hmon = if has_bounds { hmon_raw } else { 0 };
+    let target_hmon = if kind == ShellOverlayKind::InputSwitcher {
+        let fg_hmon = unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.is_invalid() {
+                MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST).0 as isize
+            } else {
+                0
+            }
+        };
+        let primary_hmon =
+            unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY).0 as isize };
+        resolve_input_switcher_monitor(if has_bounds { hmon_raw } else { 0 }, fg_hmon, primary_hmon)
+    } else if has_bounds {
+        hmon_raw
+    } else {
+        0
+    };
     if min_size_ok
         || allow_small_or_cloaked_if_fg
         || (kind == ShellOverlayKind::Start && launcher_visible == Some(true))
@@ -1046,7 +1192,10 @@ pub fn probe_foreground_shell_overlay_with_hint(
             inspect_shell_overlay_hwnd(cand, None, launcher_visible, pending_kind_hint, true)
         {
             if is_large_overlay_rect(info.rect)
-                || info.overlay.kind() == Some(ShellOverlayKind::TrayOverflow)
+                || matches!(
+                    info.overlay.kind(),
+                    Some(ShellOverlayKind::TrayOverflow | ShellOverlayKind::InputSwitcher)
+                )
             {
                 return Some(info);
             }
@@ -1086,6 +1235,9 @@ pub fn find_shell_overlay_window(
                     || (kind == ShellOverlayKind::TrayOverflow
                         && info.rect.width() > 32
                         && info.rect.height() > 32)
+                    || (kind == ShellOverlayKind::InputSwitcher
+                        && info.rect.width() > 16
+                        && info.rect.height() > 16)
                 {
                     return Some(info);
                 }
@@ -1120,6 +1272,11 @@ pub fn find_shell_overlay_window(
             w!("TopLevelWindowForOverflowXamlIsland"),
             w!("NotifyIconOverflowWindow"),
         ],
+        ShellOverlayKind::InputSwitcher => &[
+            w!("Shell_InputSwitchTopLevelWindow"),
+            w!("InputSwitchWindow"),
+            w!("Shell_InputSwitchDismissOverlayWindow"),
+        ],
     };
 
     let mut best: Option<(i64, ShellOverlayWindowInfo)> = None;
@@ -1144,12 +1301,24 @@ pub fn find_shell_overlay_window(
             ) {
                 let sized_ok = if kind == ShellOverlayKind::TrayOverflow {
                     info.rect.width() > 32 && info.rect.height() > 32
+                } else if kind == ShellOverlayKind::InputSwitcher {
+                    info.rect.width() > 16 && info.rect.height() > 16
                 } else {
                     is_large_overlay_rect(info.rect)
                 };
                 if sized_ok {
                     let area = (info.rect.width() as i64) * (info.rect.height() as i64);
-                    if best.as_ref().is_none_or(|(best_area, _)| area > *best_area) {
+                    let replace = if kind == ShellOverlayKind::InputSwitcher {
+                        let is_primary_cls = !is_input_switcher_dismiss_class(&info.class_name);
+                        best.as_ref().is_none_or(|(best_area, prev_info)| {
+                            let prev_primary = !is_input_switcher_dismiss_class(&prev_info.class_name);
+                            (is_primary_cls && !prev_primary)
+                                || (is_primary_cls == prev_primary && area > *best_area)
+                        })
+                    } else {
+                        best.as_ref().is_none_or(|(best_area, _)| area > *best_area)
+                    };
+                    if replace {
                         best = Some((area, info));
                     }
                 }
@@ -1415,6 +1584,10 @@ pub fn select_shell_overlay_deterministic(
                 let ov = fg.overlay;
                 return (ov, Some(fg), "step1_fg_tray_overflow");
             }
+            Some(ShellOverlayKind::InputSwitcher) => {
+                let ov = fg.overlay;
+                return (ov, Some(fg), "step1_fg_input_switcher");
+            }
             None => {}
         }
     }
@@ -1527,6 +1700,7 @@ struct OcclusionScanCtx<'a> {
     first_start_window: Option<(usize, ShellOverlayWindowInfo)>,
     first_search_window: Option<(usize, ShellOverlayWindowInfo)>,
     first_tray_overflow: Option<ShellOverlayWindowInfo>,
+    first_input_switcher: Option<ShellOverlayWindowInfo>,
     occluded: Vec<Option<OccludingWindowInfo>>,
 }
 
@@ -1563,8 +1737,9 @@ unsafe extern "system" fn occlusion_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOO
     let is_classic_start = is_classic_start_class(&class_name);
     let is_tray_overflow = is_tray_overflow_class(&class_name);
     let is_control_center = is_control_center_class(&class_name);
+    let is_input_switcher = is_input_switcher_class(&class_name);
 
-    // Inspect Start / Search / QuickSettings / NotificationCenter / TrayOverflow windows
+    // Inspect Start / Search / QuickSettings / NotificationCenter / TrayOverflow / InputSwitcher
     // BEFORE filtering layered/transparent chrome, and never treat them as regular occluders.
     let matches_fg_overlay = ctx.fg_is_shell_overlay_host
         && (hwnd == ctx.fg_hwnd || hwnd == ctx.fg_root_owner || pid == ctx.fg_pid);
@@ -1572,6 +1747,7 @@ unsafe extern "system" fn occlusion_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOO
         || is_classic_start
         || is_control_center
         || is_tray_overflow
+        || is_input_switcher
         || is_candidate_shell_overlay_class(&class_name)
     {
         let owned_exe = if matches_fg_overlay {
@@ -1586,10 +1762,12 @@ unsafe extern "system" fn occlusion_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOO
         } else {
             owned_exe.as_deref()
         };
+        let is_input_switcher_win = is_input_switcher && is_input_switcher_host_exe(exe_opt);
         let is_shell_host = is_shell_overlay_host_exe(exe_opt)
             || is_classic_start
             || is_control_center
-            || is_tray_overflow;
+            || is_tray_overflow
+            || is_input_switcher_win;
 
         if is_shell_host {
             let cloaked = is_window_cloaked(hwnd);
@@ -1605,6 +1783,57 @@ unsafe extern "system" fn occlusion_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOO
             );
             let process_name = exe_file_name(exe_opt).unwrap_or("").to_string();
             match maybe_kind {
+                Some(ShellOverlayKind::InputSwitcher) => {
+                    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                    let is_dismiss = is_input_switcher_dismiss_class(&class_name);
+                    let visible = IsWindowVisible(hwnd).as_bool();
+                    let transparent = (ex_style & WS_EX_TRANSPARENT.0) != 0;
+                    let invisible_layered = !is_dismiss && is_invisible_layered(hwnd, ex_style);
+                    debug!(
+                        hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+                        class = %class_name,
+                        process = %process_name,
+                        rect = ?win_rect,
+                        visible,
+                        cloaked,
+                        hmonitor = hmon_raw,
+                        "EnumWindows matched InputSwitcher candidate"
+                    );
+                    if visible
+                        && !cloaked
+                        && !transparent
+                        && !invisible_layered
+                        && win_rect.width() > 16
+                        && win_rect.height() > 16
+                    {
+                        let fg_hmon = if !ctx.fg_hwnd.is_invalid() {
+                            MonitorFromWindow(ctx.fg_hwnd, MONITOR_DEFAULTTONEAREST).0 as isize
+                        } else {
+                            0
+                        };
+                        let primary_hmon = ctx.targets.first().map(|t| t.hmonitor_raw).unwrap_or(0);
+                        let resolved_hmon = resolve_input_switcher_monitor(
+                            hmon_raw,
+                            fg_hmon,
+                            primary_hmon,
+                        );
+                        let replace = ctx.first_input_switcher.as_ref().is_none_or(|prev| {
+                            !is_dismiss && is_input_switcher_dismiss_class(&prev.class_name)
+                        });
+                        if replace {
+                            ctx.first_input_switcher = Some(ShellOverlayWindowInfo {
+                                overlay: ActiveShellOverlay::InputSwitcher {
+                                    hmonitor_raw: resolved_hmon,
+                                },
+                                hwnd_raw: hwnd.0 as isize,
+                                process_name,
+                                class_name,
+                                title,
+                                rect: win_rect,
+                            });
+                        }
+                    }
+                }
                 Some(ShellOverlayKind::TrayOverflow)
                     if !ctx.suppress_tray_overflow && ctx.first_tray_overflow.is_none() =>
                 {
@@ -1890,6 +2119,7 @@ pub fn evaluate_monitors_occlusion_with_hints_and_pending(
         first_start_window: None,
         first_search_window: None,
         first_tray_overflow: None,
+        first_input_switcher: None,
         occluded: vec![None; targets.len()],
     };
     let ptr = (&mut ctx as *mut OcclusionScanCtx<'_>) as isize;
@@ -1965,17 +2195,31 @@ pub fn evaluate_monitors_occlusion_with_hints_and_pending(
             tray_overflow = find_shell_overlay_window(ShellOverlayKind::TrayOverflow, launcher_visible);
         }
 
-        let (chosen_overlay, chosen_info, reason) = select_shell_overlay_deterministic_with_probe(
-            fg_info,
-            fg_is_search_process,
-            launcher_visible,
-            fallback_start_hmonitor_raw,
-            start_candidate,
-            ctx.first_search_window,
-            tray_overflow,
-            pending_kind_hint,
-            suppress_tray_overflow,
-        );
+        let mut input_switcher = ctx.first_input_switcher;
+        if input_switcher.is_none() && launcher_visible != Some(true) {
+            input_switcher = find_shell_overlay_window(ShellOverlayKind::InputSwitcher, launcher_visible);
+        }
+
+        let (mut chosen_overlay, mut chosen_info, mut reason) =
+            select_shell_overlay_deterministic_with_probe(
+                fg_info,
+                fg_is_search_process,
+                launcher_visible,
+                fallback_start_hmonitor_raw,
+                start_candidate,
+                ctx.first_search_window,
+                tray_overflow,
+                pending_kind_hint,
+                suppress_tray_overflow,
+            );
+
+        if !chosen_overlay.is_active() {
+            if let Some(sw) = input_switcher {
+                chosen_overlay = sw.overlay;
+                chosen_info = Some(sw);
+                reason = "step3_input_switcher";
+            }
+        }
 
         if fg_is_shell_overlay_host
             || launcher_visible == Some(true)
@@ -3305,5 +3549,145 @@ mod tests {
             ActiveShellOverlay::TrayOverflow { hmonitor_raw: hmon }
         );
         assert!(eval_native.per_monitor[0].is_none());
+    }
+
+    #[test]
+    fn input_switcher_classification_monitor_fallback_and_shyness_wake() {
+        let primary = primary_target();
+        let left_secondary = MonitorOcclusionTarget {
+            hmonitor_raw: 2,
+            bounds: RectPx::new(-1920, 0, 0, 1080),
+            work_area: RectPx::new(-1920, 0, 0, 1080),
+            taskbar_zone: RectPx::new(-1920, 1026, 0, 1080),
+        };
+        let targets = [primary, left_secondary];
+
+        // Classification accepts explorer.exe and TextInputHost.exe for all Win10/11 InputSwitcher classes.
+        for cls in [
+            "Shell_InputSwitchTopLevelWindow",
+            "InputSwitchWindow",
+            "Shell_InputSwitchDismissOverlayWindow",
+        ] {
+            assert!(is_input_switcher_class(cls));
+            assert_eq!(
+                classify_overlay_kind_by_exe_or_class(Some(r"C:\Windows\explorer.exe"), cls),
+                Some(ShellOverlayKind::InputSwitcher)
+            );
+            assert_eq!(
+                classify_overlay_kind_by_exe_or_class(
+                    Some(r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS\TextInputHost.exe"),
+                    cls
+                ),
+                Some(ShellOverlayKind::InputSwitcher)
+            );
+            assert_eq!(
+                classify_overlay_kind_by_exe_or_class(
+                    Some(r"C:\Program Files\Other\app.exe"),
+                    cls
+                ),
+                None
+            );
+            assert!(IGNORED_OCCLUSION_CLASSES.contains(&cls));
+        }
+
+        // Monitor fallback resolution: switcher -> foreground -> primary.
+        assert_eq!(resolve_input_switcher_monitor(2, 1, 1), 2);
+        assert_eq!(resolve_input_switcher_monitor(0, 2, 1), 2);
+        assert_eq!(resolve_input_switcher_monitor(0, 0, 1), 1);
+
+        // Maximized window on left monitor (-1920..0) + Shell_InputSwitchTopLevelWindow on left monitor.
+        let maximized_left = WindowSnapshot {
+            hwnd_raw: 0x7001,
+            class_name: "Chrome_WidgetWin_1".to_string(),
+            title: "Browser".to_string(),
+            exe_path: Some(r"C:\Program Files\Browser\browser.exe".to_string()),
+            rect: RectPx::new(-1920, 0, 0, 1080),
+            is_zoomed: true,
+            monitor_raw: 2,
+            is_tool_or_noactivate: false,
+            is_foreground: true,
+        };
+        let dismiss_overlay = WindowSnapshot {
+            hwnd_raw: 0x7002,
+            class_name: "Shell_InputSwitchDismissOverlayWindow".to_string(),
+            title: String::new(),
+            exe_path: Some(r"C:\Windows\explorer.exe".to_string()),
+            rect: RectPx::new(-1920, 0, 0, 1080),
+            is_zoomed: false,
+            monitor_raw: 1,
+            is_tool_or_noactivate: true,
+            is_foreground: false,
+        };
+        let switcher = WindowSnapshot {
+            hwnd_raw: 0x7003,
+            class_name: "Shell_InputSwitchTopLevelWindow".to_string(),
+            title: String::new(),
+            exe_path: Some(r"C:\Windows\explorer.exe".to_string()),
+            rect: RectPx::new(-280, 620, -20, 960),
+            is_zoomed: false,
+            monitor_raw: 2,
+            is_tool_or_noactivate: true,
+            is_foreground: false,
+        };
+
+        // 1. Primary monitor unaffected; left monitor occluded -> Hidden.
+        let eval_hidden =
+            resolve_monitors_occlusion(&targets, std::slice::from_ref(&maximized_left));
+        assert_eq!(eval_hidden.active_overlay, ActiveShellOverlay::None);
+        assert!(eval_hidden.per_monitor[0].is_none());
+        assert!(eval_hidden.per_monitor[1].is_some());
+
+        let mut fsm_left = ShynessStateMachine::new(test_shyness_cfg());
+        fsm_left.handle_event(ShynessEvent::OcclusionChanged(true));
+        fsm_left.handle_event(ShynessEvent::TimerTick);
+        fsm_left.handle_event(ShynessEvent::AnimationStep { dt_ms: 200.0 });
+        assert_eq!(fsm_left.state(), ShynessState::Hidden);
+
+        // 2. Win+Space opens: prefers Shell_InputSwitchTopLevelWindow over dismiss overlay
+        //    and immediately wakes left monitor from Hidden without show_delay_ms!
+        let eval_open = resolve_monitors_occlusion(
+            &targets,
+            &[dismiss_overlay, switcher.clone(), maximized_left.clone()],
+        );
+        assert_eq!(
+            eval_open.active_overlay,
+            ActiveShellOverlay::InputSwitcher { hmonitor_raw: 2 }
+        );
+        assert_eq!(
+            eval_open.overlay_info.as_ref().map(|i| i.hwnd_raw),
+            Some(switcher.hwnd_raw)
+        );
+        assert!(eval_open.per_monitor[0].is_none());
+        assert!(eval_open.per_monitor[1].is_none());
+        assert!(eval_open.active_overlay.applies_to_monitor(2));
+        assert!(!eval_open.active_overlay.applies_to_monitor(1));
+
+        let wake_acts = fsm_left.handle_event(ShynessEvent::LockChanged(true));
+        assert!(
+            wake_acts.contains(&ShynessAction::StartSlideAnimation { to_hidden: false }),
+            "InputSwitcher must immediately start Showing without show_delay_ms"
+        );
+        assert!(
+            !wake_acts
+                .iter()
+                .any(|a| matches!(a, ShynessAction::ArmShowDelayTimer { .. }))
+        );
+        fsm_left.handle_event(ShynessEvent::OcclusionChanged(false));
+        fsm_left.handle_event(ShynessEvent::AnimationStep { dt_ms: 200.0 });
+        assert_eq!(fsm_left.state(), ShynessState::Visible);
+
+        // 3. Win+Space closes: occlusion returns and monitor smoothly hides again.
+        let eval_close = resolve_monitors_occlusion(&targets, &[maximized_left]);
+        assert_eq!(eval_close.active_overlay, ActiveShellOverlay::None);
+        assert!(eval_close.per_monitor[1].is_some());
+        fsm_left.handle_event(ShynessEvent::OcclusionChanged(true));
+        let unlock_acts = fsm_left.handle_event(ShynessEvent::LockChanged(false));
+        assert_eq!(
+            unlock_acts,
+            vec![ShynessAction::ArmHideDelayTimer { delay_ms: 350 }]
+        );
+        fsm_left.handle_event(ShynessEvent::TimerTick);
+        fsm_left.handle_event(ShynessEvent::AnimationStep { dt_ms: 200.0 });
+        assert_eq!(fsm_left.state(), ShynessState::Hidden);
     }
 }

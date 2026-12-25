@@ -34,8 +34,9 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_CANCEL,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT,
+    VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
@@ -57,9 +58,12 @@ use crate::config::{AppearanceConfig, BackdropMode, ColorRgba};
 use crate::render::icons::IconImage;
 use crate::render::RenderContext;
 use crate::shyness::occlusion::is_explorer_exe;
-use crate::taskbar::popup_menu::PopupMenuCommand;
+use crate::taskbar::popup_menu::{is_popup_menu_open, PopupMenuCommand};
 use crate::tray::overflow::ExternalMenuSignal;
-use crate::tray::tooltip::FluentTooltip;
+use crate::tray::tooltip::{
+    is_mouse_button_down, is_tooltip_blocked, FluentTooltip, TooltipBlockContext,
+    TooltipHoverAction, TooltipHoverState,
+};
 use crate::win32::dpi::{dip_to_px, dpi_to_scale, px_to_dip};
 use crate::win32::dwm::apply_segment_backdrop;
 use crate::win32::monitor::RectPx;
@@ -176,13 +180,16 @@ pub fn can_safely_send_escape_to_foreign_menu(
 /// Pure presentation state of `AuraBarOverflowPopupWindow` and monitor segments across
 /// context-menu phases: the grid stays **visible** (never `SW_HIDE`), uses `WS_EX_TRANSPARENT`
 /// only during Phases 1–2, stays `HWND_NOTOPMOST` until the menu closes, and restores
-/// `HWND_TOPMOST` on segments once the menu ends.
+/// `HWND_TOPMOST` on the right segment once the menu ends. The left and center segments remain
+/// `HWND_TOPMOST` across ALL phases and are never lowered for a tray context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridWindowPresentation {
     pub visible: bool,
     pub click_through: bool,
     pub grid_topmost: bool,
     pub segments_topmost: bool,
+    pub left_segment_topmost: bool,
+    pub center_segment_topmost: bool,
 }
 
 /// Pure helper computing the grid & segment window state for a given context-menu phase and
@@ -197,12 +204,16 @@ pub fn compute_grid_window_presentation(
             click_through: false,
             grid_topmost: true,
             segments_topmost: true,
+            left_segment_topmost: true,
+            center_segment_topmost: true,
         },
         ContextMenuPhase::WaitingRbuttonRelease { .. } => GridWindowPresentation {
             visible: true,
             click_through: false,
             grid_topmost: false,
             segments_topmost: false,
+            left_segment_topmost: true,
+            center_segment_topmost: true,
         },
         ContextMenuPhase::AwaitingMenu { .. }
         | ContextMenuPhase::MenuOpen { .. }
@@ -211,6 +222,8 @@ pub fn compute_grid_window_presentation(
             click_through: in_rmb_phases_1_2,
             grid_topmost: false,
             segments_topmost: false,
+            left_segment_topmost: true,
+            center_segment_topmost: true,
         },
     }
 }
@@ -1134,6 +1147,9 @@ fn is_ignored_menu_tracker_class(cls: &str) -> bool {
             | "Shell_SecondaryTrayWnd"
             | "TopLevelWindowForOverflowXamlIsland"
             | "NotifyIconOverflowWindow"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "InputSwitchWindow"
+            | "Shell_InputSwitchDismissOverlayWindow"
             | "tooltips_class32"
             | "SysShadow"
             | "MSCTFIME UI"
@@ -1529,8 +1545,7 @@ struct OverflowPopupState {
     selected_idx: Option<usize>,
     pressed_idx: Option<usize>,
     right_pressed_idx: Option<usize>,
-    pending_tooltip_idx: Option<usize>,
-    tooltip_timer_armed: bool,
+    tooltip_hover: TooltipHoverState<usize>,
     tooltip: FluentTooltip,
     context_menu_fsm: OverflowContextMenuFsm,
     ctx_menu_hooks: Option<CtxMenuWinEventHooks>,
@@ -1634,20 +1649,25 @@ impl OverflowPopupState {
     }
 
     fn cancel_tooltip(&mut self) {
-        if self.tooltip_timer_armed {
+        if self.tooltip_hover.is_timer_armed() {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_TOOLTIP);
             }
-            self.tooltip_timer_armed = false;
         }
-        self.pending_tooltip_idx = None;
-        self.tooltip.hide();
+        self.tooltip_hover.on_hide();
+        self.tooltip.reset_hover_state();
     }
 
     fn is_tooltip_suppressed(&self) -> bool {
-        self.context_menu_fsm.is_active()
-            || self.pressed_idx.is_some()
-            || self.right_pressed_idx.is_some()
+        let (left_down, right_down) = is_mouse_button_down();
+        is_tooltip_blocked(TooltipBlockContext {
+            overflow_context_menu_active: self.context_menu_fsm.is_active(),
+            pinned_menu_session_active: false,
+            popup_menu_open: is_popup_menu_open(),
+            overflow_grid_open: false,
+            left_button_down: self.pressed_idx.is_some() || left_down,
+            right_button_down: self.right_pressed_idx.is_some() || right_down,
+        })
     }
 
     fn show_tooltip_for_tile(&mut self, idx: usize) {
@@ -1656,11 +1676,11 @@ impl OverflowPopupState {
             return;
         }
         let Some(item) = self.items.get(idx) else {
-            self.tooltip.hide();
+            self.cancel_tooltip();
             return;
         };
         let Some(&[l, _, r, _]) = self.layout.tile_rects_dip.get(idx) else {
-            self.tooltip.hide();
+            self.cancel_tooltip();
             return;
         };
         let mut wr = RECT::default();
@@ -1678,44 +1698,30 @@ impl OverflowPopupState {
             &item.name,
             &self.appearance,
         );
+        self.tooltip_hover.set_visible(self.tooltip.is_visible());
     }
 
     fn schedule_tooltip_for_tile(&mut self, idx: Option<usize>) {
-        if self.is_tooltip_suppressed() {
-            self.cancel_tooltip();
-            return;
-        }
-        match idx {
-            Some(i) => {
-                if self.pending_tooltip_idx == Some(i)
-                    && (self.tooltip_timer_armed || self.tooltip.is_visible())
-                {
-                    return;
-                }
-                self.pending_tooltip_idx = Some(i);
-                if self.tooltip.is_visible() {
-                    if self.tooltip_timer_armed {
-                        unsafe {
-                            let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_TOOLTIP);
-                        }
-                        self.tooltip_timer_armed = false;
-                    }
-                    self.show_tooltip_for_tile(i);
-                } else {
-                    unsafe {
-                        let _ = SetTimer(
-                            Some(self.hwnd),
-                            TIMER_OVERFLOW_TOOLTIP,
-                            OVERFLOW_TOOLTIP_DELAY_MS,
-                            None,
-                        );
-                    }
-                    self.tooltip_timer_armed = true;
-                }
-            }
-            None => {
+        let blocked = self.is_tooltip_suppressed();
+        match self.tooltip_hover.on_hover_changed(idx, blocked) {
+            TooltipHoverAction::None => {}
+            TooltipHoverAction::HideAndCancel => {
                 self.cancel_tooltip();
             }
+            TooltipHoverAction::ShowImmediate(i) => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_TOOLTIP);
+                }
+                self.show_tooltip_for_tile(i);
+            }
+            TooltipHoverAction::ArmTimer(_) => unsafe {
+                let _ = SetTimer(
+                    Some(self.hwnd),
+                    TIMER_OVERFLOW_TOOLTIP,
+                    OVERFLOW_TOOLTIP_DELAY_MS,
+                    None,
+                );
+            },
         }
     }
 
@@ -2174,6 +2180,15 @@ unsafe fn apply_deferred_grid_effects(
                 force_foreground_window(hwnd);
                 let mut repaint = false;
                 if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.cancel_tooltip();
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_CANCEL | TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    st.mouse_tracking = false;
                     repaint = st.refresh_hover_from_cursor();
                     st.ready_for_deactivate = true;
                 }
@@ -2320,11 +2335,14 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                 GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverflowPopupState>;
             if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut st) = cell.try_borrow_mut() {
-                    st.tooltip_timer_armed = false;
-                    if st.is_tooltip_suppressed() {
-                        st.cancel_tooltip();
-                    } else if let Some(idx) = st.pending_tooltip_idx {
-                        st.show_tooltip_for_tile(idx);
+                    let blocked = st.is_tooltip_suppressed();
+                    match st.tooltip_hover.on_timer_fired(blocked) {
+                        TooltipHoverAction::ShowImmediate(idx) => {
+                            st.show_tooltip_for_tile(idx);
+                        }
+                        _ => {
+                            st.cancel_tooltip();
+                        }
                     }
                 }
             }
@@ -3314,8 +3332,7 @@ where
         selected_idx: None,
         pressed_idx: None,
         right_pressed_idx: None,
-        pending_tooltip_idx: None,
-        tooltip_timer_armed: false,
+        tooltip_hover: TooltipHoverState::new(),
         tooltip,
         context_menu_fsm: OverflowContextMenuFsm::new(),
         ctx_menu_hooks: None,
@@ -3877,15 +3894,18 @@ mod tests {
         assert_eq!((after_right_up_ex as u32) & WS_EX_TRANSPARENT.0, 0);
         assert_eq!(after_right_up_ex, base_ex);
 
-        // Idle: visible, no WS_EX_TRANSPARENT, grid and segments are HWND_TOPMOST.
+        // Idle: visible, no WS_EX_TRANSPARENT, grid and all segments are HWND_TOPMOST.
         let idle = compute_grid_window_presentation(ContextMenuPhase::Idle, false);
         assert!(idle.visible);
         assert!(!idle.click_through);
         assert!(idle.grid_topmost);
         assert!(idle.segments_topmost);
+        assert!(idle.left_segment_topmost);
+        assert!(idle.center_segment_topmost);
 
         // Phases 1-2 (AwaitingMenu before RIGHTUP): STILL visible (never SW_HIDE!),
-        // temporary WS_EX_TRANSPARENT enabled, grid & segments dropped to HWND_NOTOPMOST.
+        // temporary WS_EX_TRANSPARENT enabled, grid & right segment dropped to HWND_NOTOPMOST,
+        // while left and center segments stay HWND_TOPMOST.
         let p1_p2 = compute_grid_window_presentation(
             ContextMenuPhase::AwaitingMenu {
                 tile_idx: 1,
@@ -3897,9 +3917,11 @@ mod tests {
         assert!(p1_p2.click_through);
         assert!(!p1_p2.grid_topmost);
         assert!(!p1_p2.segments_topmost);
+        assert!(p1_p2.left_segment_topmost);
+        assert!(p1_p2.center_segment_topmost);
 
         // Immediately after RIGHTUP (MenuOpen): STILL visible, WS_EX_TRANSPARENT REMOVED,
-        // grid & segments stay HWND_NOTOPMOST until menu closes.
+        // grid & right segment stay HWND_NOTOPMOST until menu closes; left & center stay TOPMOST.
         let menu_open = compute_grid_window_presentation(
             ContextMenuPhase::MenuOpen {
                 tile_idx: 1,
@@ -3916,8 +3938,10 @@ mod tests {
         assert!(!menu_open.click_through);
         assert!(!menu_open.grid_topmost);
         assert!(!menu_open.segments_topmost);
+        assert!(menu_open.left_segment_topmost);
+        assert!(menu_open.center_segment_topmost);
 
-        // WaitingRbuttonRelease: visible, WS_EX_TRANSPARENT cleared immediately.
+        // WaitingRbuttonRelease: visible, WS_EX_TRANSPARENT cleared immediately; left & center stay TOPMOST.
         let waiting = compute_grid_window_presentation(
             ContextMenuPhase::WaitingRbuttonRelease {
                 tile_idx: 2,
@@ -3929,10 +3953,14 @@ mod tests {
         assert!(!waiting.click_through);
         assert!(!waiting.grid_topmost);
         assert!(!waiting.segments_topmost);
+        assert!(waiting.left_segment_topmost);
+        assert!(waiting.center_segment_topmost);
 
-        // After menu closes -> Idle restores HWND_TOPMOST on segments.
+        // After menu closes -> Idle restores HWND_TOPMOST on right segment as well.
         let after_close = compute_grid_window_presentation(ContextMenuPhase::Idle, false);
         assert!(after_close.segments_topmost);
+        assert!(after_close.left_segment_topmost);
+        assert!(after_close.center_segment_topmost);
         assert!(!after_close.click_through);
     }
 

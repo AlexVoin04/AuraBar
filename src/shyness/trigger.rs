@@ -2,24 +2,29 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::Once;
+use std::time::Instant;
 
 use tracing::{debug, warn};
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, FillRect, GetStockObject, InvalidateRect, UpdateWindow, BLACK_BRUSH,
     HBRUSH, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_CANCEL, TME_LEAVE, TME_QUERY, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, PostMessageW,
-    RegisterClassExW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_ERASEBKGND,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetLayeredWindowAttributes,
+    GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, PostMessageW, RegisterClassExW,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+    GWLP_USERDATA, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MA_NOACTIVATE,
+    SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::win32::monitor::RectPx;
@@ -27,6 +32,43 @@ use crate::win32::WM_APP_TRIGGER_EVENT;
 
 const TRIGGER_CLASS_NAME: PCWSTR = w!("AuraBarEdgeTriggerWindow");
 static REGISTER_TRIGGER_CLASS: Once = Once::new();
+
+/// Minimum interval (ms) between recovery `EdgeTriggerEnter` emissions when `WM_MOUSEMOVE`
+/// arrives while `is_hovered` was stuck `true` and the FSM is still in `Hidden`.
+pub const TRIGGER_RECOVERY_COOLDOWN_MS: u64 = 80;
+
+const REQUIRED_TRIGGER_EX_STYLE: isize =
+    (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_LAYERED.0) as isize;
+
+/// Pure helper enforcing `EdgeTriggerWindow` extended-style invariants:
+/// strips `WS_EX_TRANSPARENT` and guarantees `WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED`.
+pub fn sanitize_trigger_ex_style(cur_ex: isize) -> isize {
+    (cur_ex & !(WS_EX_TRANSPARENT.0 as isize)) | REQUIRED_TRIGGER_EX_STYLE
+}
+
+/// Pure hit-test checking whether `(x, y)` lies inside `rect` (supports negative monitor coordinates).
+pub fn is_point_in_trigger_rect(rect: RectPx, x: i32, y: i32) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
+
+/// Pure recovery guard deciding whether a `WM_MOUSEMOVE` on the trigger strip should emit
+/// `EdgeTriggerEnter`. Prevents lost `WM_MOUSELEAVE` messages (e.g. after foreign modal menus
+/// or `WS_EX_TRANSPARENT` transitions) from permanently sticking the trigger in `is_hovered = true`.
+pub fn should_emit_trigger_enter_on_mousemove(
+    is_hovered: bool,
+    tme_leave_active: bool,
+    fsm_is_hidden: bool,
+    cursor_in_trigger: bool,
+    elapsed_since_last_enter_ms: Option<u64>,
+) -> bool {
+    if !cursor_in_trigger {
+        return false;
+    }
+    if !is_hovered || !tme_leave_active {
+        return true;
+    }
+    fsm_is_hidden && elapsed_since_last_enter_ms.is_none_or(|ms| ms >= TRIGGER_RECOVERY_COOLDOWN_MS)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TriggerUiEvent {
@@ -82,6 +124,26 @@ struct TriggerState {
     hmonitor_raw: isize,
     coordinator_hwnd: HWND,
     is_hovered: bool,
+    fsm_is_hidden: bool,
+    last_enter_sent_at: Option<Instant>,
+}
+
+unsafe fn reset_hover_and_cancel_tracking(hwnd: HWND, fsm_is_hidden: bool) {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TriggerState>;
+    if let Some(cell) = ptr.as_ref() {
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            st.is_hovered = false;
+            st.fsm_is_hidden = fsm_is_hidden;
+            st.last_enter_sent_at = None;
+        }
+    }
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_CANCEL | TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    let _ = TrackMouseEvent(&mut tme);
 }
 
 /// Thin 2px invisible bottom-edge window used solely in `Hidden` / `Peeking` states to
@@ -139,6 +201,8 @@ impl EdgeTriggerWindow {
             hmonitor_raw,
             coordinator_hwnd,
             is_hovered: false,
+            fsm_is_hidden: false,
+            last_enter_sent_at: None,
         }));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
@@ -153,25 +217,73 @@ impl EdgeTriggerWindow {
         })
     }
 
-    pub fn set_active(&mut self, active: bool) {
-        if self.active == active {
+    unsafe fn ensure_style_and_alpha_invariants(&self) -> bool {
+        let cur_ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+        let next_ex = sanitize_trigger_ex_style(cur_ex);
+        let ex_changed = next_ex != cur_ex;
+        if ex_changed {
+            let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next_ex);
+            debug!(
+                hmonitor = self.hmonitor_raw,
+                cur_ex = format_args!("0x{cur_ex:X}"),
+                next_ex = format_args!("0x{next_ex:X}"),
+                "Repaired EdgeTriggerWindow extended style invariants"
+            );
+        }
+
+        let mut alpha = 0u8;
+        let mut lwa_flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        let alpha_ok =
+            GetLayeredWindowAttributes(self.hwnd, None, Some(&mut alpha), Some(&mut lwa_flags))
+                .is_ok()
+                && (lwa_flags.0 & LWA_ALPHA.0) != 0
+                && alpha == 1;
+        if !alpha_ok {
+            if let Err(err) = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 1, LWA_ALPHA) {
+                warn!(error = %err, "SetLayeredWindowAttributes repair failed for edge trigger");
+            } else {
+                debug!(
+                    hmonitor = self.hmonitor_raw,
+                    prev_alpha = alpha,
+                    prev_flags = lwa_flags.0,
+                    "Repaired EdgeTriggerWindow LWA_ALPHA=1 invariant"
+                );
+            }
+        }
+        ex_changed
+    }
+
+    unsafe fn enforce_hidden_invariants(&self) {
+        if self.hwnd.is_invalid() || !IsWindow(Some(self.hwnd)).as_bool() {
             return;
         }
-        self.active = active;
+        reset_hover_and_cancel_tracking(self.hwnd, true);
+        let ex_changed = self.ensure_style_and_alpha_invariants();
+        let mut flags = SWP_SHOWWINDOW | SWP_NOACTIVATE;
+        if ex_changed {
+            flags |= SWP_FRAMECHANGED;
+        }
+        let _ = SetWindowPos(
+            self.hwnd,
+            Some(HWND_TOPMOST),
+            self.rect.left,
+            self.rect.top,
+            self.rect.width().max(1),
+            self.rect.height().max(1),
+            flags,
+        );
+        let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        let _ = InvalidateRect(Some(self.hwnd), None, false);
+        let _ = UpdateWindow(self.hwnd);
+    }
+
+    pub fn set_active(&mut self, active: bool) {
         unsafe {
             if active {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    self.rect.left,
-                    self.rect.top,
-                    self.rect.width().max(1),
-                    self.rect.height().max(1),
-                    SWP_SHOWWINDOW | SWP_NOACTIVATE,
-                );
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-                let _ = UpdateWindow(self.hwnd);
+                // Always enforce invariants on entry to Hidden/active (even if already active)
+                // so a missed WM_MOUSELEAVE or Z-order/style drift can never stick the trigger.
+                self.active = true;
+                self.enforce_hidden_invariants();
                 debug!(
                     hmonitor = self.hmonitor_raw,
                     left = self.rect.left,
@@ -180,15 +292,43 @@ impl EdgeTriggerWindow {
                     height = self.rect.height(),
                     "EdgeTriggerWindow activated"
                 );
-            } else {
-                let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<TriggerState>;
-                if let Some(cell) = ptr.as_ref() {
-                    if let Ok(mut st) = cell.try_borrow_mut() {
-                        st.is_hovered = false;
-                    }
-                }
+            } else if self.active || IsWindowVisible(self.hwnd).as_bool() {
+                self.active = false;
+                reset_hover_and_cancel_tracking(self.hwnd, false);
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 debug!(hmonitor = self.hmonitor_raw, "EdgeTriggerWindow hidden");
+            }
+        }
+    }
+
+    pub fn rearm_for_hidden(&mut self) {
+        if self.active {
+            unsafe {
+                self.enforce_hidden_invariants();
+            }
+            debug!(
+                hmonitor = self.hmonitor_raw,
+                "Re-armed EdgeTriggerWindow invariants on Hidden entry"
+            );
+        }
+    }
+
+    pub fn set_fsm_hidden(&self, is_hidden: bool) {
+        if self.hwnd.is_invalid() || !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            return;
+        }
+        if is_hidden && self.active {
+            unsafe {
+                reset_hover_and_cancel_tracking(self.hwnd, true);
+            }
+            return;
+        }
+        unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<TriggerState>;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.fsm_is_hidden = is_hidden;
+                }
             }
         }
     }
@@ -230,15 +370,18 @@ impl EdgeTriggerWindow {
     pub fn assert_topmost_if_active(&self) {
         if self.active {
             unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
+                if self.hwnd.is_invalid() || !IsWindow(Some(self.hwnd)).as_bool() {
+                    return;
+                }
+                let ex_changed = self.ensure_style_and_alpha_invariants();
+                let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                if !IsWindowVisible(self.hwnd).as_bool() {
+                    flags |= SWP_SHOWWINDOW;
+                }
+                if ex_changed {
+                    flags |= SWP_FRAMECHANGED;
+                }
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
             }
             debug!(
                 hmonitor = self.hmonitor_raw,
@@ -283,10 +426,37 @@ unsafe extern "system" fn trigger_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            let mut wr = RECT::default();
+            let mut pt = POINT::default();
+            let cursor_in_trigger = GetWindowRect(hwnd, &mut wr).is_ok()
+                && GetCursorPos(&mut pt).is_ok()
+                && is_point_in_trigger_rect(RectPx::from(wr), pt.x, pt.y);
+            if !cursor_in_trigger {
+                return LRESULT(0);
+            }
+
+            let mut query_tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_QUERY,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let tme_leave_active = TrackMouseEvent(&mut query_tme).is_ok()
+                && (query_tme.dwFlags.0 & TME_LEAVE.0) != 0;
+
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TriggerState>;
             let emit = ptr.as_ref().and_then(|cell| {
                 let mut st = cell.try_borrow_mut().ok()?;
-                if st.is_hovered {
+                let elapsed_ms = st
+                    .last_enter_sent_at
+                    .map(|t| t.elapsed().as_millis() as u64);
+                if !should_emit_trigger_enter_on_mousemove(
+                    st.is_hovered,
+                    tme_leave_active,
+                    st.fsm_is_hidden,
+                    cursor_in_trigger,
+                    elapsed_ms,
+                ) {
                     return None;
                 }
                 let mut tme = TRACKMOUSEEVENT {
@@ -296,14 +466,21 @@ unsafe extern "system" fn trigger_wnd_proc(
                     dwHoverTime: 0,
                 };
                 if TrackMouseEvent(&mut tme).is_ok() {
+                    let recovered = st.is_hovered;
                     st.is_hovered = true;
-                    Some((st.coordinator_hwnd, st.hmonitor_raw))
+                    st.last_enter_sent_at = Some(Instant::now());
+                    Some((st.coordinator_hwnd, st.hmonitor_raw, recovered, tme_leave_active))
                 } else {
                     None
                 }
             });
-            if let Some((coord, hmon)) = emit {
-                debug!(hmonitor = hmon, "EdgeTriggerEnter");
+            if let Some((coord, hmon, recovered, had_tme)) = emit {
+                debug!(
+                    hmonitor = hmon,
+                    recovered,
+                    had_tme,
+                    "EdgeTriggerEnter"
+                );
                 push_trigger_event(
                     coord,
                     TriggerUiEvent {
@@ -318,6 +495,7 @@ unsafe extern "system" fn trigger_wnd_proc(
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TriggerState>;
             let emit = ptr.as_ref().and_then(|cell| {
                 let mut st = cell.try_borrow_mut().ok()?;
+                st.last_enter_sent_at = None;
                 if !st.is_hovered {
                     return None;
                 }
@@ -337,5 +515,90 @@ unsafe extern "system" fn trigger_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_trigger_ex_style_strips_transparent_and_enforces_required_bits() {
+        let corrupted = WS_EX_TRANSPARENT.0 as isize;
+        let sanitized = sanitize_trigger_ex_style(corrupted);
+        assert_eq!((sanitized as u32) & WS_EX_TRANSPARENT.0, 0);
+        assert_ne!((sanitized as u32) & WS_EX_TOOLWINDOW.0, 0);
+        assert_ne!((sanitized as u32) & WS_EX_TOPMOST.0, 0);
+        assert_ne!((sanitized as u32) & WS_EX_NOACTIVATE.0, 0);
+        assert_ne!((sanitized as u32) & WS_EX_LAYERED.0, 0);
+
+        let clean = REQUIRED_TRIGGER_EX_STYLE;
+        assert_eq!(sanitize_trigger_ex_style(clean), clean);
+    }
+
+    #[test]
+    fn trigger_rect_hit_test_supports_negative_multi_monitor_coords() {
+        let primary = RectPx::new(0, 1078, 1920, 1080);
+        assert!(is_point_in_trigger_rect(primary, 0, 1078));
+        assert!(is_point_in_trigger_rect(primary, 1919, 1079));
+        assert!(!is_point_in_trigger_rect(primary, 500, 1077));
+        assert!(!is_point_in_trigger_rect(primary, 1920, 1079));
+
+        let left_mon = RectPx::new(-1920, 1078, 0, 1080);
+        assert!(is_point_in_trigger_rect(left_mon, -1920, 1078));
+        assert!(is_point_in_trigger_rect(left_mon, -1, 1079));
+        assert!(!is_point_in_trigger_rect(left_mon, 0, 1079));
+        assert!(!is_point_in_trigger_rect(left_mon, -100, 1077));
+    }
+
+    #[test]
+    fn trigger_mousemove_recovers_from_stuck_hover_or_dropped_tme_when_hidden() {
+        // Outside trigger rect never emits.
+        assert!(!should_emit_trigger_enter_on_mousemove(
+            false, false, true, false, None
+        ));
+
+        // Normal fresh enter.
+        assert!(should_emit_trigger_enter_on_mousemove(
+            false, false, true, true, None
+        ));
+
+        // Stuck is_hovered == true with TME_LEAVE missing (missed WM_MOUSELEAVE) recovers immediately.
+        assert!(should_emit_trigger_enter_on_mousemove(
+            true,
+            false,
+            true,
+            true,
+            Some(5)
+        ));
+
+        // Stuck is_hovered == true while TME_LEAVE still armed and FSM still Hidden:
+        // debounces within cooldown, then recovers automatically.
+        assert!(!should_emit_trigger_enter_on_mousemove(
+            true,
+            true,
+            true,
+            true,
+            Some(TRIGGER_RECOVERY_COOLDOWN_MS - 1)
+        ));
+        assert!(should_emit_trigger_enter_on_mousemove(
+            true,
+            true,
+            true,
+            true,
+            Some(TRIGGER_RECOVERY_COOLDOWN_MS)
+        ));
+        assert!(should_emit_trigger_enter_on_mousemove(
+            true, true, true, true, None
+        ));
+
+        // Already Peeking (fsm_is_hidden == false) with active tracking does NOT spam enter.
+        assert!(!should_emit_trigger_enter_on_mousemove(
+            true,
+            true,
+            false,
+            true,
+            Some(500)
+        ));
     }
 }

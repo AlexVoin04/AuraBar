@@ -345,6 +345,7 @@ unsafe fn present_popup_outside_borrow(
                 .set_fallback_overflow_active(hmon, false);
             state.taskbar_manager.schedule_pinned_tray_resync();
         }
+        state.taskbar_manager.reset_after_popup_or_menu_close();
         state.taskbar_manager.set_monitor_lock(hmon, false);
         state.taskbar_manager.refresh_pointer_presence(hmon);
         if let Some(cmd) = chosen {
@@ -803,6 +804,11 @@ unsafe extern "system" fn coordinator_wnd_proc(
                                         .sync_launcher_visibility_from_query(Some(cached));
                                 }
                                 state.taskbar_manager.evaluate_occlusions();
+                                if state.taskbar_manager.take_refresh_layout_on_debounce() {
+                                    let st = &mut *state;
+                                    st.taskbar_manager
+                                        .handle_input_lang_change(st.window_tracker.windows());
+                                }
                             }
                             None
                         } else if timer_id == TIMER_WORK_AREA_REAPPLY {

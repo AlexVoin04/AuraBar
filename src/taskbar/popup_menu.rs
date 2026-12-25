@@ -3,7 +3,7 @@
 //! Replaces Win32 `CreatePopupMenu` / `TrackPopupMenuEx` everywhere in AuraBar (app right-click
 //! menus with Jump Lists, grouped-window picker, and empty-taskbar context menu).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::rc::Rc;
@@ -53,6 +53,15 @@ use crate::win32::window_util::force_foreground_window;
 
 const POPUP_CLASS_NAME: PCWSTR = w!("AuraBarPopupMenuWindow");
 static REGISTER_POPUP_CLASS: Once = Once::new();
+
+thread_local! {
+    static ACTIVE_POPUP_MENU_HWND: Cell<isize> = const { Cell::new(0) };
+}
+
+/// Returns `true` when an `AuraBarPopupMenuWindow` modal popup menu is currently open.
+pub fn is_popup_menu_open() -> bool {
+    ACTIVE_POPUP_MENU_HWND.with(Cell::get) != 0
+}
 
 const PAD_X_DIP: f32 = 5.0;
 const PAD_Y_DIP: f32 = 5.0;
@@ -749,6 +758,11 @@ struct PopupWindowGuard {
 
 impl Drop for PopupWindowGuard {
     fn drop(&mut self) {
+        ACTIVE_POPUP_MENU_HWND.with(|c| {
+            if c.get() == self.hwnd.0 as isize {
+                c.set(0);
+            }
+        });
         unsafe {
             if IsWindow(Some(self.hwnd)).as_bool() {
                 let raw = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0)
@@ -868,6 +882,7 @@ pub fn show_fluent_popup_menu(menu: &PendingPopupMenu) -> Option<PopupMenuComman
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state as isize);
     }
+    ACTIVE_POPUP_MENU_HWND.with(|c| c.set(hwnd.0 as isize));
     let _guard = PopupWindowGuard { hwnd };
 
     apply_segment_backdrop(hwnd, &menu_appearance);

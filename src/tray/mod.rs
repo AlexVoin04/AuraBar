@@ -167,7 +167,7 @@ impl TrayService {
     }
 
     pub fn hide_tooltip(&mut self) {
-        self.tooltip.hide();
+        self.tooltip.reset_hover_state();
     }
 }
 
