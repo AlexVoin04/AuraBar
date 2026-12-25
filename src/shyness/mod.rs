@@ -881,4 +881,43 @@ mod tests {
         assert_eq!(fsm.state(), ShynessState::Visible);
         assert!(!fsm.should_poll_keep_alive());
     }
+
+    #[test]
+    fn pinned_rmb_lock_unlock_while_occluded_recovers_via_edge_trigger() {
+        let mut fsm = ShynessStateMachine::new(test_cfg());
+        fsm.handle_event(ShynessEvent::OcclusionChanged(true));
+        fsm.handle_event(ShynessEvent::LockChanged(true));
+        assert_eq!(fsm.state(), ShynessState::Visible);
+        assert!(!fsm.is_trigger_active());
+
+        // Pinned RMB session ends while maximized app still occludes monitor.
+        let unlock = fsm.handle_event(ShynessEvent::LockChanged(false));
+        assert_eq!(
+            unlock,
+            vec![ShynessAction::ArmHideDelayTimer { delay_ms: 350 }]
+        );
+
+        // Panel hides smoothly and activates the 2px bottom edge trigger.
+        fsm.handle_event(ShynessEvent::TimerTick);
+        let hide_done = fsm.handle_event(ShynessEvent::AnimationStep { dt_ms: 200.0 });
+        assert!(hide_done.contains(&ShynessAction::SetTriggerWindowActive(true)));
+        assert_eq!(fsm.state(), ShynessState::Hidden);
+        assert!(fsm.is_trigger_active());
+
+        // Hovering the bottom edge trigger must wake the bar cleanly into Showing -> Visible.
+        let enter = fsm.handle_event(ShynessEvent::EdgeTriggerEnter);
+        assert_eq!(
+            enter,
+            vec![ShynessAction::ArmShowDelayTimer { delay_ms: 120 }]
+        );
+        assert_eq!(fsm.state(), ShynessState::Peeking);
+        let show = fsm.handle_event(ShynessEvent::TimerTick);
+        assert!(show.contains(&ShynessAction::SetTriggerWindowActive(false)));
+        assert!(show.contains(&ShynessAction::StartSlideAnimation { to_hidden: false }));
+        assert_eq!(fsm.state(), ShynessState::Showing);
+
+        fsm.handle_event(ShynessEvent::AnimationStep { dt_ms: 200.0 });
+        assert_eq!(fsm.state(), ShynessState::Visible);
+        assert!(!fsm.is_trigger_active());
+    }
 }

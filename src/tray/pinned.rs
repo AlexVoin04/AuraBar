@@ -27,9 +27,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUPOPUPSTART, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS,
+    PostMessageW, CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND,
+    EVENT_SYSTEM_MENUPOPUPSTART, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 use crate::win32::{
@@ -285,6 +285,39 @@ unsafe extern "system" fn pinned_menu_win_event_proc(
     }
 }
 
+/// Window classes that must never be latched as an external tray context menu popup (tooltips,
+/// shadows, IME overlays, desktop/shell taskbars, InputSwitcher, or any `AuraBar*` window).
+const IGNORED_PINNED_MENU_CLASSES: &[&str] = &[
+    "tooltips_class32",
+    "SysShadow",
+    "MSCTFIME UI",
+    "IME",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "TopLevelWindowForOverflowXamlIsland",
+    "NotifyIconOverflowWindow",
+    "Progman",
+    "WorkerW",
+    "CabinetWClass",
+    "Shell_InputSwitchTopLevelWindow",
+    "InputSwitchWindow",
+    "Shell_InputSwitchDismissOverlayWindow",
+];
+
+/// Pure filter rejecting non-menu transient/service windows when monitoring pinned tray RMB popups.
+pub fn is_ignored_pinned_menu_class(class_name: &str) -> bool {
+    let trimmed = class_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AuraBar"))
+        || IGNORED_PINNED_MENU_CLASSES
+            .iter()
+            .any(|&ignored| ignored.eq_ignore_ascii_case(trimmed))
+}
+
 /// Scoped WinEvent hook monitoring external context menu open/close events ONLY while a pinned
 /// tray icon's RMB context menu session is active (0% CPU when idle).
 pub struct PinnedMenuMonitor {
@@ -302,6 +335,7 @@ impl PinnedMenuMonitor {
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPEND),
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ];
         let mut hooks = Vec::with_capacity(ranges.len());
         for (min_ev, max_ev) in ranges {
@@ -409,5 +443,46 @@ mod tests {
         let kept_when_hidden =
             select_main_tray_items_for_overflow_grid(main_tray, true, false, 8);
         assert_eq!(kept_when_hidden.len(), 3);
+    }
+
+    #[test]
+    fn ignored_pinned_menu_classes_reject_tooltips_shadows_and_shell_chrome() {
+        for cls in [
+            "tooltips_class32",
+            "SysShadow",
+            "MSCTFIME UI",
+            "IME",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "TopLevelWindowForOverflowXamlIsland",
+            "NotifyIconOverflowWindow",
+            "Progman",
+            "WorkerW",
+            "CabinetWClass",
+            "Shell_InputSwitchTopLevelWindow",
+            "InputSwitchWindow",
+            "Shell_InputSwitchDismissOverlayWindow",
+            "AuraBarSegmentWindow",
+            "AuraBarTooltipWindow",
+            "AuraBarPopupMenuWindow",
+            "AuraBarOverflowPopupWindow",
+        ] {
+            assert!(
+                is_ignored_pinned_menu_class(cls),
+                "expected {cls} to be ignored as a pinned menu candidate"
+            );
+        }
+
+        for menu_cls in [
+            "#32768",
+            "Xaml_WindowedPopupClass",
+            "Qt5152QWindowPopupDropShadowSaveBits",
+            "Chrome_WidgetWin_1",
+        ] {
+            assert!(
+                !is_ignored_pinned_menu_class(menu_cls),
+                "real menu class {menu_cls} must be allowed"
+            );
+        }
     }
 }

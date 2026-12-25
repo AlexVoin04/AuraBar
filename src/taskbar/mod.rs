@@ -45,9 +45,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_N, VK_S, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindow,
     IsWindowVisible, KillTimer, PostMessageW, SetCursorPos, SetTimer, SetWindowPos,
-    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUPOPUPSTART, GWL_EXSTYLE, GWL_STYLE, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, WM_CLOSE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND,
+    EVENT_SYSTEM_MENUPOPUPSTART, GWL_EXSTYLE, GWL_STYLE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    WM_CLOSE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{AuraConfig, OverflowMode, OverflowStyle};
@@ -71,7 +72,7 @@ use crate::taskbar::jumplist::{
     launch_jump_list_target, load_app_jump_list, resolve_app_display_name,
 };
 use crate::taskbar::layout::{compute_monitor_layout, MonitorLayout, SegmentKind};
-use crate::taskbar::popup_menu::{MenuGlyph, MenuRow, MenuRowIcon};
+use crate::taskbar::popup_menu::{is_popup_menu_open, MenuGlyph, MenuRow, MenuRowIcon};
 use crate::taskbar::segment::{SegmentUiEvent, SegmentWindow};
 use crate::taskbar::window_tracker::TrackedWindow;
 use crate::tray::items::{build_right_items, TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
@@ -93,7 +94,13 @@ use crate::tray::overflow_popup::{
     close_active_overflow_grid, is_overflow_grid_open, notify_overflow_grid_rmb_injected,
     set_active_overflow_grid_click_through, update_active_overflow_grid_items,
 };
-use crate::tray::pinned::{drain_pinned_menu_events, PinnedMenuMonitor};
+use crate::tray::pinned::{
+    drain_pinned_menu_events, is_ignored_pinned_menu_class, PinnedMenuMonitor,
+};
+use crate::tray::tooltip::{
+    is_mouse_button_down, is_tooltip_blocked, TooltipBlockContext, TooltipHoverAction,
+    TooltipHoverState,
+};
 use crate::tray::TrayService;
 use crate::win32::dpi::dip_to_px;
 use crate::win32::failsafe::{
@@ -348,7 +355,9 @@ pub enum SystemButtonAction {
 /// Maps an active shell overlay to its corresponding overlay trigger button.
 pub fn overlay_to_trigger(overlay: ActiveShellOverlay) -> Option<OverlayTriggerKind> {
     match overlay {
-        ActiveShellOverlay::None | ActiveShellOverlay::TrayOverflow { .. } => None,
+        ActiveShellOverlay::None
+        | ActiveShellOverlay::TrayOverflow { .. }
+        | ActiveShellOverlay::InputSwitcher { .. } => None,
         ActiveShellOverlay::Start { .. } => Some(OverlayTriggerKind::Start),
         ActiveShellOverlay::Search { .. } => Some(OverlayTriggerKind::Search),
         ActiveShellOverlay::TaskView => Some(OverlayTriggerKind::TaskView),
@@ -358,6 +367,52 @@ pub fn overlay_to_trigger(overlay: ActiveShellOverlay) -> Option<OverlayTriggerK
         }
     }
 }
+
+/// Desired `HWND_TOPMOST` policy per floating segment pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentZOrderPolicy {
+    pub left_topmost: bool,
+    pub center_topmost: bool,
+    pub right_topmost: bool,
+}
+
+/// Pure Z-order invariant: opening a tray context menu or native overflow flyout may ONLY yield
+/// Z-order on the right segment; the left and center segments NEVER drop to `HWND_NOTOPMOST`.
+pub fn compute_segment_zorder_policy(tray_menu_yielding_zorder: bool) -> SegmentZOrderPolicy {
+    SegmentZOrderPolicy {
+        left_topmost: true,
+        center_topmost: true,
+        right_topmost: !tray_menu_yielding_zorder,
+    }
+}
+
+/// Pure predicate deciding whether `on_foreground_changed` / popup-close self-healing may
+/// re-assert `HWND_TOPMOST` for a specific segment without interfering with an active popup menu.
+pub fn should_self_heal_segment_topmost(
+    state: ShynessState,
+    segment_yielding_zorder: bool,
+    popup_menu_open: bool,
+    foreground_is_win32_menu: bool,
+) -> bool {
+    matches!(state, ShynessState::Visible | ShynessState::Showing)
+        && !segment_yielding_zorder
+        && !popup_menu_open
+        && !foreground_is_win32_menu
+}
+
+/// Required atomic exit ordering when terminating a pinned tray icon RMB context-menu session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinnedRmbExitStep {
+    ClearRightClickThrough,
+    RestoreMonitorSegmentsTopmost,
+    ReleaseShynessLockAndReevaluate,
+}
+
+pub const PINNED_RMB_EXIT_SEQUENCE: [PinnedRmbExitStep; 3] = [
+    PinnedRmbExitStep::ClearRightClickThrough,
+    PinnedRmbExitStep::RestoreMonitorSegmentsTopmost,
+    PinnedRmbExitStep::ReleaseShynessLockAndReevaluate,
+];
 
 /// Maps an active shell overlay to its corresponding center-segment system button.
 pub fn overlay_to_system_button(overlay: ActiveShellOverlay) -> Option<SystemButtonKind> {
@@ -527,6 +582,7 @@ pub struct MonitorTaskbar {
     right: Option<SegmentWindow>,
     trigger: EdgeTriggerWindow,
     shyness: ShynessStateMachine,
+    last_executed_state: ShynessState,
     popup_locked: bool,
     overlay_locked: bool,
     hovered_segments_mask: u8,
@@ -631,6 +687,7 @@ impl MonitorTaskbar {
             right,
             trigger,
             shyness: ShynessStateMachine::new(config.shyness.clone()),
+            last_executed_state: ShynessState::Visible,
             popup_locked: false,
             overlay_locked: false,
             hovered_segments_mask: 0,
@@ -674,10 +731,10 @@ impl MonitorTaskbar {
         self.keep_alive_timer_active = false;
     }
 
-    fn poll_keep_alive(&mut self, coordinator_hwnd: HWND) {
+    fn poll_keep_alive_actions(&mut self) -> Vec<ShynessAction> {
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt).is_err() } {
-            return;
+            return Vec::new();
         }
         let in_band = is_point_in_keep_alive_band(
             self.monitor.bounds,
@@ -691,7 +748,15 @@ impl MonitorTaskbar {
             } else {
                 ShynessEvent::SegmentPointerLeave
             };
-            let acts = self.shyness.handle_event(ev);
+            self.shyness.handle_event(ev)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn poll_keep_alive(&mut self, coordinator_hwnd: HWND) {
+        let acts = self.poll_keep_alive_actions();
+        if !acts.is_empty() {
             self.execute_shyness_actions(coordinator_hwnd, acts);
         }
     }
@@ -735,6 +800,9 @@ impl MonitorTaskbar {
     }
 
     fn execute_shyness_actions(&mut self, coordinator_hwnd: HWND, actions: Vec<ShynessAction>) {
+        let had_trigger_activate = actions
+            .iter()
+            .any(|a| matches!(a, ShynessAction::SetTriggerWindowActive(true)));
         for action in actions {
             match action {
                 ShynessAction::ArmShowDelayTimer { delay_ms }
@@ -816,6 +884,11 @@ impl MonitorTaskbar {
                     }
                 }
             }
+        }
+        let is_hidden = self.shyness.state() == ShynessState::Hidden;
+        self.trigger.set_fsm_hidden(is_hidden);
+        if is_hidden && !had_trigger_activate && self.last_executed_state != ShynessState::Hidden {
+            self.trigger.rearm_for_hidden();
         }
         self.sync_keep_alive_timer(coordinator_hwnd);
     }
@@ -1000,38 +1073,53 @@ impl MonitorTaskbar {
         self.trigger.assert_topmost_if_active();
     }
 
-    fn set_notopmost(&self) {
-        if let Some(left) = &self.left {
-            left.set_notopmost();
-        }
-        self.center.set_notopmost();
+    /// Lowers ONLY the right segment to `HWND_NOTOPMOST` so external tray context menus or native
+    /// overflow flyouts sit above it; left and center segments NEVER drop from `HWND_TOPMOST`.
+    fn set_right_notopmost(&self) {
         if let Some(right) = &self.right {
             right.set_notopmost();
         }
     }
 
-    fn sync_shyness_lock(&mut self, coordinator_hwnd: HWND) {
-        let combined = self.popup_locked || self.overlay_locked;
-        let acts = self
-            .shyness
-            .handle_event(ShynessEvent::LockChanged(combined));
-        self.execute_shyness_actions(coordinator_hwnd, acts);
+    fn self_heal_visible_segments_topmost(&self, right_yielding_zorder: bool) {
+        let policy = compute_segment_zorder_policy(right_yielding_zorder);
+        if policy.left_topmost {
+            if let Some(left) = &self.left {
+                left.self_heal_topmost();
+            }
+        }
+        if policy.center_topmost {
+            self.center.self_heal_topmost();
+        }
+        if policy.right_topmost {
+            if let Some(right) = &self.right {
+                right.self_heal_topmost();
+            }
+        }
     }
 
-    fn set_popup_lock(&mut self, coordinator_hwnd: HWND, locked: bool) {
+    fn reset_right_hover(&self) {
+        if let Some(right) = &self.right {
+            right.reset_hover_and_mouse_tracking();
+        }
+    }
+
+    fn set_popup_lock_actions(&mut self, locked: bool) -> Vec<ShynessAction> {
         self.popup_locked = locked;
-        self.sync_shyness_lock(coordinator_hwnd);
+        let combined = self.popup_locked || self.overlay_locked;
+        self.shyness.handle_event(ShynessEvent::LockChanged(combined))
     }
 
-    fn set_overlay_lock(&mut self, coordinator_hwnd: HWND, locked: bool) {
+    fn set_overlay_lock_actions(&mut self, locked: bool) -> Vec<ShynessAction> {
         self.overlay_locked = locked;
-        self.sync_shyness_lock(coordinator_hwnd);
+        let combined = self.popup_locked || self.overlay_locked;
+        self.shyness.handle_event(ShynessEvent::LockChanged(combined))
     }
 
-    fn refresh_pointer_presence(&mut self, coordinator_hwnd: HWND) {
+    fn refresh_pointer_presence_actions(&mut self) -> Vec<ShynessAction> {
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt).is_err() } {
-            return;
+            return Vec::new();
         }
         let mut new_mask = 0u8;
         if self
@@ -1070,8 +1158,9 @@ impl MonitorTaskbar {
             } else {
                 ShynessEvent::SegmentPointerLeave
             };
-            let acts = self.shyness.handle_event(ev);
-            self.execute_shyness_actions(coordinator_hwnd, acts);
+            self.shyness.handle_event(ev)
+        } else {
+            Vec::new()
         }
     }
 }
@@ -1092,7 +1181,8 @@ pub struct TaskbarManager {
     pending_overlay_target: Option<PendingOverlayTarget>,
     extra_locked_hmonitor_raw: Option<isize>,
     pending_layout_verify_hkl: Option<isize>,
-    pending_tooltip: Option<(isize, TrayItemKind)>,
+    tooltip_hover: TooltipHoverState<(isize, TrayItemKind)>,
+    refresh_layout_on_next_debounce: bool,
     pending_overflow: Option<PendingOverflowState>,
     rmb_fsm: RmbDispatchFsm,
     rmb_epoch: Instant,
@@ -1136,7 +1226,8 @@ impl TaskbarManager {
             pending_overlay_target: None,
             extra_locked_hmonitor_raw: None,
             pending_layout_verify_hkl: None,
-            pending_tooltip: None,
+            tooltip_hover: TooltipHoverState::new(),
+            refresh_layout_on_next_debounce: false,
             pending_overflow: None,
             rmb_fsm: RmbDispatchFsm::new(),
             rmb_epoch: Instant::now(),
@@ -1215,7 +1306,9 @@ impl TaskbarManager {
         } else if changed {
             self.push_tray_snapshot();
             if self.tray.tooltip.is_visible() {
-                if let Some((hmon, kind @ TrayItemKind::PinnedIcon(_))) = self.pending_tooltip {
+                if let Some((hmon, kind @ TrayItemKind::PinnedIcon(_))) =
+                    self.tooltip_hover.last_hovered()
+                {
                     self.show_tooltip_for_monitor_item(hmon, kind);
                 }
             }
@@ -1268,8 +1361,20 @@ impl TaskbarManager {
         }
     }
 
+    fn current_tooltip_block_context(&self) -> TooltipBlockContext {
+        let (left_button_down, right_button_down) = is_mouse_button_down();
+        TooltipBlockContext {
+            overflow_context_menu_active: self.overflow_context_menu_active || self.rmb_fsm.is_active(),
+            pinned_menu_session_active: self.pinned_menu_session.is_some(),
+            popup_menu_open: is_popup_menu_open(),
+            overflow_grid_open: self.fallback_overflow_hmonitor.is_some() || is_overflow_grid_open(),
+            left_button_down,
+            right_button_down,
+        }
+    }
+
     fn cancel_tooltip(&mut self) {
-        self.pending_tooltip = None;
+        self.tooltip_hover.on_hide();
         if !self.coordinator_hwnd.is_invalid() {
             unsafe {
                 let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_TRAY_TOOLTIP);
@@ -1278,25 +1383,169 @@ impl TaskbarManager {
         self.tray.hide_tooltip();
     }
 
+    fn reset_right_segments_hover_and_tooltip(&mut self) {
+        self.cancel_tooltip();
+        for tb in &self.monitors {
+            tb.reset_right_hover();
+        }
+    }
+
+    /// Resets right-segment hover/tooltip tracking and self-heals visible segments' `HWND_TOPMOST`
+    /// right after any AuraBar popup menu or overflow grid closes.
+    pub fn reset_after_popup_or_menu_close(&mut self) {
+        self.reset_right_segments_hover_and_tooltip();
+        self.on_foreground_changed();
+    }
+
+    /// Consumes the one-shot flag requesting an extra keyboard-layout refresh on the 60ms
+    /// occlusion debounce after `InputSwitcher` (`Win+Space`) closes.
+    pub fn take_refresh_layout_on_debounce(&mut self) -> bool {
+        std::mem::take(&mut self.refresh_layout_on_next_debounce)
+    }
+
+    fn refresh_keyboard_layout_immediately(&mut self) {
+        if !self.config.tray.show_keyboard_layout || self.is_keyboard_layout_frozen() {
+            return;
+        }
+        if self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw) {
+            self.sync_active_overlay_highlights();
+            for tb in &self.monitors {
+                if tb.is_right_segment_visible() {
+                    if let Some(right) = &tb.right {
+                        right.paint_now();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Synchronously refreshes the active window's keyboard layout (`РУС`/`ENG`) and paints the
+    /// target monitor's right segment D2D surface strictly BEFORE `ShowWindow(SW_SHOWNOACTIVATE)`
+    /// so the very first revealed frame already displays the current language.
+    fn prepare_monitor_for_show(&mut self, mon_idx: usize) {
+        if self.config.tray.show_keyboard_layout && !self.is_keyboard_layout_frozen() {
+            if self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw) {
+                self.sync_active_overlay_highlights();
+            }
+        }
+        if let Some(right) = self.monitors.get(mon_idx).and_then(|tb| tb.right.as_ref()) {
+            right.paint_now();
+        }
+    }
+
+    /// Cleans up any stale pinned/overflow context-menu state when a monitor enters `Hidden` and
+    /// guarantees the monitor's 2px bottom trigger window has clean invariants (`is_hovered = false`,
+    /// no `WS_EX_TRANSPARENT`, `LWA_ALPHA = 1`, `HWND_TOPMOST`).
+    fn on_monitor_entered_hidden(&mut self, mon_idx: usize) {
+        let Some(hmon) = self.monitors.get(mon_idx).map(|tb| tb.monitor.hmonitor_raw) else {
+            return;
+        };
+        let grid_open = is_overflow_grid_open();
+        let had_pinned_for_mon = self
+            .pinned_menu_session
+            .as_ref()
+            .is_some_and(|s| s.hmonitor_raw == hmon);
+
+        if had_pinned_for_mon {
+            let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+            if let Some(session) = self.pinned_menu_session.take() {
+                if !self.coordinator_hwnd.is_invalid() {
+                    unsafe {
+                        let _ = KillTimer(Some(self.coordinator_hwnd), TIMER_PINNED_MENU_WATCHDOG);
+                    }
+                }
+                drop(session._monitor);
+            }
+            self.tray.overflow.clear_active_rmb_entry();
+            if !grid_open {
+                let abort_actions = self.rmb_fsm.handle_event(RmbDispatchEvent::Abort);
+                self.execute_rmb_actions(abort_actions);
+                self.overflow_context_menu_active = false;
+            }
+            self.release_rmb_click_through();
+            if let Some(tb) = self.monitors.get_mut(mon_idx) {
+                tb.popup_locked = false;
+                tb.assert_topmost();
+            }
+            self.reset_right_segments_hover_and_tooltip();
+            debug!(
+                hmonitor = hmon,
+                "Cleared pinned context-menu state on monitor transition to Hidden"
+            );
+        } else if self.overflow_context_menu_active
+            && !grid_open
+            && self.pinned_menu_session.is_none()
+        {
+            self.overflow_context_menu_active = false;
+            self.release_rmb_click_through();
+            for tb in &self.monitors {
+                tb.assert_topmost();
+            }
+            self.reset_right_segments_hover_and_tooltip();
+        }
+
+        if self
+            .tooltip_hover
+            .last_hovered()
+            .is_some_and(|(tip_hmon, _)| tip_hmon == hmon)
+            || !self.monitors.iter().any(MonitorTaskbar::is_right_segment_visible)
+        {
+            self.cancel_tooltip();
+        }
+        if let Some(tb) = self.monitors.get_mut(mon_idx) {
+            tb.trigger.rearm_for_hidden();
+        }
+    }
+
+    fn execute_monitor_shyness_actions(&mut self, mon_idx: usize, actions: Vec<ShynessAction>) {
+        if mon_idx >= self.monitors.len() {
+            return;
+        }
+        let prev_state = self.monitors[mon_idx].last_executed_state;
+        let was_hidden = !self.monitors[mon_idx].is_slide_visible()
+            || matches!(prev_state, ShynessState::Hidden | ShynessState::Peeking);
+        let will_reveal = actions.iter().any(|a| {
+            matches!(
+                a,
+                ShynessAction::StartSlideAnimation { to_hidden: false }
+                    | ShynessAction::ApplySlideOffset { progress: 0 }
+            )
+        });
+        if was_hidden && will_reveal {
+            self.prepare_monitor_for_show(mon_idx);
+        }
+        let coord = self.coordinator_hwnd;
+        self.monitors[mon_idx].execute_shyness_actions(coord, actions);
+        let new_state = self.monitors[mon_idx].shyness.state();
+        self.monitors[mon_idx].last_executed_state = new_state;
+        if new_state == ShynessState::Hidden && prev_state != ShynessState::Hidden {
+            self.on_monitor_entered_hidden(mon_idx);
+        }
+    }
+
     fn show_tooltip_for_monitor_item(&mut self, hmonitor_raw: isize, kind: TrayItemKind) {
+        if is_tooltip_blocked(self.current_tooltip_block_context()) {
+            self.cancel_tooltip();
+            return;
+        }
         let Some(tb) = self
             .monitors
             .iter()
             .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
         else {
-            self.tray.hide_tooltip();
+            self.cancel_tooltip();
             return;
         };
         let Some(right_win) = &tb.right else {
-            self.tray.hide_tooltip();
+            self.cancel_tooltip();
             return;
         };
         if !tb.is_right_segment_visible() {
-            self.tray.hide_tooltip();
+            self.cancel_tooltip();
             return;
         }
         let Some(item) = tb.right_items.iter().find(|it| it.kind == kind) else {
-            self.tray.hide_tooltip();
+            self.cancel_tooltip();
             return;
         };
         let [l, _, r, _] = item.rect_dip;
@@ -1310,6 +1559,7 @@ impl TaskbarManager {
             kind,
             &self.config.appearance,
         );
+        self.tooltip_hover.set_visible(self.tray.tooltip.is_visible());
     }
 
     fn push_tray_snapshot(&mut self) {
@@ -1888,18 +2138,13 @@ impl TaskbarManager {
         }
         self.native_overflow_lowering_active = want_lower;
         if want_lower {
+            // ONLY lower the right segment; left and center segments ALWAYS stay HWND_TOPMOST.
             for tb in &self.monitors {
-                tb.set_notopmost();
+                tb.set_right_notopmost();
             }
-        } else if !self.overflow_context_menu_active {
+        } else if !self.overflow_context_menu_active && self.pinned_menu_session.is_none() {
             for tb in &self.monitors {
-                if matches!(tb.shyness.state(), ShynessState::Visible | ShynessState::Showing)
-                    && (!tb.shyness.is_occluded()
-                        || self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw)
-                        || self.fallback_overflow_hmonitor == Some(tb.monitor.hmonitor_raw))
-                {
-                    tb.assert_topmost();
-                }
+                tb.assert_topmost();
             }
         }
     }
@@ -1907,25 +2152,16 @@ impl TaskbarManager {
     /// Re-asserts `HWND_TOPMOST` on AuraBar's trigger strips and visible segments after a native
     /// Windows taskbar window attempted to reveal itself behind AuraBar.
     pub fn reassert_topmost_after_native_taskbar_event(&self) {
-        if self.overflow_context_menu_active || self.native_overflow_lowering_active {
-            for tb in &self.monitors {
-                if matches!(tb.shyness.state(), ShynessState::Hidden | ShynessState::Peeking) {
-                    tb.trigger.assert_topmost_if_active();
-                }
-            }
-            return;
-        }
+        let right_yielding = self.overflow_context_menu_active
+            || self.native_overflow_lowering_active
+            || self.pinned_menu_session.is_some();
         for tb in &self.monitors {
             match tb.shyness.state() {
                 ShynessState::Hidden | ShynessState::Peeking => {
                     tb.trigger.assert_topmost_if_active();
                 }
-                ShynessState::Visible | ShynessState::Showing
-                    if !tb.shyness.is_occluded()
-                        || self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw)
-                        || self.fallback_overflow_hmonitor == Some(tb.monitor.hmonitor_raw) =>
-                {
-                    tb.assert_topmost();
+                ShynessState::Visible | ShynessState::Showing => {
+                    tb.self_heal_visible_segments_topmost(right_yielding);
                 }
                 _ => {}
             }
@@ -1956,12 +2192,18 @@ impl TaskbarManager {
     }
 
     /// Toggles `overflow_context_menu_active`: cancels taskbar tooltips and temporarily lowers
-    /// AuraBar segments from `HWND_TOPMOST` so donor windows (`Shell_TrayWnd` / overflow island)
+    /// ONLY the right segment from `HWND_TOPMOST` so donor windows (`Shell_TrayWnd` / overflow island)
     /// and external tray context menus sit reliably on top (including under `uiAccess="true"`).
+    /// Left and center segments NEVER drop to `HWND_NOTOPMOST`.
     pub fn set_overflow_context_menu_active(&mut self, active: bool) {
         if self.overflow_context_menu_active == active {
             if !active {
                 self.release_rmb_click_through();
+                if !self.native_overflow_lowering_active && self.pinned_menu_session.is_none() {
+                    for tb in &self.monitors {
+                        tb.assert_topmost();
+                    }
+                }
             }
             return;
         }
@@ -1970,19 +2212,14 @@ impl TaskbarManager {
         if active {
             self.cancel_tooltip();
             for tb in &self.monitors {
-                tb.set_notopmost();
+                tb.set_right_notopmost();
             }
         } else {
             self.release_rmb_click_through();
-            if !self.native_overflow_lowering_active {
+            self.reset_right_segments_hover_and_tooltip();
+            if !self.native_overflow_lowering_active && self.pinned_menu_session.is_none() {
                 for tb in &self.monitors {
-                    if matches!(tb.shyness.state(), ShynessState::Visible | ShynessState::Showing)
-                        && (!tb.shyness.is_occluded()
-                            || self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw)
-                            || self.fallback_overflow_hmonitor == Some(tb.monitor.hmonitor_raw))
-                    {
-                        tb.assert_topmost();
-                    }
+                    tb.assert_topmost();
                 }
             }
         }
@@ -2187,6 +2424,88 @@ impl TaskbarManager {
         }
     }
 
+    fn try_adopt_live_pinned_menu(&mut self) -> bool {
+        let Some((pre_fg, mon_rect, already_tracking)) =
+            self.pinned_menu_session.as_ref().map(|s| {
+                (
+                    s.pre_click_fg_hwnd_raw,
+                    s.monitor_rect,
+                    s.saw_win32_menu || s.tracked_menu_hwnd_raw != 0,
+                )
+            })
+        else {
+            return false;
+        };
+        if already_tracking {
+            return false;
+        }
+
+        // First probe live Win32 popup menus (`#32768`) even if MENUPOPUPSTART fired before our hook.
+        if let Ok(menu_hwnd) = unsafe { FindWindowW(w!("#32768"), PCWSTR::null()) } {
+            if is_window_visible_uncloaked(menu_hwnd) {
+                let menu_raw = menu_hwnd.0 as isize;
+                let pid = window_process_id(menu_hwnd);
+                if let Some(sess) = self.pinned_menu_session.as_mut() {
+                    sess.saw_win32_menu = true;
+                    sess.win32_menu_depth = sess.win32_menu_depth.max(1);
+                    sess.tracked_menu_hwnd_raw = menu_raw;
+                    sess.tracked_menu_pid = pid;
+                    if sess.menu_opened_at.is_none() {
+                        sess.menu_opened_at = Some(Instant::now());
+                    }
+                }
+                self.try_reposition_pinned_popup_above_bar(menu_raw, true);
+                let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+                self.on_overflow_external_menu_started(ExternalMenuSignal::Win32MenuPopupStart);
+                return true;
+            }
+        }
+
+        // Next check foreground window for custom (Qt/CEF/Electron/WinUI/XAML) popup menus.
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_raw = fg.0 as isize;
+        if fg_raw != 0 && fg_raw != pre_fg && is_window_visible_uncloaked(fg) {
+            let our_pid = unsafe { GetCurrentProcessId() };
+            let pid = window_process_id(fg);
+            let is_aurabar = pid == 0 || pid == our_pid;
+            let cls = window_class_name(fg);
+            if !is_aurabar && !is_ignored_pinned_menu_class(&cls) {
+                let exe_path = process_image_path(pid);
+                let is_explorer = is_explorer_exe(exe_path.as_deref());
+                let is_known_menu_cls = cls == "#32768" || cls == "Xaml_WindowedPopupClass";
+                if is_known_menu_cls || (!is_explorer && is_popup_like_window(fg, mon_rect)) {
+                    let is_win32 = cls == "#32768";
+                    if let Some(sess) = self.pinned_menu_session.as_mut() {
+                        if is_win32 {
+                            sess.saw_win32_menu = true;
+                            sess.win32_menu_depth = sess.win32_menu_depth.max(1);
+                        }
+                        sess.tracked_menu_hwnd_raw = fg_raw;
+                        sess.tracked_menu_pid = pid;
+                        if sess.menu_opened_at.is_none() {
+                            sess.menu_opened_at = Some(Instant::now());
+                        }
+                    }
+                    self.try_reposition_pinned_popup_above_bar(fg_raw, is_win32);
+                    let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
+                    let signal = if is_win32 {
+                        ExternalMenuSignal::Win32MenuPopupStart
+                    } else {
+                        ExternalMenuSignal::ForeignPopupWindow {
+                            hwnd_raw: fg_raw,
+                            is_visible: true,
+                            is_explorer: is_explorer && !is_known_menu_cls,
+                            is_aurabar: false,
+                        }
+                    };
+                    self.on_overflow_external_menu_started(signal);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn reset_stuck_overflow_context_menu(&mut self) {
         let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
         debug!(
@@ -2195,16 +2514,19 @@ impl TaskbarManager {
             has_pinned_session = self.pinned_menu_session.is_some(),
             "Auto-resetting stuck overflow_context_menu_active after 1200ms menu guard timeout"
         );
-        if let Some(session) = self.pinned_menu_session.as_ref() {
-            if Self::is_pinned_session_menu_alive(session) {
-                debug!(
-                    tracked_hwnd = format_args!("0x{:X}", session.tracked_menu_hwnd_raw),
-                    saw_win32_menu = session.saw_win32_menu,
-                    win32_menu_depth = session.win32_menu_depth,
-                    "1200ms menu guard fired while pinned tray menu is still visibly open; preserving HWND_NOTOPMOST"
-                );
-                self.release_rmb_click_through();
-                return;
+        if self.pinned_menu_session.is_some() {
+            let _ = self.try_adopt_live_pinned_menu();
+            if let Some(session) = self.pinned_menu_session.as_ref() {
+                if Self::is_pinned_session_menu_alive(session) {
+                    debug!(
+                        tracked_hwnd = format_args!("0x{:X}", session.tracked_menu_hwnd_raw),
+                        saw_win32_menu = session.saw_win32_menu,
+                        win32_menu_depth = session.win32_menu_depth,
+                        "1200ms menu guard fired while pinned tray menu is still visibly open; preserving right-segment yield"
+                    );
+                    self.release_rmb_click_through();
+                    return;
+                }
             }
             self.end_pinned_context_menu_session();
             return;
@@ -2215,10 +2537,11 @@ impl TaskbarManager {
             self.set_monitor_lock(hmon, false);
             self.refresh_pointer_presence(hmon);
         } else {
-            let coord = self.coordinator_hwnd;
-            for tb in &mut self.monitors {
-                if tb.popup_locked {
-                    tb.set_popup_lock(coord, false);
+            let len = self.monitors.len();
+            for i in 0..len {
+                if self.monitors[i].popup_locked {
+                    let acts = self.monitors[i].set_popup_lock_actions(false);
+                    self.execute_monitor_shyness_actions(i, acts);
                 }
             }
         }
@@ -2237,8 +2560,31 @@ impl TaskbarManager {
         }
         drop(session._monitor);
         self.tray.overflow.clear_active_rmb_entry();
-        self.set_overflow_context_menu_active(false);
+        let grid_open = is_overflow_grid_open();
+        if !grid_open {
+            let abort_actions = self.rmb_fsm.handle_event(RmbDispatchEvent::Abort);
+            self.execute_rmb_actions(abort_actions);
+        }
+
+        // Strict atomic exit order (`PINNED_RMB_EXIT_SEQUENCE`):
+        // 1) Strip WS_EX_TRANSPARENT from right segment (and reset hover/tooltip state).
+        self.release_rmb_click_through();
+        self.reset_right_segments_hover_and_tooltip();
+
+        // 2) Restore HWND_TOPMOST on the monitor's segments unconditionally (clears lowered_notopmost).
+        if !grid_open {
+            self.overflow_context_menu_active = false;
+        }
+        if !self.native_overflow_lowering_active && !grid_open {
+            for tb in &self.monitors {
+                tb.assert_topmost();
+            }
+        }
+
+        // 3) Only AFTER click-through is cleared and HWND_TOPMOST is restored, release
+        //    LockChanged(false) and re-evaluate occlusion + cursor presence.
         self.set_monitor_lock(session.hmonitor_raw, false);
+        self.evaluate_occlusions();
         self.refresh_pointer_presence(session.hmonitor_raw);
         debug!(
             hmonitor = session.hmonitor_raw,
@@ -2246,7 +2592,7 @@ impl TaskbarManager {
             tracked_hwnd = format_args!("0x{:X}", session.tracked_menu_hwnd_raw),
             repositioned_once = session.repositioned_once,
             elapsed_ms = session.started_at.elapsed().as_millis(),
-            "Ended pinned tray icon context-menu session (LockChanged=false, HWND_TOPMOST restored)"
+            "Ended pinned tray icon context-menu session (1:clear WS_EX_TRANSPARENT, 2:restore HWND_TOPMOST, 3:LockChanged=false)"
         );
     }
 
@@ -2277,12 +2623,8 @@ impl TaskbarManager {
                 (RectPx::default(), 0)
             };
 
-        // Lower Z-order first so any shyness slide triggered by LockChanged(true) keeps
-        // HWND_NOTOPMOST, then enable click-through on the right segment for Phases 1-2.
-        self.set_overflow_context_menu_active(true);
-        self.set_monitor_lock(hmonitor_raw, true);
-        self.set_right_segments_click_through(true);
-
+        // Record pinned_menu_session BEFORE enabling right-segment click-through so secondary
+        // monitors match pinned_hmon inside set_right_segments_click_through(true).
         let monitor = PinnedMenuMonitor::start(self.coordinator_hwnd);
         self.pinned_menu_session = Some(PinnedContextMenuSession {
             hmonitor_raw,
@@ -2298,6 +2640,12 @@ impl TaskbarManager {
             pre_click_fg_hwnd_raw,
             repositioned_once: false,
         });
+
+        // Lower ONLY the right segment so left/center stay HWND_TOPMOST throughout.
+        self.set_overflow_context_menu_active(true);
+        self.set_monitor_lock(hmonitor_raw, true);
+        self.set_right_segments_click_through(true);
+
         if !self.coordinator_hwnd.is_invalid() {
             unsafe {
                 let _ = SetTimer(
@@ -2355,20 +2703,25 @@ impl TaskbarManager {
                         }
                     }
                 }
-                EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_SHOW => {
+                EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED => {
                     if ev.hwnd_raw == 0 {
                         continue;
                     }
                     let hwnd = HWND(ev.hwnd_raw as *mut _);
+                    let cls = window_class_name(hwnd);
+                    if is_ignored_pinned_menu_class(&cls) {
+                        continue;
+                    }
                     let pid = window_process_id(hwnd);
                     let is_aurabar = pid == 0 || pid == our_pid;
                     let exe_path = if pid != 0 { process_image_path(pid) } else { None };
                     let is_explorer = is_explorer_exe(exe_path.as_deref());
+                    let is_known_menu_cls = cls == "#32768" || cls == "Xaml_WindowedPopupClass";
                     let is_visible = is_window_visible_uncloaked(hwnd);
                     let signal = ExternalMenuSignal::ForeignPopupWindow {
                         hwnd_raw: ev.hwnd_raw,
                         is_visible,
-                        is_explorer,
+                        is_explorer: is_explorer && !is_known_menu_cls,
                         is_aurabar,
                     };
                     let after_right_down = !self.rmb_fsm.is_click_through_phase()
@@ -2378,14 +2731,26 @@ impl TaskbarManager {
                             let popup_rect = read_window_rect_px(hwnd);
                             let non_trivial_popup =
                                 popup_rect.is_some_and(|r| r.width() >= 16 && r.height() >= 16);
-                            if !non_trivial_popup {
+                            let mon_rect = self
+                                .pinned_menu_session
+                                .as_ref()
+                                .map(|s| s.monitor_rect)
+                                .unwrap_or_default();
+                            let popup_like =
+                                is_known_menu_cls || is_popup_like_window(hwnd, mon_rect);
+                            if !non_trivial_popup || !popup_like {
                                 continue;
                             }
 
                             let mut should_try_reposition = false;
                             let mut should_end_temp_work = false;
+                            let is_win32 = cls == "#32768";
                             if let Some(sess) = self.pinned_menu_session.as_mut() {
                                 if sess.tracked_menu_hwnd_raw == 0 {
+                                    if is_win32 {
+                                        sess.saw_win32_menu = true;
+                                        sess.win32_menu_depth = sess.win32_menu_depth.max(1);
+                                    }
                                     sess.tracked_menu_hwnd_raw = ev.hwnd_raw;
                                     sess.tracked_menu_pid = pid;
                                     if sess.menu_opened_at.is_none() {
@@ -2400,8 +2765,6 @@ impl TaskbarManager {
                                     let prev_hwnd = HWND(sess.tracked_menu_hwnd_raw as *mut _);
                                     let prev_visible = is_window_visible_uncloaked(prev_hwnd);
                                     if pid != 0 && pid == sess.tracked_menu_pid {
-                                        // Same process opened a submenu or replaced an auxiliary
-                                        // window with the actual menu: keep HWND_NOTOPMOST active.
                                         let new_area = popup_rect.map_or(0i64, |r| {
                                             (r.width() as i64) * (r.height() as i64)
                                         });
@@ -2431,13 +2794,18 @@ impl TaskbarManager {
                                 }
                             }
                             if should_try_reposition {
-                                self.try_reposition_pinned_popup_above_bar(ev.hwnd_raw, false);
+                                self.try_reposition_pinned_popup_above_bar(ev.hwnd_raw, is_win32);
                             }
                             if should_end_temp_work {
                                 let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
                             }
                             if !self.rmb_fsm.is_click_through_phase() {
-                                self.on_overflow_external_menu_started(signal);
+                                let notify_sig = if is_win32 {
+                                    ExternalMenuSignal::Win32MenuPopupStart
+                                } else {
+                                    signal
+                                };
+                                self.on_overflow_external_menu_started(notify_sig);
                             }
                         }
                     } else if ev.event == EVENT_SYSTEM_FOREGROUND
@@ -2460,15 +2828,46 @@ impl TaskbarManager {
                         }
                     }
                 }
-                EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY => {
-                    if let Some(sess) = self.pinned_menu_session.as_ref() {
+                EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY | EVENT_OBJECT_CLOAKED => {
+                    let matched_tracked = self.pinned_menu_session.as_ref().and_then(|sess| {
                         if !sess.saw_win32_menu
                             && sess.tracked_menu_hwnd_raw != 0
                             && ev.hwnd_raw == sess.tracked_menu_hwnd_raw
                         {
-                            should_end = true;
-                            break;
+                            Some((sess.tracked_menu_pid, sess.monitor_rect))
+                        } else {
+                            None
                         }
+                    });
+                    if let Some((tracked_pid, mon_rect)) = matched_tracked {
+                        // Before terminating, check if a live #32768 or sibling popup from the
+                        // same process replaced the hidden/cloaked window.
+                        if let Ok(win32_menu) = unsafe { FindWindowW(w!("#32768"), PCWSTR::null()) }
+                        {
+                            if is_window_visible_uncloaked(win32_menu) {
+                                if let Some(sess) = self.pinned_menu_session.as_mut() {
+                                    sess.saw_win32_menu = true;
+                                    sess.win32_menu_depth = sess.win32_menu_depth.max(1);
+                                    sess.tracked_menu_hwnd_raw = win32_menu.0 as isize;
+                                }
+                                continue;
+                            }
+                        }
+                        let fg = unsafe { GetForegroundWindow() };
+                        if is_window_visible_uncloaked(fg)
+                            && fg.0 as isize != ev.hwnd_raw
+                            && tracked_pid != 0
+                            && window_process_id(fg) == tracked_pid
+                            && !is_ignored_pinned_menu_class(&window_class_name(fg))
+                            && is_popup_like_window(fg, mon_rect)
+                        {
+                            if let Some(sess) = self.pinned_menu_session.as_mut() {
+                                sess.tracked_menu_hwnd_raw = fg.0 as isize;
+                            }
+                            continue;
+                        }
+                        should_end = true;
+                        break;
                     }
                 }
                 _ => {}
@@ -2490,46 +2889,10 @@ impl TaskbarManager {
             return;
         }
 
-        // Fallback adoption if a custom popup took foreground without emitting an observed
+        // Fallback adoption if a Win32 or custom popup opened without emitting an observed
         // post-RIGHTUP WinEvent (e.g. reused HWND or opened during RightDown).
         if !self.rmb_fsm.is_click_through_phase() {
-            let need_adopt = self.pinned_menu_session.as_ref().and_then(|s| {
-                if !s.saw_win32_menu && s.tracked_menu_hwnd_raw == 0 {
-                    Some((s.pre_click_fg_hwnd_raw, s.monitor_rect))
-                } else {
-                    None
-                }
-            });
-            if let Some((pre_fg, mon_rect)) = need_adopt {
-                let fg = unsafe { GetForegroundWindow() };
-                let fg_raw = fg.0 as isize;
-                if fg_raw != 0 && fg_raw != pre_fg && is_window_visible_uncloaked(fg) {
-                    let our_pid = unsafe { GetCurrentProcessId() };
-                    let pid = window_process_id(fg);
-                    let is_aurabar = pid == 0 || pid == our_pid;
-                    let exe_path = if pid != 0 { process_image_path(pid) } else { None };
-                    let is_explorer = is_explorer_exe(exe_path.as_deref());
-                    if !is_aurabar && !is_explorer && is_popup_like_window(fg, mon_rect) {
-                        if let Some(sess) = self.pinned_menu_session.as_mut() {
-                            sess.tracked_menu_hwnd_raw = fg_raw;
-                            sess.tracked_menu_pid = pid;
-                            if sess.menu_opened_at.is_none() {
-                                sess.menu_opened_at = Some(Instant::now());
-                            }
-                        }
-                        self.try_reposition_pinned_popup_above_bar(fg_raw, false);
-                        let _ = NativeTaskbarGuard::end_temporary_tray_menu_work_area();
-                        self.on_overflow_external_menu_started(
-                            ExternalMenuSignal::ForeignPopupWindow {
-                                hwnd_raw: fg_raw,
-                                is_visible: true,
-                                is_explorer: false,
-                                is_aurabar: false,
-                            },
-                        );
-                    }
-                }
-            }
+            let _ = self.try_adopt_live_pinned_menu();
         }
 
         // Wait while RMB Phases 1-3 or 1200ms guard are actively managing the transition.
@@ -2928,7 +3291,7 @@ impl TaskbarManager {
         if changed {
             self.push_tray_snapshot();
             if self.tray.tooltip.is_visible() {
-                if let Some((hmon, kind)) = self.pending_tooltip {
+                if let Some((hmon, kind)) = self.tooltip_hover.last_hovered() {
                     self.show_tooltip_for_monitor_item(hmon, kind);
                 }
             }
@@ -2973,7 +3336,9 @@ impl TaskbarManager {
         let _ = self.refresh_pinned_tray_entries_only();
         let snap = self.current_tray_snapshot();
         let all_monitors: Vec<isize> = self.monitors.iter().map(|m| m.monitor.hmonitor_raw).collect();
-        for tb in &mut self.monitors {
+        let mut entered_hidden = Vec::new();
+        for (i, tb) in self.monitors.iter_mut().enumerate() {
+            let prev_state = tb.last_executed_state;
             tb.apply_config(
                 self.coordinator_hwnd,
                 &self.config,
@@ -2983,6 +3348,14 @@ impl TaskbarManager {
                 &self.render_ctx,
                 &self.icon_cache,
             );
+            let new_state = tb.shyness.state();
+            tb.last_executed_state = new_state;
+            if new_state == ShynessState::Hidden && prev_state != ShynessState::Hidden {
+                entered_hidden.push(i);
+            }
+        }
+        for i in entered_hidden {
+            self.on_monitor_entered_hidden(i);
         }
         self.sync_active_overlay_highlights();
         self.arm_clock_timer();
@@ -3096,9 +3469,40 @@ impl TaskbarManager {
                 ?hmonitor,
                 "ActiveShellOverlay changed"
             );
+            let exited_input_switcher = matches!(
+                prev_overlay,
+                ActiveShellOverlay::InputSwitcher { .. }
+            ) && !matches!(
+                eval.active_overlay,
+                ActiveShellOverlay::InputSwitcher { .. }
+            );
+            let entered_input_switcher = matches!(
+                eval.active_overlay,
+                ActiveShellOverlay::InputSwitcher { .. }
+            ) && !matches!(
+                prev_overlay,
+                ActiveShellOverlay::InputSwitcher { .. }
+            );
+            if entered_input_switcher {
+                debug!(
+                    hwnd = format_args!("0x{:X}", hwnd_raw),
+                    class = %class_name,
+                    process = %process_name,
+                    ?hmonitor,
+                    "InputSwitcher overlay detected — waking target monitor immediately"
+                );
+            }
             self.active_overlay = eval.active_overlay;
             self.active_overlay_info = eval.overlay_info;
             self.sync_active_overlay_highlights();
+            if exited_input_switcher {
+                debug!(
+                    ?hmonitor,
+                    "InputSwitcher overlay closed — refreshing keyboard layout immediately"
+                );
+                self.refresh_keyboard_layout_immediately();
+                self.refresh_layout_on_next_debounce = true;
+            }
             if matches!(prev_overlay, ActiveShellOverlay::TrayOverflow { .. })
                 && !matches!(eval.active_overlay, ActiveShellOverlay::TrayOverflow { .. })
             {
@@ -3108,22 +3512,28 @@ impl TaskbarManager {
             self.active_overlay_info = eval.overlay_info;
         }
 
-        let coord = self.coordinator_hwnd;
         let pending_overflow_hmon = self.pending_overflow.map(|p| p.anchor.hmonitor_raw);
-        for (tb, occluder) in self.monitors.iter_mut().zip(eval.per_monitor) {
-            let overlay_applies = self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw)
-                || pending_overflow_hmon == Some(tb.monitor.hmonitor_raw)
+        let right_yielding = self.overflow_context_menu_active
+            || self.native_overflow_lowering_active
+            || self.pinned_menu_session.is_some();
+        for (mon_idx, occluder) in eval.per_monitor.into_iter().enumerate() {
+            if mon_idx >= self.monitors.len() {
+                break;
+            }
+            let mon_hmon = self.monitors[mon_idx].monitor.hmonitor_raw;
+            let overlay_applies = self.active_overlay.applies_to_monitor(mon_hmon)
+                || pending_overflow_hmon == Some(mon_hmon)
                 || (matches!(
                     self.active_overlay,
                     ActiveShellOverlay::QuickSettings { .. }
                         | ActiveShellOverlay::NotificationCenter { .. }
                         | ActiveShellOverlay::TrayOverflow { .. }
-                ) && self.extra_locked_hmonitor_raw == Some(tb.monitor.hmonitor_raw));
+                ) && self.extra_locked_hmonitor_raw == Some(mon_hmon));
             let occluded = occluder.is_some();
-            if tb.shyness.is_occluded() != occluded {
+            if self.monitors[mon_idx].shyness.is_occluded() != occluded {
                 match occluder {
                     Some(info) => debug!(
-                        monitor = %tb.monitor.device_name,
+                        monitor = %self.monitors[mon_idx].monitor.device_name,
                         hwnd = format_args!("0x{:X}", info.hwnd_raw),
                         class = %info.class_name,
                         title = %info.title,
@@ -3132,29 +3542,35 @@ impl TaskbarManager {
                         "Monitor occlusion changed -> true"
                     ),
                     None => debug!(
-                        monitor = %tb.monitor.device_name,
+                        monitor = %self.monitors[mon_idx].monitor.device_name,
                         "Monitor occlusion changed -> false"
                     ),
                 }
             }
             if overlay_applies {
-                tb.set_overlay_lock(coord, true);
-                let acts = tb
+                let lock_acts = self.monitors[mon_idx].set_overlay_lock_actions(true);
+                self.execute_monitor_shyness_actions(mon_idx, lock_acts);
+                let occ_acts = self.monitors[mon_idx]
                     .shyness
                     .handle_event(ShynessEvent::OcclusionChanged(occluded));
-                tb.execute_shyness_actions(coord, acts);
-                if !self.overflow_context_menu_active
-                    && !self.native_overflow_lowering_active
-                    && matches!(tb.shyness.state(), ShynessState::Visible | ShynessState::Showing)
-                {
-                    tb.assert_topmost();
+                self.execute_monitor_shyness_actions(mon_idx, occ_acts);
+                if matches!(
+                    self.monitors[mon_idx].shyness.state(),
+                    ShynessState::Visible | ShynessState::Showing
+                ) {
+                    if !right_yielding {
+                        self.monitors[mon_idx].assert_topmost();
+                    } else {
+                        self.monitors[mon_idx].self_heal_visible_segments_topmost(true);
+                    }
                 }
             } else {
-                let acts = tb
+                let occ_acts = self.monitors[mon_idx]
                     .shyness
                     .handle_event(ShynessEvent::OcclusionChanged(occluded));
-                tb.execute_shyness_actions(coord, acts);
-                tb.set_overlay_lock(coord, false);
+                self.execute_monitor_shyness_actions(mon_idx, occ_acts);
+                let lock_acts = self.monitors[mon_idx].set_overlay_lock_actions(false);
+                self.execute_monitor_shyness_actions(mon_idx, lock_acts);
             }
         }
         if self.pending_overflow.is_none()
@@ -3169,22 +3585,58 @@ impl TaskbarManager {
         self.sync_layout_poll_timer();
     }
 
-    /// Re-asserts Z-order after a foreground window switch: keeps hidden monitors' 2px
-    /// trigger windows on top and visible unoccluded (or overlay-held) bars above newly focused windows.
+    /// Re-asserts Z-order after a foreground window switch:
+    /// - ALWAYS keeps hidden/peeking monitors' 2px bottom trigger windows on top (even during
+    ///   an active context menu or overflow session).
+    /// - Self-heals `HWND_TOPMOST` on visible/showing segments that are NOT intentionally yielding
+    ///   Z-order (never interfering with `AuraBarPopupMenuWindow` or a live `#32768` menu).
     pub fn on_foreground_changed(&self) {
-        if self.overflow_context_menu_active || self.native_overflow_lowering_active {
-            return;
-        }
+        let popup_open = is_popup_menu_open();
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_is_win32_menu = !fg.is_invalid() && window_class_name(fg) == "#32768";
+        let right_yielding = self.overflow_context_menu_active
+            || self.native_overflow_lowering_active
+            || self.pinned_menu_session.is_some();
+
         for tb in &self.monitors {
             match tb.shyness.state() {
                 ShynessState::Hidden | ShynessState::Peeking => {
                     tb.trigger.assert_topmost_if_active();
                 }
-                ShynessState::Visible
-                    if !tb.shyness.is_occluded()
-                        || self.active_overlay.applies_to_monitor(tb.monitor.hmonitor_raw) =>
-                {
-                    tb.assert_topmost();
+                state @ (ShynessState::Visible | ShynessState::Showing) => {
+                    let policy = compute_segment_zorder_policy(right_yielding);
+                    if policy.left_topmost
+                        && should_self_heal_segment_topmost(
+                            state,
+                            false,
+                            popup_open,
+                            fg_is_win32_menu,
+                        )
+                    {
+                        if let Some(left) = &tb.left {
+                            left.self_heal_topmost();
+                        }
+                    }
+                    if policy.center_topmost
+                        && should_self_heal_segment_topmost(
+                            state,
+                            false,
+                            popup_open,
+                            fg_is_win32_menu,
+                        )
+                    {
+                        tb.center.self_heal_topmost();
+                    }
+                    if should_self_heal_segment_topmost(
+                        state,
+                        !policy.right_topmost,
+                        popup_open,
+                        fg_is_win32_menu,
+                    ) {
+                        if let Some(right) = &tb.right {
+                            right.self_heal_topmost();
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -3192,22 +3644,27 @@ impl TaskbarManager {
     }
 
     pub fn handle_display_or_power_reset(&mut self) {
-        for tb in &mut self.monitors {
-            let acts = tb.shyness.handle_event(ShynessEvent::DisplayOrPowerReset);
-            tb.execute_shyness_actions(self.coordinator_hwnd, acts);
+        let len = self.monitors.len();
+        for i in 0..len {
+            let acts = self.monitors[i]
+                .shyness
+                .handle_event(ShynessEvent::DisplayOrPowerReset);
+            self.execute_monitor_shyness_actions(i, acts);
         }
         self.sync_layout_poll_timer();
     }
 
     pub fn handle_trigger_event(&mut self, event: TriggerUiEvent) {
-        let coord = self.coordinator_hwnd;
-        if let Some(tb) = self
+        if let Some(mon_idx) = self
             .monitors
-            .iter_mut()
-            .find(|m| m.monitor.hmonitor_raw == event.hmonitor_raw)
+            .iter()
+            .position(|m| m.monitor.hmonitor_raw == event.hmonitor_raw)
         {
             // Ignore stale trigger events whenever the trigger window is hidden.
-            if !matches!(tb.shyness.state(), ShynessState::Hidden | ShynessState::Peeking) {
+            if !matches!(
+                self.monitors[mon_idx].shyness.state(),
+                ShynessState::Hidden | ShynessState::Peeking
+            ) {
                 return;
             }
             let shy_ev = if event.entered {
@@ -3215,8 +3672,8 @@ impl TaskbarManager {
             } else {
                 ShynessEvent::EdgeTriggerLeave
             };
-            let acts = tb.shyness.handle_event(shy_ev);
-            tb.execute_shyness_actions(coord, acts);
+            let acts = self.monitors[mon_idx].shyness.handle_event(shy_ev);
+            self.execute_monitor_shyness_actions(mon_idx, acts);
         }
         self.sync_layout_poll_timer();
     }
@@ -3445,7 +3902,7 @@ impl TaskbarManager {
             if changed {
                 self.push_tray_snapshot_and_relayout_if_needed(windows);
                 if self.tray.tooltip.is_visible() {
-                    if let Some((hmon, TrayItemKind::Clock)) = self.pending_tooltip {
+                    if let Some((hmon, TrayItemKind::Clock)) = self.tooltip_hover.last_hovered() {
                         self.show_tooltip_for_monitor_item(hmon, TrayItemKind::Clock);
                     }
                 }
@@ -3491,12 +3948,14 @@ impl TaskbarManager {
                     let _ = KillTimer(Some(coord), TIMER_TRAY_TOOLTIP);
                 }
             }
-            if self.fallback_overflow_hmonitor.is_some() || self.overflow_context_menu_active {
-                self.cancel_tooltip();
-                return (true, None);
-            }
-            if let Some((hmon, kind)) = self.pending_tooltip {
-                self.show_tooltip_for_monitor_item(hmon, kind);
+            let blocked = is_tooltip_blocked(self.current_tooltip_block_context());
+            match self.tooltip_hover.on_timer_fired(blocked) {
+                TooltipHoverAction::ShowImmediate((hmon, kind)) => {
+                    self.show_tooltip_for_monitor_item(hmon, kind);
+                }
+                _ => {
+                    self.cancel_tooltip();
+                }
             }
             return (true, None);
         }
@@ -3680,37 +4139,43 @@ impl TaskbarManager {
         }
         let mut handled_mon_timer = false;
         let mut hide_tip = false;
-        for tb in &mut self.monitors {
-            if timer_id == tb.delay_timer_id {
+        let len = self.monitors.len();
+        for i in 0..len {
+            if timer_id == self.monitors[i].delay_timer_id {
                 unsafe {
-                    let _ = KillTimer(Some(coord), tb.delay_timer_id);
+                    let _ = KillTimer(Some(coord), self.monitors[i].delay_timer_id);
                 }
-                let acts = tb.shyness.handle_event(ShynessEvent::TimerTick);
-                tb.execute_shyness_actions(coord, acts);
-                hide_tip = !tb.is_right_segment_visible();
+                let acts = self.monitors[i]
+                    .shyness
+                    .handle_event(ShynessEvent::TimerTick);
+                self.execute_monitor_shyness_actions(i, acts);
+                hide_tip = !self.monitors[i].is_right_segment_visible();
                 handled_mon_timer = true;
                 break;
             }
-            if timer_id == tb.anim_timer_id {
+            if timer_id == self.monitors[i].anim_timer_id {
                 let now = Instant::now();
-                let dt_ms = tb
+                let dt_ms = self.monitors[i]
                     .anim_last_tick
                     .map(|prev| now.saturating_duration_since(prev).as_secs_f32() * 1000.0)
-                    .unwrap_or_else(|| animation_frame_interval_ms(tb.monitor.refresh_hz) as f32);
-                tb.anim_last_tick = Some(now);
-                let acts = tb
+                    .unwrap_or_else(|| {
+                        animation_frame_interval_ms(self.monitors[i].monitor.refresh_hz) as f32
+                    });
+                self.monitors[i].anim_last_tick = Some(now);
+                let acts = self.monitors[i]
                     .shyness
                     .handle_event(ShynessEvent::AnimationStep { dt_ms });
-                tb.execute_shyness_actions(coord, acts);
-                hide_tip = !tb.is_right_segment_visible();
+                self.execute_monitor_shyness_actions(i, acts);
+                hide_tip = !self.monitors[i].is_right_segment_visible();
                 handled_mon_timer = true;
                 break;
             }
-            if timer_id == tb.keep_alive_timer_id {
-                if tb.shyness.should_poll_keep_alive() {
-                    tb.poll_keep_alive(coord);
+            if timer_id == self.monitors[i].keep_alive_timer_id {
+                if self.monitors[i].shyness.should_poll_keep_alive() {
+                    let acts = self.monitors[i].poll_keep_alive_actions();
+                    self.execute_monitor_shyness_actions(i, acts);
                 } else {
-                    tb.sync_keep_alive_timer(coord);
+                    self.monitors[i].sync_keep_alive_timer(coord);
                 }
                 handled_mon_timer = true;
                 break;
@@ -3727,24 +4192,24 @@ impl TaskbarManager {
     }
 
     pub fn set_monitor_lock(&mut self, hmonitor_raw: isize, locked: bool) {
-        let coord = self.coordinator_hwnd;
-        if let Some(tb) = self
+        if let Some(mon_idx) = self
             .monitors
-            .iter_mut()
-            .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+            .iter()
+            .position(|m| m.monitor.hmonitor_raw == hmonitor_raw)
         {
-            tb.set_popup_lock(coord, locked);
+            let acts = self.monitors[mon_idx].set_popup_lock_actions(locked);
+            self.execute_monitor_shyness_actions(mon_idx, acts);
         }
     }
 
     pub fn refresh_pointer_presence(&mut self, hmonitor_raw: isize) {
-        let coord = self.coordinator_hwnd;
-        if let Some(tb) = self
+        if let Some(mon_idx) = self
             .monitors
-            .iter_mut()
-            .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+            .iter()
+            .position(|m| m.monitor.hmonitor_raw == hmonitor_raw)
         {
-            tb.refresh_pointer_presence(coord);
+            let acts = self.monitors[mon_idx].refresh_pointer_presence_actions();
+            self.execute_monitor_shyness_actions(mon_idx, acts);
         }
     }
 
@@ -3807,23 +4272,28 @@ impl TaskbarManager {
         let coord = self.coordinator_hwnd;
         match event {
             SegmentUiEvent::PointerEnter { hmonitor_raw, kind } => {
-                if let Some(tb) = self
+                if let Some(mon_idx) = self
                     .monitors
-                    .iter_mut()
-                    .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+                    .iter()
+                    .position(|m| m.monitor.hmonitor_raw == hmonitor_raw)
                 {
-                    let was_empty = tb.hovered_segments_mask == 0;
-                    tb.hovered_segments_mask |= segment_bit(kind);
-                    if tb.shyness.is_occluded() {
-                        if tb.shyness.state() == ShynessState::Hiding {
-                            let acts = tb.shyness.handle_event(ShynessEvent::SegmentPointerEnter);
-                            tb.execute_shyness_actions(coord, acts);
+                    let was_empty = self.monitors[mon_idx].hovered_segments_mask == 0;
+                    self.monitors[mon_idx].hovered_segments_mask |= segment_bit(kind);
+                    if self.monitors[mon_idx].shyness.is_occluded() {
+                        if self.monitors[mon_idx].shyness.state() == ShynessState::Hiding {
+                            let acts = self.monitors[mon_idx]
+                                .shyness
+                                .handle_event(ShynessEvent::SegmentPointerEnter);
+                            self.execute_monitor_shyness_actions(mon_idx, acts);
                         } else {
-                            tb.poll_keep_alive(coord);
+                            let acts = self.monitors[mon_idx].poll_keep_alive_actions();
+                            self.execute_monitor_shyness_actions(mon_idx, acts);
                         }
                     } else if was_empty {
-                        let acts = tb.shyness.handle_event(ShynessEvent::SegmentPointerEnter);
-                        tb.execute_shyness_actions(coord, acts);
+                        let acts = self.monitors[mon_idx]
+                            .shyness
+                            .handle_event(ShynessEvent::SegmentPointerEnter);
+                        self.execute_monitor_shyness_actions(mon_idx, acts);
                     }
                 }
                 self.sync_layout_poll_timer();
@@ -3833,19 +4303,22 @@ impl TaskbarManager {
                 if kind == SegmentKind::Right {
                     self.cancel_tooltip();
                 }
-                if let Some(tb) = self
+                if let Some(mon_idx) = self
                     .monitors
-                    .iter_mut()
-                    .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+                    .iter()
+                    .position(|m| m.monitor.hmonitor_raw == hmonitor_raw)
                 {
-                    tb.hovered_segments_mask &= !segment_bit(kind);
-                    if tb.shyness.is_occluded() {
+                    self.monitors[mon_idx].hovered_segments_mask &= !segment_bit(kind);
+                    if self.monitors[mon_idx].shyness.is_occluded() {
                         // Keep-alive band is the source of truth while occluded so crossing gaps
                         // or resting at y = monitor.bottom - 1 never triggers premature hiding.
-                        tb.poll_keep_alive(coord);
-                    } else if tb.hovered_segments_mask == 0 {
-                        let acts = tb.shyness.handle_event(ShynessEvent::SegmentPointerLeave);
-                        tb.execute_shyness_actions(coord, acts);
+                        let acts = self.monitors[mon_idx].poll_keep_alive_actions();
+                        self.execute_monitor_shyness_actions(mon_idx, acts);
+                    } else if self.monitors[mon_idx].hovered_segments_mask == 0 {
+                        let acts = self.monitors[mon_idx]
+                            .shyness
+                            .handle_event(ShynessEvent::SegmentPointerLeave);
+                        self.execute_monitor_shyness_actions(mon_idx, acts);
                     }
                 }
                 self.sync_layout_poll_timer();
@@ -3859,23 +4332,27 @@ impl TaskbarManager {
                 if kind != SegmentKind::Right {
                     return None;
                 }
-                if self.fallback_overflow_hmonitor.is_some() || self.overflow_context_menu_active {
-                    self.cancel_tooltip();
-                    return None;
-                }
+                let blocked = is_tooltip_blocked(self.current_tooltip_block_context());
                 let tray_kind = item_index.and_then(|idx| {
                     self.monitors
                         .iter()
                         .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
                         .and_then(|tb| tb.right_items.get(idx))
-                        .map(|it| it.kind)
+                        .map(|it| (hmonitor_raw, it.kind))
                 });
-                match tray_kind {
-                    Some(tk) => {
-                        self.pending_tooltip = Some((hmonitor_raw, tk));
-                        if self.tray.tooltip.is_visible() {
-                            self.show_tooltip_for_monitor_item(hmonitor_raw, tk);
-                        } else if !coord.is_invalid() {
+                match self.tooltip_hover.on_hover_changed(tray_kind, blocked) {
+                    TooltipHoverAction::None => {}
+                    TooltipHoverAction::HideAndCancel => {
+                        self.cancel_tooltip();
+                    }
+                    TooltipHoverAction::ShowImmediate((hmon, tk)) => {
+                        unsafe {
+                            let _ = KillTimer(Some(coord), TIMER_TRAY_TOOLTIP);
+                        }
+                        self.show_tooltip_for_monitor_item(hmon, tk);
+                    }
+                    TooltipHoverAction::ArmTimer(_) => {
+                        if !coord.is_invalid() {
                             unsafe {
                                 let _ = SetTimer(
                                     Some(coord),
@@ -3885,9 +4362,6 @@ impl TaskbarManager {
                                 );
                             }
                         }
-                    }
-                    None => {
-                        self.cancel_tooltip();
                     }
                 }
                 None
@@ -3915,15 +4389,26 @@ impl TaskbarManager {
                     if changed {
                         self.push_tray_snapshot();
                     }
-                    // Immediately show/refresh percentage tooltip while scrolling volume.
-                    self.pending_tooltip = Some((hmonitor_raw, TrayItemKind::Volume));
-                    if !coord.is_invalid() {
-                        unsafe {
-                            let _ = KillTimer(Some(coord), TIMER_TRAY_TOOLTIP);
+                    if is_tooltip_blocked(self.current_tooltip_block_context()) {
+                        self.cancel_tooltip();
+                    } else {
+                        // Immediately show/refresh percentage tooltip while scrolling volume.
+                        let _ = self
+                            .tooltip_hover
+                            .on_hover_changed(Some((hmonitor_raw, TrayItemKind::Volume)), false);
+                        if !coord.is_invalid() {
+                            unsafe {
+                                let _ = KillTimer(Some(coord), TIMER_TRAY_TOOLTIP);
+                            }
                         }
+                        self.show_tooltip_for_monitor_item(hmonitor_raw, TrayItemKind::Volume);
                     }
-                    self.show_tooltip_for_monitor_item(hmonitor_raw, TrayItemKind::Volume);
                 }
+                None
+            }
+            SegmentUiEvent::RightButtonDown { .. } => {
+                let _ = self.tooltip_hover.on_mouse_button_down();
+                self.cancel_tooltip();
                 None
             }
             SegmentUiEvent::LeftButtonDown {
@@ -3932,7 +4417,13 @@ impl TaskbarManager {
                 item_index,
             } => {
                 self.cancel_pending_overlay_switch();
+                let _ = self.tooltip_hover.on_mouse_button_down();
                 self.cancel_tooltip();
+                let Some(item_index) = item_index else {
+                    self.overflow_was_open_on_press = false;
+                    self.overlay_on_press = None;
+                    return None;
+                };
                 let trigger = match kind {
                     SegmentKind::Center => self
                         .monitors
@@ -4149,15 +4640,10 @@ impl TaskbarManager {
                                 self.set_right_segments_click_through(false);
                                 if !self.overflow_context_menu_active
                                     && !self.native_overflow_lowering_active
+                                    && self.pinned_menu_session.is_none()
                                 {
                                     for tb in &self.monitors {
-                                        if matches!(
-                                            tb.shyness.state(),
-                                            ShynessState::Visible | ShynessState::Showing
-                                        ) && !tb.shyness.is_occluded()
-                                        {
-                                            tb.assert_topmost();
-                                        }
+                                        tb.assert_topmost();
                                     }
                                 }
                             }
@@ -4805,11 +5291,17 @@ impl TaskbarManager {
     }
 
     pub fn assert_topmost(&self) {
-        if self.overflow_context_menu_active || self.native_overflow_lowering_active {
-            return;
-        }
+        let right_yielding = self.overflow_context_menu_active
+            || self.native_overflow_lowering_active
+            || self.pinned_menu_session.is_some();
         for tb in &self.monitors {
-            tb.assert_topmost();
+            if matches!(tb.shyness.state(), ShynessState::Hidden | ShynessState::Peeking) {
+                tb.trigger.assert_topmost_if_active();
+            } else if right_yielding {
+                tb.self_heal_visible_segments_topmost(true);
+            } else {
+                tb.assert_topmost();
+            }
         }
     }
 }
@@ -5235,5 +5727,89 @@ mod tests {
             false
         ));
         assert_eq!(displayed, rus);
+    }
+
+    #[test]
+    fn tray_menu_zorder_policy_never_lowers_left_or_center_and_self_heal_rules() {
+        let normal = compute_segment_zorder_policy(false);
+        assert!(normal.left_topmost);
+        assert!(normal.center_topmost);
+        assert!(normal.right_topmost);
+
+        let yielding = compute_segment_zorder_policy(true);
+        assert!(yielding.left_topmost);
+        assert!(yielding.center_topmost);
+        assert!(!yielding.right_topmost);
+
+        // Self-healing runs only for Visible/Showing segments that are NOT yielding Z-order
+        // and when neither AuraBarPopupMenuWindow nor a Win32 #32768 menu is open.
+        assert!(should_self_heal_segment_topmost(
+            ShynessState::Visible,
+            false,
+            false,
+            false
+        ));
+        assert!(should_self_heal_segment_topmost(
+            ShynessState::Showing,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_self_heal_segment_topmost(
+            ShynessState::Hidden,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_self_heal_segment_topmost(
+            ShynessState::Peeking,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_self_heal_segment_topmost(
+            ShynessState::Hiding,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_self_heal_segment_topmost(
+            ShynessState::Visible,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_self_heal_segment_topmost(
+            ShynessState::Visible,
+            false,
+            true,
+            false
+        ));
+        assert!(!should_self_heal_segment_topmost(
+            ShynessState::Visible,
+            false,
+            false,
+            true
+        ));
+
+        // Atomic pinned RMB exit sequence order.
+        assert_eq!(
+            PINNED_RMB_EXIT_SEQUENCE,
+            [
+                PinnedRmbExitStep::ClearRightClickThrough,
+                PinnedRmbExitStep::RestoreMonitorSegmentsTopmost,
+                PinnedRmbExitStep::ReleaseShynessLockAndReevaluate,
+            ]
+        );
+    }
+
+    #[test]
+    fn input_switcher_overlay_has_no_trigger_button() {
+        let sw = ActiveShellOverlay::InputSwitcher { hmonitor_raw: 1 };
+        assert_eq!(overlay_to_trigger(sw), None);
+        assert_eq!(overlay_to_system_button(sw), None);
+        assert_eq!(sw.kind(), Some(ShellOverlayKind::InputSwitcher));
+        assert!(sw.applies_to_monitor(1));
+        assert!(!sw.applies_to_monitor(2));
     }
 }

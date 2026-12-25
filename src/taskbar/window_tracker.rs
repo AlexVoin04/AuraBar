@@ -56,6 +56,8 @@ const IGNORED_TASKBAR_CLASSES: &[&str] = &[
     "NotifyIconOverflowWindow",
     "Windows.UI.Core.CoreWindow",
     "Shell_InputSwitchTopLevelWindow",
+    "InputSwitchWindow",
+    "Shell_InputSwitchDismissOverlayWindow",
     "MultitaskingViewFrame",
     "XamlExplorerHostIslandWindow",
     "TaskListThumbnailWnd",
@@ -789,6 +791,14 @@ impl WindowTracker {
                 }
                 EVENT_OBJECT_LOCATIONCHANGE => {
                     delta.needs_occlusion_check = true;
+                    if ev.hwnd_raw != 0
+                        && crate::shyness::occlusion::is_input_switcher_class(&window_class_name(
+                            HWND(ev.hwnd_raw as *mut _),
+                        ))
+                    {
+                        all_location_only = false;
+                        delta.show_or_hide_changed = true;
+                    }
                     if let Some(prev) = self.by_hwnd.get(&ev.hwnd_raw) {
                         let hwnd = HWND(ev.hwnd_raw as *mut _);
                         if !prev.is_minimized && unsafe { IsWindowVisible(hwnd).as_bool() } {

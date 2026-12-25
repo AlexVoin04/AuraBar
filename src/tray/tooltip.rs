@@ -23,6 +23,9 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HBRUSH, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, IsWindowVisible,
     RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
@@ -47,6 +50,144 @@ const LINE_HEIGHT_DIP: f32 = 17.0;
 const MAX_WIDTH_DIP: f32 = 360.0;
 const GAP_ABOVE_BAR_DIP: f32 = 8.0;
 const MONITOR_MARGIN_DIP: f32 = 6.0;
+
+/// Inputs deciding whether `AuraBarTooltipWindow` timer scheduling, display, or movement must be
+/// strictly suppressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TooltipBlockContext {
+    pub overflow_context_menu_active: bool,
+    pub pinned_menu_session_active: bool,
+    pub popup_menu_open: bool,
+    pub overflow_grid_open: bool,
+    pub left_button_down: bool,
+    pub right_button_down: bool,
+}
+
+/// Pure predicate returning `true` when any context menu, popup, or mouse button press forbids
+/// arming, showing, or repositioning tooltips.
+pub fn is_tooltip_blocked(ctx: TooltipBlockContext) -> bool {
+    ctx.overflow_context_menu_active
+        || ctx.pinned_menu_session_active
+        || ctx.popup_menu_open
+        || ctx.overflow_grid_open
+        || ctx.left_button_down
+        || ctx.right_button_down
+}
+
+/// Returns `(left_down, right_down)` checking both synchronous thread key state (`GetKeyState`)
+/// and physical asynchronous button state (`GetAsyncKeyState`).
+pub fn is_mouse_button_down() -> (bool, bool) {
+    unsafe {
+        let left = GetKeyState(VK_LBUTTON.0 as i32) < 0
+            || (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+        let right = GetKeyState(VK_RBUTTON.0 as i32) < 0
+            || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
+        (left, right)
+    }
+}
+
+/// Pure transition output for [`TooltipHoverState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TooltipHoverAction<T> {
+    None,
+    HideAndCancel,
+    ArmTimer(T),
+    ShowImmediate(T),
+}
+
+/// Pure, Win32-free tracker coordinating hovered tooltip item identity, timer arming,
+/// suppression while menus/buttons are active, and clean resets after menu dismissal.
+#[derive(Debug, Clone)]
+pub struct TooltipHoverState<T> {
+    last_hovered: Option<T>,
+    timer_armed: bool,
+    visible: bool,
+}
+
+impl<T> Default for TooltipHoverState<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Copy + PartialEq> TooltipHoverState<T> {
+    pub fn last_hovered(&self) -> Option<T> {
+        self.last_hovered
+    }
+
+    pub fn is_timer_armed(&self) -> bool {
+        self.timer_armed
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+    }
+
+    pub fn on_hover_changed(&mut self, item: Option<T>, blocked: bool) -> TooltipHoverAction<T> {
+        if blocked {
+            return self.on_hide();
+        }
+        match item {
+            None => self.on_hide(),
+            Some(target) => {
+                if self.last_hovered == Some(target) && (self.timer_armed || self.visible) {
+                    return TooltipHoverAction::None;
+                }
+                self.last_hovered = Some(target);
+                if self.visible {
+                    self.timer_armed = false;
+                    TooltipHoverAction::ShowImmediate(target)
+                } else {
+                    self.timer_armed = true;
+                    TooltipHoverAction::ArmTimer(target)
+                }
+            }
+        }
+    }
+
+    pub fn on_mouse_button_down(&mut self) -> TooltipHoverAction<T> {
+        self.on_hide()
+    }
+
+    pub fn on_timer_fired(&mut self, blocked: bool) -> TooltipHoverAction<T> {
+        self.timer_armed = false;
+        if blocked {
+            return self.on_hide();
+        }
+        match self.last_hovered {
+            Some(target) => {
+                self.visible = true;
+                TooltipHoverAction::ShowImmediate(target)
+            }
+            None => TooltipHoverAction::HideAndCancel,
+        }
+    }
+
+    pub fn reset_after_menu_close(&mut self) -> TooltipHoverAction<T> {
+        self.on_hide()
+    }
+
+    pub fn on_hide(&mut self) -> TooltipHoverAction<T> {
+        self.last_hovered = None;
+        self.timer_armed = false;
+        self.visible = false;
+        TooltipHoverAction::HideAndCancel
+    }
+}
+
+impl<T> TooltipHoverState<T> {
+    pub const fn new() -> Self {
+        Self {
+            last_hovered: None,
+            timer_armed: false,
+            visible: false,
+        }
+    }
+}
 
 fn ensure_tooltip_class_registered() {
     REGISTER_TOOLTIP_CLASS.call_once(|| unsafe {
@@ -324,6 +465,7 @@ pub struct FluentTooltip {
     render_ctx: Rc<RenderContext>,
     hwnd: Option<HWND>,
     visible: bool,
+    last_text: Option<String>,
 }
 
 impl FluentTooltip {
@@ -332,11 +474,21 @@ impl FluentTooltip {
             render_ctx,
             hwnd: None,
             visible: false,
+            last_text: None,
         }
     }
 
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    pub fn last_text(&self) -> Option<&str> {
+        self.last_text.as_deref()
+    }
+
+    pub fn reset_hover_state(&mut self) {
+        self.last_text = None;
+        self.hide();
     }
 
     fn ensure_window(&mut self, appearance: &AppearanceConfig) -> Option<HWND> {
@@ -402,7 +554,12 @@ impl FluentTooltip {
         appearance: &AppearanceConfig,
     ) {
         if text.trim().is_empty() {
-            self.hide();
+            self.reset_hover_state();
+            return;
+        }
+        let (left_down, right_down) = is_mouse_button_down();
+        if left_down || right_down {
+            self.reset_hover_state();
             return;
         }
         let Some(hwnd) = self.ensure_window(appearance) else {
@@ -459,6 +616,7 @@ impl FluentTooltip {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         self.visible = true;
+        self.last_text = Some(text.to_string());
     }
 
     pub fn hide(&mut self) {
@@ -511,5 +669,97 @@ mod tests {
         let (w2, h2) = estimate_tooltip_size_dip("Вторник, 22 декабря 2026 г.\nВторник");
         assert!(w1 >= 52.0 && w2 > w1);
         assert!(h2 > h1);
+    }
+
+    #[test]
+    fn tooltip_blocked_by_any_menu_or_mouse_button_down() {
+        let clear = TooltipBlockContext::default();
+        assert!(!is_tooltip_blocked(clear));
+
+        assert!(is_tooltip_blocked(TooltipBlockContext {
+            overflow_context_menu_active: true,
+            ..clear
+        }));
+        assert!(is_tooltip_blocked(TooltipBlockContext {
+            pinned_menu_session_active: true,
+            ..clear
+        }));
+        assert!(is_tooltip_blocked(TooltipBlockContext {
+            popup_menu_open: true,
+            ..clear
+        }));
+        assert!(is_tooltip_blocked(TooltipBlockContext {
+            overflow_grid_open: true,
+            ..clear
+        }));
+        assert!(is_tooltip_blocked(TooltipBlockContext {
+            left_button_down: true,
+            ..clear
+        }));
+        assert!(is_tooltip_blocked(TooltipBlockContext {
+            right_button_down: true,
+            ..clear
+        }));
+    }
+
+    #[test]
+    fn tooltip_hover_state_cancels_on_rmb_blocks_movement_and_resets_after_menu() {
+        let mut st = TooltipHoverState::<u32>::new();
+
+        // Hover icon 1 -> arms timer.
+        assert_eq!(
+            st.on_hover_changed(Some(1), false),
+            TooltipHoverAction::ArmTimer(1)
+        );
+        assert!(st.is_timer_armed());
+        assert_eq!(st.last_hovered(), Some(1));
+
+        // Duplicate hover on icon 1 while timer is armed is a no-op.
+        assert_eq!(st.on_hover_changed(Some(1), false), TooltipHoverAction::None);
+
+        // Timer fires -> shows tooltip for icon 1.
+        assert_eq!(
+            st.on_timer_fired(false),
+            TooltipHoverAction::ShowImmediate(1)
+        );
+        assert!(st.is_visible());
+        assert!(!st.is_timer_armed());
+
+        // WM_RBUTTONDOWN immediately cancels and hides tooltip.
+        assert_eq!(
+            st.on_mouse_button_down(),
+            TooltipHoverAction::HideAndCancel
+        );
+        assert!(!st.is_visible());
+        assert!(!st.is_timer_armed());
+        assert_eq!(st.last_hovered(), None);
+
+        // Moving across icons while blocked (RMB held or context menu open) never arms or moves.
+        assert_eq!(
+            st.on_hover_changed(Some(2), true),
+            TooltipHoverAction::HideAndCancel
+        );
+        assert_eq!(st.last_hovered(), None);
+        assert!(!st.is_timer_armed());
+        assert!(!st.is_visible());
+
+        // Timer firing while blocked suppresses tooltip display.
+        assert_eq!(
+            st.on_timer_fired(true),
+            TooltipHoverAction::HideAndCancel
+        );
+        assert!(!st.is_visible());
+
+        // Closing menu resets internal hover state so re-hovering icon 1 arms cleanly first try.
+        assert_eq!(
+            st.reset_after_menu_close(),
+            TooltipHoverAction::HideAndCancel
+        );
+        assert_eq!(st.last_hovered(), None);
+        assert_eq!(
+            st.on_hover_changed(Some(1), false),
+            TooltipHoverAction::ArmTimer(1)
+        );
+        assert!(st.is_timer_armed());
     }
 }
