@@ -90,6 +90,10 @@ pub const WM_APP_WORK_AREA_VERIFY: u32 = WM_APP + 9;
 /// when an external menu opens or closes after RMB on a pinned icon.
 pub const WM_APP_PINNED_MENU_EVENT: u32 = WM_APP + 10;
 
+/// One-shot post-loop-start message triggering the initial `TaskbarCreated` broadcast
+/// outside any `RefCell` borrow when `TrayIconHost` is active.
+pub const WM_APP_TRAY_HOST_INIT: u32 = WM_APP + 11;
+
 /// `WM_APP_TRAY_EVENT` payload: default endpoint volume level or mute state changed.
 pub const TRAY_EVENT_VOLUME_CHANGED: usize = 1;
 
@@ -99,8 +103,14 @@ pub const TRAY_EVENT_AUDIO_DEVICE_CHANGED: usize = 2;
 /// `WM_APP_TRAY_EVENT` payload: network connectivity changed via `INetworkListManagerEvents`.
 pub const TRAY_EVENT_NETWORK_CHANGED: usize = 3;
 
-/// `WM_APP_TRAY_EVENT` payload: pinned tray icons in `Shell_TrayWnd` or `NotifyIconSettings` changed.
+/// `WM_APP_TRAY_EVENT` payload: pinned tray icons in `Shell_TrayWnd` (UIA backend) changed.
 pub const TRAY_EVENT_PINNED_CHANGED: usize = 4;
+
+/// `WM_APP_TRAY_EVENT` payload: native `TrayIconHost` received `WM_COPYDATA` icon updates.
+pub const TRAY_EVENT_HOST_CHANGED: usize = 5;
+
+/// `WM_APP_TRAY_EVENT` payload: `HKCU\Control Panel\NotifyIconSettings` registry changed.
+pub const TRAY_EVENT_NOTIFY_SETTINGS_CHANGED: usize = 6;
 
 /// Extra info tag attached to AuraBar's synthetic `SendInput` mouse events so own windows
 /// can recognize and ignore self-injected clicks via `GetMessageExtraInfo()`.

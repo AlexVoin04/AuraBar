@@ -3,12 +3,14 @@
 //! - `volume`: event-driven CoreAudio endpoint volume & mute controller
 //! - `network`: event-driven `INetworkListManager` + `IpHelper` / `wlanapi` status
 //! - `layout_lang`: foreground-aware keyboard layout indicator and switcher
-//! - `overflow`: hybrid UIA bridge to Windows 11 hidden tray icons (`^`)
+//! - `host`: native user-space `Shell_TrayWnd` proxy (`WM_COPYDATA` + direct `PostMessageW`)
+//! - `overflow`: hybrid UIA bridge to Windows 11 hidden tray icons (`^`) (temporary fallback)
 //! - `overflow_popup`: compact Fluent Direct2D + DWM Acrylic icon grid for hidden tray icons
 //! - `items`: pure DIP layout and hit-testing
 //! - `tooltip`: dark Fluent Direct2D + DWM Acrylic tooltip
 
 pub mod clock;
+pub mod host;
 pub mod items;
 pub mod layout_lang;
 pub mod network;
@@ -22,11 +24,12 @@ use std::rc::Rc;
 
 use windows::Win32::Foundation::HWND;
 
-use crate::config::AppearanceConfig;
+use crate::config::{AppearanceConfig, TrayBackend};
 use crate::render::icons::{IconCache, IconImage};
 use crate::render::RenderContext;
 use crate::shyness::occlusion::ActiveShellOverlay;
 use crate::tray::clock::{clock_timer_interval_ms, read_local_clock, ClockState};
+use crate::tray::host::{HostedTrayIcon, TrayIconHost, TrayIconKey};
 use crate::tray::items::{PinnedTrayVisual, TrayItemKind, TrayVisualSnapshot};
 use crate::tray::layout_lang::{query_keyboard_layout, KeyboardLayoutState};
 use crate::tray::network::NetworkMonitor;
@@ -36,14 +39,17 @@ use crate::tray::tooltip::FluentTooltip;
 use crate::tray::volume::VolumeController;
 use crate::win32::monitor::RectPx;
 
-/// Coordinates all Stage 3 system tray data providers, UIA overflow bridge, pinned tray icons,
-/// and Fluent tooltip.
+/// Coordinates all Stage 3 system tray data providers, native `TrayIconHost` (default) or
+/// UIA overflow bridge (fallback), pinned tray icons, and Fluent tooltip.
 pub struct TrayService {
     pub clock: ClockState,
     pub next_clock_interval_ms: u32,
     pub volume: VolumeController,
     pub network: NetworkMonitor,
     pub layout_lang: KeyboardLayoutState,
+    pub host: Option<TrayIconHost>,
+    pub host_pinned_keys: Vec<TrayIconKey>,
+    pub host_overflow_keys: Vec<TrayIconKey>,
     pub overflow: OverflowTrayBridge,
     pub pinned_visuals: Vec<PinnedTrayVisual>,
     _pinned_watcher: Option<NotifyIconSettingsWatcher>,
@@ -54,6 +60,7 @@ impl TrayService {
     pub fn new(
         coordinator_hwnd: HWND,
         render_ctx: Rc<RenderContext>,
+        backend: TrayBackend,
         clock_show_seconds: bool,
         last_fg_hwnd_raw: isize,
     ) -> Self {
@@ -63,6 +70,19 @@ impl TrayService {
         let network = NetworkMonitor::new(coordinator_hwnd);
         let layout_lang = query_keyboard_layout(last_fg_hwnd_raw);
         let pinned_watcher = NotifyIconSettingsWatcher::start(coordinator_hwnd);
+        let host = match backend {
+            TrayBackend::Host => match TrayIconHost::new(coordinator_hwnd, Rc::clone(&render_ctx)) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to initialize TrayIconHost; falling back to UIA tray backend"
+                    );
+                    None
+                }
+            },
+            TrayBackend::Uia => None,
+        };
 
         Self {
             clock,
@@ -70,11 +90,96 @@ impl TrayService {
             volume,
             network,
             layout_lang,
+            host,
+            host_pinned_keys: Vec::new(),
+            host_overflow_keys: Vec::new(),
             overflow: OverflowTrayBridge::new(),
             pinned_visuals: Vec::new(),
             _pinned_watcher: pinned_watcher,
             tooltip: FluentTooltip::new(render_ctx),
         }
+    }
+
+    /// Switches between `TrayBackend::Host` and `TrayBackend::Uia` during config hot-reload.
+    /// Returns `Some(taskbar_created_msg)` when a new `TrayIconHost` was created and needs a
+    /// one-shot `TaskbarCreated` broadcast outside any `RefCell` borrow.
+    pub fn set_backend(
+        &mut self,
+        coordinator_hwnd: HWND,
+        render_ctx: Rc<RenderContext>,
+        backend: TrayBackend,
+    ) -> Option<u32> {
+        match backend {
+            TrayBackend::Host => {
+                if self.host.is_some() {
+                    return None;
+                }
+                match TrayIconHost::new(coordinator_hwnd, render_ctx) {
+                    Ok(h) => {
+                        let msg = h.taskbar_created_msg();
+                        self.host = Some(h);
+                        self.host_pinned_keys.clear();
+                        self.host_overflow_keys.clear();
+                        self.pinned_visuals.clear();
+                        Some(msg)
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Failed to initialize TrayIconHost during hot-reload; keeping UIA fallback"
+                        );
+                        None
+                    }
+                }
+            }
+            TrayBackend::Uia => {
+                if self.host.take().is_some() {
+                    self.host_pinned_keys.clear();
+                    self.host_overflow_keys.clear();
+                    self.pinned_visuals.clear();
+                }
+                None
+            }
+        }
+    }
+
+    /// Resolves `TrayIconHost` pinned icons into cached `PinnedTrayVisual` entries, returning
+    /// `(changed, count_changed)`.
+    pub fn sync_pinned_visuals_from_host(
+        &mut self,
+        icons: &[HostedTrayIcon],
+        render_ctx: &RenderContext,
+        icon_cache: &mut IconCache,
+    ) -> (bool, bool) {
+        let wic = &render_ctx.wic_factory;
+        let mut next = Vec::with_capacity(icons.len());
+        let mut next_keys = Vec::with_capacity(icons.len());
+        for icon in icons {
+            next_keys.push(icon.key);
+            let (resolved_img, icon_ver) = if let Some(img) = icon.icon.as_ref() {
+                (Some(Rc::clone(img)), icon.icon_version.max(1))
+            } else if let Some(path) = icon.exe_path.as_deref() {
+                match icon_cache.resolve_exe_icon(wic, path) {
+                    Some(ci) => (Some(ci.image), ci.version),
+                    None => (None, 0),
+                }
+            } else {
+                (None, 0)
+            };
+            next.push(PinnedTrayVisual {
+                key: icon.cache_key(),
+                label: icon.display_name().to_string(),
+                icon: resolved_img,
+                icon_version: icon_ver,
+            });
+        }
+        let count_changed = next.len() != self.pinned_visuals.len();
+        let changed = next != self.pinned_visuals || next_keys != self.host_pinned_keys;
+        self.host_pinned_keys = next_keys;
+        if changed {
+            self.pinned_visuals = next;
+        }
+        (changed, count_changed)
     }
 
     /// Resolves `self.overflow.pinned_entries()` into cached `PinnedTrayVisual` entries via

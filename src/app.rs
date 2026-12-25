@@ -30,11 +30,14 @@ use crate::taskbar::{
     TIMER_OCCLUSION_DEBOUNCE, TIMER_OVERFLOW_DONOR_CLEANUP, TIMER_OVERFLOW_MENU_GUARD,
     TIMER_OVERFLOW_RMB_STAGE, TIMER_OVERFLOW_VERIFY, TIMER_OVERFLOW_WAKE_GUARD,
     TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_PINNED_MENU_WATCHDOG, TIMER_PINNED_TRAY_DEBOUNCE,
-    TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_TOOLTIP,
+    TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_HOST_REBROADCAST, TIMER_TRAY_TOOLTIP,
+    TRAY_HOST_REBROADCAST_DELAY_MS,
 };
+use crate::tray::host::TrayClickKind;
 use crate::win32::app_visibility::AppVisibilityMonitor;
 use crate::win32::failsafe::{
-    any_monitor_work_area_needs_release, clear_coordinator_hwnd, is_applying_work_area,
+    any_monitor_work_area_needs_release, broadcast_taskbar_created, clear_coordinator_hwnd,
+    is_applying_work_area, is_self_taskbar_created_broadcast,
     is_temporary_tray_menu_work_area_active, is_work_area_release_active,
     register_emergency_hotkey, rehide_native_taskbar_if_active, restore_native_taskbar_emergency,
     set_coordinator_hwnd, should_allow_full_work_area_reapply,
@@ -44,7 +47,7 @@ use crate::win32::failsafe::{
 use crate::win32::{
     TRAY_EVENT_PINNED_CHANGED, WM_APP_CONFIG_RELOADED, WM_APP_DPI_CHANGED, WM_APP_EMERGENCY_EXIT,
     WM_APP_LAUNCHER_VISIBILITY, WM_APP_PINNED_MENU_EVENT, WM_APP_SEGMENT_EVENT, WM_APP_TRAY_EVENT,
-    WM_APP_TRIGGER_EVENT, WM_APP_WIN_EVENT, WM_APP_WORK_AREA_VERIFY,
+    WM_APP_TRAY_HOST_INIT, WM_APP_TRIGGER_EVENT, WM_APP_WIN_EVENT, WM_APP_WORK_AREA_VERIFY,
 };
 
 const COORDINATOR_CLASS_NAME: PCWSTR = w!("AuraBarCoordinatorWindow");
@@ -155,6 +158,7 @@ impl AppCoordinator {
         taskbar_manager.sync_windows(window_tracker.windows());
         taskbar_manager.evaluate_occlusions();
 
+        let should_init_tray_host = taskbar_manager.has_tray_host();
         let arm_startup_work_area_verify = is_work_area_release_active();
         let state = Box::new(RefCell::new(CoordinatorState {
             config_path: config_path.clone(),
@@ -190,6 +194,11 @@ impl AppCoordinator {
         }
 
         let watcher = ConfigWatcher::start(&config_path, hwnd);
+        if should_init_tray_host {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_TRAY_HOST_INIT, WPARAM(0), LPARAM(0));
+            }
+        }
 
         Ok(Self { hwnd, watcher })
     }
@@ -229,6 +238,7 @@ impl Drop for AppCoordinator {
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_MENU_GUARD);
             let _ = KillTimer(Some(self.hwnd), TIMER_PINNED_TRAY_DEBOUNCE);
             let _ = KillTimer(Some(self.hwnd), TIMER_PINNED_MENU_WATCHDOG);
+            let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_HOST_REBROADCAST);
             let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_REAPPLY);
             let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_VERIFY);
             if IsWindow(Some(self.hwnd)).as_bool() {
@@ -306,14 +316,68 @@ unsafe fn present_popup_outside_borrow(
         PendingPopup::OverflowGrid(g) => show_overflow_grid_popup(g, |action| {
             if let Ok(mut state) = cell.try_borrow_mut() {
                 match action {
+                    OverflowGridAction::LeftClick {
+                        index,
+                        cursor_x,
+                        cursor_y,
+                        tile_rect,
+                    } => {
+                        let st = &mut *state;
+                        st.taskbar_manager.dispatch_host_overflow_click(
+                            index,
+                            TrayClickKind::Left,
+                            cursor_x,
+                            cursor_y,
+                            tile_rect,
+                            st.window_tracker.windows(),
+                        );
+                    }
+                    OverflowGridAction::DoubleLeftClick {
+                        index,
+                        cursor_x,
+                        cursor_y,
+                        tile_rect,
+                    } => {
+                        let st = &mut *state;
+                        st.taskbar_manager.dispatch_host_overflow_click(
+                            index,
+                            TrayClickKind::DoubleLeft,
+                            cursor_x,
+                            cursor_y,
+                            tile_rect,
+                            st.window_tracker.windows(),
+                        );
+                    }
+                    OverflowGridAction::MiddleClick {
+                        index,
+                        cursor_x,
+                        cursor_y,
+                        tile_rect,
+                    } => {
+                        let st = &mut *state;
+                        st.taskbar_manager.dispatch_host_overflow_click(
+                            index,
+                            TrayClickKind::Middle,
+                            cursor_x,
+                            cursor_y,
+                            tile_rect,
+                            st.window_tracker.windows(),
+                        );
+                    }
                     OverflowGridAction::RightClick {
                         index,
                         cursor_x,
                         cursor_y,
+                        tile_rect,
                     } => {
-                        state
-                            .taskbar_manager
-                            .begin_overflow_right_click(index, cursor_x, cursor_y);
+                        let st = &mut *state;
+                        st.taskbar_manager.begin_overflow_right_click(
+                            index,
+                            cursor_x,
+                            cursor_y,
+                            Some(tile_rect),
+                            st.window_tracker.windows(),
+                        );
                     }
                     OverflowGridAction::AbortPendingRmb => {
                         state.taskbar_manager.finish_overflow_donor_cleanup();
@@ -336,6 +400,7 @@ unsafe fn present_popup_outside_borrow(
     if let Ok(mut state) = cell.try_borrow_mut() {
         state.popup_menu_open = false;
         if is_overflow {
+            state.taskbar_manager.clear_host_overflow_tile_rects();
             state
                 .taskbar_manager
                 .set_overflow_context_menu_active(false);
@@ -376,6 +441,9 @@ unsafe extern "system" fn coordinator_wnd_proc(
     if let Some(cell) = ptr.as_ref() {
         if let Ok(mut state) = cell.try_borrow_mut() {
             if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+                if is_self_taskbar_created_broadcast() {
+                    return LRESULT(0);
+                }
                 info!("Explorer restarted (TaskbarCreated) — re-hiding native taskbar, refreshing SPI_SETWORKAREA and IAppVisibility");
                 rehide_native_taskbar_if_active();
                 if is_work_area_release_active() {
@@ -387,8 +455,14 @@ unsafe extern "system" fn coordinator_wnd_proc(
                     );
                     state.work_area_reapply_armed = true;
                 }
-                state.taskbar_manager.reset_overflow_cache();
-                state.taskbar_manager.schedule_pinned_tray_resync();
+                if state.taskbar_manager.on_explorer_restarted() {
+                    let _ = SetTimer(
+                        Some(hwnd),
+                        TIMER_TRAY_HOST_REBROADCAST,
+                        TRAY_HOST_REBROADCAST_DELAY_MS,
+                        None,
+                    );
+                }
                 state.app_visibility = None;
                 state.app_visibility = match AppVisibilityMonitor::subscribe(hwnd) {
                     Ok(monitor) => Some(monitor),
@@ -499,15 +573,17 @@ unsafe extern "system" fn coordinator_wnd_proc(
             LRESULT(1)
         }
         WM_APP_CONFIG_RELOADED => {
-            if let Some(cell) = ptr.as_ref() {
+            let rebroadcast_msg = if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     match AuraConfig::load_or_create(&state.config_path) {
                         Ok(new_cfg) => {
                             info!(path = %state.config_path.display(), "Hot-reloaded AuraBar config");
                             let st = &mut *state;
-                            st.taskbar_manager
+                            let msg = st
+                                .taskbar_manager
                                 .apply_config(new_cfg, st.window_tracker.windows());
                             st.taskbar_manager.evaluate_occlusions();
+                            msg
                         }
                         Err(err) => {
                             warn!(
@@ -515,9 +591,17 @@ unsafe extern "system" fn coordinator_wnd_proc(
                                 error = %err,
                                 "Ignoring invalid config reload; keeping previous valid settings"
                             );
+                            None
                         }
                     }
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some(msg) = rebroadcast_msg {
+                broadcast_taskbar_created(msg);
             }
             LRESULT(0)
         }
@@ -541,13 +625,25 @@ unsafe extern "system" fn coordinator_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_TRAY_HOST_INIT => {
+            let msg = ptr
+                .as_ref()
+                .and_then(|cell| cell.try_borrow().ok())
+                .and_then(|state| state.taskbar_manager.tray_host_taskbar_created_msg());
+            if let Some(msg) = msg {
+                broadcast_taskbar_created(msg);
+            }
+            LRESULT(0)
+        }
         WM_APP_TRAY_EVENT => {
             if wparam.0 == TRAY_EVENT_PINNED_CHANGED {
                 WindowTracker::clear_pinned_tray_event_posted();
             }
             if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut state) = cell.try_borrow_mut() {
-                    state.taskbar_manager.handle_tray_event(wparam.0);
+                    let st = &mut *state;
+                    st.taskbar_manager
+                        .handle_tray_event(wparam.0, st.window_tracker.windows());
                 }
             }
             LRESULT(0)
@@ -626,8 +722,10 @@ unsafe extern "system" fn coordinator_wnd_proc(
                             state.work_area_reapply_armed = true;
                         }
                     }
-                    for destroyed in delta.destroyed_hwnds {
-                        state.taskbar_manager.invalidate_icon_hwnd(destroyed);
+                    {
+                        let st = &mut *state;
+                        st.taskbar_manager
+                            .on_windows_destroyed(&delta.destroyed_hwnds, st.window_tracker.windows());
                     }
                     if delta.windows_changed {
                         let st = &mut *state;
@@ -747,16 +845,18 @@ unsafe extern "system" fn coordinator_wnd_proc(
                     let pending_popup: Option<PendingPopup> = {
                         match cell.try_borrow_mut() {
                             Ok(mut state) => {
-                                let popup = state.taskbar_manager.handle_segment_event(ev);
-                                if state.popup_menu_open {
+                                let st = &mut *state;
+                                let popup = st
+                                    .taskbar_manager
+                                    .handle_segment_event(ev, st.window_tracker.windows());
+                                if st.popup_menu_open {
                                     None
                                 } else if let Some(p) = popup {
                                     let hmon = p.hmonitor_raw();
-                                    state.popup_menu_open = true;
-                                    state.taskbar_manager.set_monitor_lock(hmon, true);
+                                    st.popup_menu_open = true;
+                                    st.taskbar_manager.set_monitor_lock(hmon, true);
                                     if p.is_overflow() {
-                                        state
-                                            .taskbar_manager
+                                        st.taskbar_manager
                                             .set_fallback_overflow_active(hmon, true);
                                     }
                                     Some(p)
@@ -780,6 +880,17 @@ unsafe extern "system" fn coordinator_wnd_proc(
         WM_TIMER => {
             let timer_id = wparam.0;
             if let Some(cell) = ptr.as_ref() {
+                if timer_id == TIMER_TRAY_HOST_REBROADCAST {
+                    let _ = KillTimer(Some(hwnd), TIMER_TRAY_HOST_REBROADCAST);
+                    let msg = cell
+                        .try_borrow()
+                        .ok()
+                        .and_then(|state| state.taskbar_manager.tray_host_taskbar_created_msg());
+                    if let Some(msg) = msg {
+                        broadcast_taskbar_created(msg);
+                    }
+                    return LRESULT(0);
+                }
                 let pending_popup = {
                     if let Ok(mut state) = cell.try_borrow_mut() {
                         if timer_id == TIMER_OCCLUSION_DEBOUNCE {

@@ -51,7 +51,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumChildWindows, FindWindowExW, FindWindowW, GetAncestor, GetCursorPos,
+    DispatchMessageW, EnumChildWindows, FindWindowExW, GetAncestor, GetCursorPos,
     GetDlgCtrlID, GetForegroundWindow, GetLayeredWindowAttributes, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowRect, IsChild, IsWindow, IsWindowVisible,
     MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, SendMessageTimeoutW, SetCursorPos,
@@ -69,11 +69,12 @@ use crate::taskbar::jumplist::{expand_env_vars, read_exe_version_strings};
 use crate::tray::pinned::select_main_tray_items_for_overflow_grid;
 use crate::win32::dpi::dip_to_px;
 use crate::win32::failsafe::{
-    apply_overflow_donor_hit_test_rgn_fallback, force_show_tray_xaml_bridge_if_still_hidden,
-    is_taskbar_hidden, is_tray_xaml_bridge_visible, nudge_collapsed_shell_tray_for_bridge_wake,
-    prepare_overflow_donor_invisibly, restore_and_hide_overflow_donor,
-    restore_overflow_donor_visible_for_native, set_shell_tray_hit_testable,
-    sleep_shell_tray_after_overflow_wake, wake_shell_tray_invisibly, NativeTaskbarGuard,
+    apply_overflow_donor_hit_test_rgn_fallback, find_explorer_shell_tray_wnd,
+    force_show_tray_xaml_bridge_if_still_hidden, is_taskbar_hidden, is_tray_xaml_bridge_visible,
+    nudge_collapsed_shell_tray_for_bridge_wake, prepare_overflow_donor_invisibly,
+    restore_and_hide_overflow_donor, restore_overflow_donor_visible_for_native,
+    set_shell_tray_hit_testable, sleep_shell_tray_after_overflow_wake, wake_shell_tray_invisibly,
+    NativeTaskbarGuard,
 };
 use crate::win32::monitor::RectPx;
 use crate::win32::window_util::{
@@ -1369,6 +1370,7 @@ pub struct NotifyIconRegEntry {
     pub resolved_exe_path: String,
     pub initial_tooltip: String,
     pub icon_guid: Option<String>,
+    pub uid: Option<u32>,
     pub is_promoted: Option<bool>,
     pub publisher: Option<String>,
     pub icon_snapshot: Option<Vec<u8>>,
@@ -1694,6 +1696,7 @@ pub fn read_notify_icon_settings_registry() -> Vec<NotifyIconRegEntry> {
         let resolved_exe_path = expand_notify_icon_path(&executable_path);
         let initial_tooltip = reg_query_string(child.0, "InitialTooltip").unwrap_or_default();
         let icon_guid = reg_query_string(child.0, "IconGuid").map(|g| g.to_ascii_uppercase());
+        let uid = reg_query_dword(child.0, "UID");
         let is_promoted = reg_query_dword(child.0, "IsPromoted").map(|v| v != 0);
         let publisher = reg_query_string(child.0, "Publisher");
         let icon_snapshot = reg_query_binary(child.0, "IconSnapshot", MAX_ICON_SNAPSHOT_BYTES);
@@ -1704,6 +1707,7 @@ pub fn read_notify_icon_settings_registry() -> Vec<NotifyIconRegEntry> {
             resolved_exe_path,
             initial_tooltip,
             icon_guid,
+            uid,
             is_promoted,
             publisher,
             icon_snapshot,
@@ -2870,9 +2874,7 @@ pub fn probe_overflow_window_status() -> Option<OverflowWindowStatus> {
 
 /// Logs `Shell_TrayWnd` and overflow donor window visibility/cloaked/rect/ex_style states.
 pub fn log_tray_donor_states(phase: &str) {
-    let tray_opt = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
-        .ok()
-        .filter(|h| !h.is_invalid());
+    let tray_opt = find_explorer_shell_tray_wnd();
     if let Some(tray) = tray_opt {
         let st = read_window_status(tray);
         let ex = unsafe { GetWindowLongPtrW(tray, GWL_EXSTYLE) } as u32;
@@ -2929,9 +2931,7 @@ pub fn restore_all_overflow_donors_visible_for_native() {
 /// Hides any visible native `explorer.exe` tooltip windows (`tooltips_class32`) that may have
 /// appeared while hovering or clicking a hidden tray donor window.
 pub fn dismiss_explorer_tooltips() {
-    let explorer_pid = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
-        .ok()
-        .filter(|h| !h.is_invalid())
+    let explorer_pid = find_explorer_shell_tray_wnd()
         .map(window_process_id)
         .unwrap_or(0);
     if explorer_pid == 0 {
@@ -3695,9 +3695,7 @@ fn dump_tray_uia_report_ex(open_overflow: bool) -> String {
         reg_entries.len()
     );
 
-    let tray_hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
-        .ok()
-        .filter(|h| !h.is_invalid());
+    let tray_hwnd = find_explorer_shell_tray_wnd();
     let mut bridge = OverflowTrayBridge::new();
 
     let _probe_guard = if open_overflow {
@@ -3959,12 +3957,9 @@ impl OverflowTrayBridge {
     /// `Shell_TrayWnd` using a cached element fast path, targeted `FindFirst`, prioritized UIA
     /// scan, and Win32 `TrayNotifyWnd` fallback.
     pub fn try_invoke_native_chevron(&mut self) -> bool {
-        let tray_hwnd = match unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) } {
-            Ok(h) if !h.is_invalid() => h,
-            _ => {
-                debug!("Shell_TrayWnd not found for chevron invoke");
-                return false;
-            }
+        let Some(tray_hwnd) = find_explorer_shell_tray_wnd() else {
+            debug!("Shell_TrayWnd not found for chevron invoke");
+            return false;
         };
 
         let _probe = NativeTaskbarGuard::enter_native_tray_probe();
@@ -4581,7 +4576,7 @@ impl OverflowTrayBridge {
         let mut tray_toolbar_added = 0usize;
         let mut shell_tray_added = 0usize;
 
-        if let Ok(tray_hwnd) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) } {
+        if let Some(tray_hwnd) = find_explorer_shell_tray_wnd() {
             if !tray_hwnd.is_invalid() {
                 if let Ok(notify_hwnd) = unsafe {
                     FindWindowExW(Some(tray_hwnd), None, w!("TrayNotifyWnd"), PCWSTR::null())
@@ -5151,9 +5146,7 @@ impl OverflowTrayBridge {
             let _ = wake_shell_tray_invisibly();
             set_shell_tray_hit_testable(true);
 
-            let tray_hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
-                .ok()
-                .filter(|h| !h.is_invalid());
+            let tray_hwnd = find_explorer_shell_tray_wnd();
             if let Some(tray) = tray_hwnd {
                 let target_point =
                     self.resolve_main_tray_target_point(&entry, tray, entry.local_center);
@@ -5415,7 +5408,7 @@ impl OverflowTrayBridge {
         let tray_hwnd = if donor_hwnd_raw != 0 {
             Some(HWND(donor_hwnd_raw as *mut _))
         } else {
-            unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()
+            find_explorer_shell_tray_wnd()
         }
         .filter(|h| !h.is_invalid() && unsafe { IsWindow(Some(*h)).as_bool() });
 
@@ -5562,10 +5555,9 @@ impl OverflowTrayBridge {
         if entry.source == TrayIconSource::MainTray && is_taskbar_hidden() {
             let _probe = NativeTaskbarGuard::enter_native_tray_probe();
             let mut invoked = false;
-            if let (Some(uia), Ok(tray_hwnd)) = (
-                self.ensure_uia(),
-                unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) },
-            ) {
+            if let (Some(uia), Some(tray_hwnd)) =
+                (self.ensure_uia(), find_explorer_shell_tray_wnd())
+            {
                 if !tray_hwnd.is_invalid() {
                     if !unsafe { IsWindowVisible(tray_hwnd).as_bool() } {
                         let _ = wake_shell_tray_invisibly();
@@ -5600,10 +5592,9 @@ impl OverflowTrayBridge {
             return true;
         }
         if !entry.is_unnamed {
-            if let (Some(uia), Ok(tray_hwnd)) = (
-                self.ensure_uia(),
-                unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) },
-            ) {
+            if let (Some(uia), Some(tray_hwnd)) =
+                (self.ensure_uia(), find_explorer_shell_tray_wnd())
+            {
                 if !tray_hwnd.is_invalid() {
                     if let Some(el) =
                         find_target_icon_in_hwnd(&uia, tray_hwnd, &entry.name, &entry.automation_id)
@@ -5643,8 +5634,7 @@ impl OverflowTrayBridge {
         let _ = wake_shell_tray_invisibly();
         set_shell_tray_hit_testable(true);
 
-        let tray_hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
-            .ok()
+        let tray_hwnd = find_explorer_shell_tray_wnd()
             .filter(|h| !h.is_invalid() && unsafe { IsWindow(Some(*h)).as_bool() });
         let Some(tray) = tray_hwnd else {
             set_shell_tray_hit_testable(false);
@@ -5704,6 +5694,7 @@ mod tests {
             resolved_exe_path: exe.to_string(),
             initial_tooltip: tooltip.to_string(),
             icon_guid: guid.map(|s| s.to_ascii_uppercase()),
+            uid: None,
             is_promoted: None,
             publisher: None,
             icon_snapshot: snapshot,

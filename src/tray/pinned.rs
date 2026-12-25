@@ -4,7 +4,7 @@
 //! Strictly 0% CPU when idle:
 //! - `NotifyIconSettingsWatcher` blocks on `WaitForMultipleObjects(&[stop_event, reg_event])`
 //!   with `RegNotifyChangeKeyValue(..., fAsynchronous = true)` and posts
-//!   `WM_APP_TRAY_EVENT(TRAY_EVENT_PINNED_CHANGED)` to the coordinator UI thread.
+//!   `WM_APP_TRAY_EVENT(TRAY_EVENT_NOTIFY_SETTINGS_CHANGED)` to the coordinator UI thread.
 //! - `PinnedMenuMonitor` installs a scoped `SetWinEventHook` ONLY while an external context menu
 //!   launched via RMB on a pinned icon is active, and unhooks immediately on close.
 
@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::win32::{
-    to_wide_null, TRAY_EVENT_PINNED_CHANGED, WM_APP_PINNED_MENU_EVENT, WM_APP_TRAY_EVENT,
+    to_wide_null, TRAY_EVENT_NOTIFY_SETTINGS_CHANGED, WM_APP_PINNED_MENU_EVENT, WM_APP_TRAY_EVENT,
 };
 
 const NOTIFY_ICON_SETTINGS_SUBKEY: &str = "Control Panel\\NotifyIconSettings";
@@ -189,11 +189,11 @@ fn run_registry_watch_loop(send_stop: SendHandle, send_hwnd: SendHwnd) {
             PostMessageW(
                 Some(target_hwnd),
                 WM_APP_TRAY_EVENT,
-                WPARAM(TRAY_EVENT_PINNED_CHANGED),
+                WPARAM(TRAY_EVENT_NOTIFY_SETTINGS_CHANGED),
                 LPARAM(0),
             )
         } {
-            debug!(error = %err, "Failed to post WM_APP_TRAY_EVENT(TRAY_EVENT_PINNED_CHANGED)");
+            debug!(error = %err, "Failed to post WM_APP_TRAY_EVENT(TRAY_EVENT_NOTIFY_SETTINGS_CHANGED)");
             break;
         }
     }

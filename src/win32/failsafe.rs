@@ -25,15 +25,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
+    DestroyWindow, EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW,
     GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, PostThreadMessageW,
     SendNotifyMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
-    SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_MOUSEMOVE,
-    WM_QUIT, WM_SETTINGCHANGE, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
+    SystemParametersInfoW, GWL_EXSTYLE, HWND_BROADCAST, HWND_MESSAGE, HWND_TOPMOST,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SPIF_SENDCHANGE, SPI_SETWORKAREA,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_MOUSEMOVE, WM_QUIT, WM_SETTINGCHANGE, WS_EX_LAYERED,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
 };
 
 use crate::win32::monitor::RectPx;
@@ -476,6 +477,11 @@ impl SavedWorkAreaTable {
 static SAVED_TASKBARS: SavedTaskbarTable = SavedTaskbarTable::new();
 static SAVED_WORK_AREAS: SavedWorkAreaTable = SavedWorkAreaTable::new();
 static PRIMARY_TASKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
+static PROXY_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static PROXY_TRAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static PROXY_TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static SELF_TASKBAR_CREATED_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SELF_TASKBAR_CREATED_UNTIL_TICK: AtomicU64 = AtomicU64::new(0);
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static RELEASE_WORK_AREA: AtomicBool = AtomicBool::new(false);
 static APPLYING_WORK_AREA: AtomicBool = AtomicBool::new(false);
@@ -1049,27 +1055,149 @@ pub fn primary_taskbar_hwnd_raw() -> isize {
     PRIMARY_TASKBAR_HWND.load(Ordering::SeqCst)
 }
 
+/// Finds the real `explorer.exe` primary taskbar window (`Shell_TrayWnd`),
+/// strictly excluding any `Shell_TrayWnd` window owned by AuraBar's own PID.
+pub fn find_explorer_shell_tray_wnd() -> Option<HWND> {
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let mut prev: Option<HWND> = None;
+    for _ in 0..32 {
+        let hwnd = match unsafe { FindWindowExW(None, prev, w!("Shell_TrayWnd"), PCWSTR::null()) } {
+            Ok(h) if !h.is_invalid() => h,
+            _ => break,
+        };
+        prev = Some(hwnd);
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != 0 && pid != self_pid {
+            return Some(hwnd);
+        }
+    }
+    None
+}
+
+/// Registers AuraBar's proxy `Shell_TrayWnd` window for lock-free failsafe teardown.
+pub fn register_proxy_tray_hwnd(hwnd: HWND, taskbar_created_msg: u32) {
+    PROXY_TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    PROXY_TRAY_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+    PROXY_TASKBAR_CREATED_MSG.store(taskbar_created_msg, Ordering::SeqCst);
+}
+
+/// Unregisters AuraBar's proxy `Shell_TrayWnd` window once it has been destroyed normally.
+pub fn unregister_proxy_tray_hwnd() {
+    PROXY_TRAY_HWND.store(0, Ordering::SeqCst);
+    PROXY_TRAY_THREAD_ID.store(0, Ordering::SeqCst);
+}
+
+/// Returns `true` while AuraBar itself is broadcasting `TaskbarCreated` (or within the
+/// short 250ms echo window right after), preventing self-restart feedback loops.
+pub fn is_self_taskbar_created_broadcast() -> bool {
+    if SELF_TASKBAR_CREATED_ACTIVE.load(Ordering::SeqCst) {
+        return true;
+    }
+    let until = SELF_TASKBAR_CREATED_UNTIL_TICK.load(Ordering::SeqCst);
+    until != 0 && unsafe { GetTickCount64() } <= until
+}
+
+struct SelfTaskbarCreatedGuard;
+
+impl Drop for SelfTaskbarCreatedGuard {
+    fn drop(&mut self) {
+        let until = unsafe { GetTickCount64() }.saturating_add(250);
+        SELF_TASKBAR_CREATED_UNTIL_TICK.store(until, Ordering::SeqCst);
+        SELF_TASKBAR_CREATED_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Sends `TaskbarCreated` once to `HWND_BROADCAST` and to every foreign message-only window
+/// (`HWND_MESSAGE` children), returning the number of message-only windows notified.
+pub fn broadcast_taskbar_created(taskbar_created_msg: u32) -> usize {
+    if taskbar_created_msg == 0 {
+        return 0;
+    }
+    SELF_TASKBAR_CREATED_ACTIVE.store(true, Ordering::SeqCst);
+    let _guard = SelfTaskbarCreatedGuard;
+
+    let self_pid = unsafe { GetCurrentProcessId() };
+    unsafe {
+        let _ = SendNotifyMessageW(HWND_BROADCAST, taskbar_created_msg, WPARAM(0), LPARAM(0));
+    }
+
+    let mut notified = 0usize;
+    let mut prev: Option<HWND> = None;
+    for _ in 0..4096 {
+        let hwnd = match unsafe {
+            FindWindowExW(Some(HWND_MESSAGE), prev, PCWSTR::null(), PCWSTR::null())
+        } {
+            Ok(h) if !h.is_invalid() => h,
+            _ => break,
+        };
+        prev = Some(hwnd);
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != 0 && pid != self_pid {
+            let _ = unsafe {
+                SendNotifyMessageW(hwnd, taskbar_created_msg, WPARAM(0), LPARAM(0))
+            };
+            notified += 1;
+        }
+    }
+    notified
+}
+
+/// Destroys the registered proxy `Shell_TrayWnd` window (thread-safely) and returns `true`
+/// if one was registered. Safe to call from `Drop`, panic hooks, and console ctrl handlers.
+pub fn destroy_proxy_tray_hwnd_if_registered() -> bool {
+    let raw = PROXY_TRAY_HWND.swap(0, Ordering::SeqCst);
+    let owner_tid = PROXY_TRAY_THREAD_ID.swap(0, Ordering::SeqCst);
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut _);
+    if !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        let cur_tid = unsafe { GetCurrentThreadId() };
+        if owner_tid != 0 && cur_tid == owner_tid {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        } else {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    true
+}
+
 /// Allocation-free collection of `Shell_TrayWnd` (`is_primary = true`) and all
-/// `Shell_SecondaryTrayWnd` (`is_primary = false`) handles.
+/// `Shell_SecondaryTrayWnd` (`is_primary = false`) handles belonging to `explorer.exe`.
 fn collect_native_taskbars() -> ([(HWND, bool); MAX_TASKBAR_WINDOWS], usize) {
     let mut handles = [(HWND::default(), false); MAX_TASKBAR_WINDOWS];
     let mut count = 0usize;
+    let self_pid = unsafe { GetCurrentProcessId() };
+
+    if let Some(primary) = find_explorer_shell_tray_wnd() {
+        if count < MAX_TASKBAR_WINDOWS {
+            handles[count] = (primary, true);
+            count += 1;
+        }
+    }
 
     unsafe {
-        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
-            if !primary.is_invalid() && count < MAX_TASKBAR_WINDOWS {
-                handles[count] = (primary, true);
-                count += 1;
-            }
-        }
-
         let mut prev: Option<HWND> = None;
         while count < MAX_TASKBAR_WINDOWS {
             match FindWindowExW(None, prev, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) {
                 Ok(hwnd) if !hwnd.is_invalid() => {
-                    handles[count] = (hwnd, false);
-                    count += 1;
                     prev = Some(hwnd);
+                    let mut pid = 0u32;
+                    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid != 0 && pid != self_pid {
+                        handles[count] = (hwnd, false);
+                        count += 1;
+                    }
                 }
                 _ => break,
             }
@@ -1104,11 +1232,7 @@ fn collect_overflow_donor_windows() -> ([HWND; MAX_OVERFLOW_DONOR_WINDOWS], usiz
 }
 
 fn primary_taskbar_hwnd() -> Option<HWND> {
-    unsafe {
-        FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
-            .ok()
-            .filter(|h| !h.is_invalid())
-    }
+    find_explorer_shell_tray_wnd()
 }
 
 struct WorkAreaApplyGuard;
@@ -2106,6 +2230,16 @@ pub fn handle_native_taskbar_win_event(hwnd: HWND) -> bool {
         return false;
     }
     let hwnd_raw = hwnd.0 as isize;
+    if hwnd_raw == PROXY_TRAY_HWND.load(Ordering::SeqCst) {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        return false;
+    }
     let is_primary = if hwnd_raw == PRIMARY_TASKBAR_HWND.load(Ordering::SeqCst) {
         true
     } else if SAVED_TASKBARS.contains(hwnd_raw) {
@@ -3055,6 +3189,7 @@ fn restore_native_taskbars_inner(
 /// Idempotent, allocation-free emergency restoration safe to invoke from panic hooks,
 /// console signal handlers, `WM_QUERYENDSESSION`, `WM_ENDSESSION`, and `Drop`.
 pub fn restore_native_taskbar_emergency() {
+    let had_proxy = destroy_proxy_tray_hwnd_if_registered();
     NATIVE_TRAY_PROBE_DEPTH.store(0, Ordering::SeqCst);
     SHELL_TRAY_HIT_TEST_ACTIVE.store(false, Ordering::SeqCst);
     restore_and_hide_overflow_donor(None, true);
@@ -3079,6 +3214,10 @@ pub fn restore_native_taskbar_emergency() {
                 SHELL_TRAY_ORIG_HAS_RECT.store(false, Ordering::SeqCst);
             }
         }
+    }
+    if had_proxy {
+        let msg = PROXY_TASKBAR_CREATED_MSG.load(Ordering::SeqCst);
+        let _ = broadcast_taskbar_created(msg);
     }
 }
 
@@ -3143,7 +3282,12 @@ impl Drop for NativeTaskbarGuard {
             restore_native_taskbar_emergency();
             info!("Restored native Windows taskbars on exit");
         } else {
+            let had_proxy = destroy_proxy_tray_hwnd_if_registered();
             let _ = end_temporary_tray_menu_work_area();
+            if had_proxy {
+                let msg = PROXY_TASKBAR_CREATED_MSG.load(Ordering::SeqCst);
+                let _ = broadcast_taskbar_created(msg);
+            }
         }
     }
 }
