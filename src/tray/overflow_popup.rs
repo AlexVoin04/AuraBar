@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::rc::Rc;
 use std::sync::Once;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
 use windows::core::{w, PCWSTR};
@@ -102,6 +102,9 @@ pub const RBUTTON_RELEASE_POLL_MS: u32 = 15;
 pub const RBUTTON_RELEASE_TIMEOUT_MS: u64 = 1500;
 const SYNTHETIC_ESCAPE_IGNORE_MS: u64 = 150;
 pub const AWAITING_MENU_TIMEOUT_MS: u64 = 1200;
+/// Grace period after `ResumeGridOpen` ignoring late `WA_INACTIVE` messages caused by
+/// closing a context menu right before `SetForegroundWindow(grid_hwnd)` completes.
+pub const RESUME_GRID_IGNORE_INACTIVE_MS: u64 = 220;
 const MENU_OPEN_MIN_GRACE_MS: u64 = 200;
 const WM_APP_CTX_MENU_EVENT: u32 = WM_APP + 20;
 const WM_APP_OVERFLOW_GRID_UPDATE: u32 = WM_APP + 21;
@@ -150,12 +153,11 @@ pub enum MenuEndDecision {
     /// `cursor_in_menu`). NEVER send `VK_ESCAPE`; keep grid open and wait for physical RMB
     /// release before immediately dispatching RMB for the newly right-clicked tile.
     KeepGridAndSwitchTile,
-    /// Case B (`cursor_in_grid && !rbutton_physically_down && !cursor_in_menu`) or Case A on
-    /// empty grid area: keep grid open, exit `context_menu_active`, clear `WS_EX_TRANSPARENT`,
-    /// restore `HWND_TOPMOST`/focus, and refresh hover tile immediately.
+    /// Case B (`cursor_in_grid && !rbutton_physically_down`) or Case A on empty grid area:
+    /// keep grid open, exit `context_menu_active`, clear `WS_EX_TRANSPARENT`, restore
+    /// `HWND_TOPMOST`/focus, arm the `220ms` `WA_INACTIVE` grace window, and refresh hover tile.
     KeepGridOpen,
-    /// Case B LMB on overlapping menu item (`cursor_in_menu && !rbutton_physically_down`),
-    /// Case C (`!cursor_in_grid`), or `escape_or_enter_pressed`: close grid and unlock monitor.
+    /// Case C (`!cursor_in_grid`) or `escape_or_enter_pressed`: close grid and unlock monitor.
     CloseGrid,
 }
 
@@ -163,7 +165,7 @@ pub enum MenuEndDecision {
 pub fn decide_menu_end_action(
     cursor_in_grid: bool,
     cursor_on_tile: bool,
-    cursor_in_menu: bool,
+    _cursor_in_menu: bool,
     escape_or_enter_pressed: bool,
     rbutton_physically_down: bool,
 ) -> MenuEndDecision {
@@ -178,12 +180,17 @@ pub fn decide_menu_end_action(
             MenuEndDecision::KeepGridOpen
         };
     }
-    // Case B: cursor inside AuraBar's grid without RMB held.
-    if cursor_in_menu {
-        MenuEndDecision::CloseGrid
-    } else {
-        MenuEndDecision::KeepGridOpen
-    }
+    // Case B: cursor inside AuraBar's grid (on tile OR empty padding, regardless of overlapping
+    // menu bounds) -> always keep the grid open.
+    MenuEndDecision::KeepGridOpen
+}
+
+/// Pure guard returning `true` while a late `WA_INACTIVE` after `ResumeGridOpen` must be ignored.
+pub fn is_within_resume_inactive_grace(
+    now: Instant,
+    ignore_inactive_until: Option<Instant>,
+) -> bool {
+    ignore_inactive_until.is_some_and(|until| now < until)
 }
 
 /// Pure guard ensuring AuraBar only sends a synthetic `VK_ESCAPE` when the current foreground
@@ -861,7 +868,7 @@ impl OverflowContextMenuFsm {
                         || now_ms.saturating_sub(entered_at_ms) >= MENU_OPEN_MIN_GRACE_MS
                     {
                         return self.finish_menu_action(
-                            is_our_grid && cursor_in_grid,
+                            cursor_in_grid,
                             cursor_on_tile,
                             hit_tile_idx,
                             cursor_in_menu,
@@ -1575,6 +1582,7 @@ struct OverflowPopupState {
     ctx_menu_switch_armed: bool,
     ctx_menu_rbutton_poll_armed: bool,
     ignore_synthetic_escape_until_ms: u64,
+    ignore_inactive_until: Option<Instant>,
     pending_switch_rmb: Option<(usize, usize, i32, i32)>,
     pre_grid_fg_raw: isize,
     pre_inject_fg_raw: isize,
@@ -2214,13 +2222,17 @@ unsafe fn apply_deferred_grid_effects(
             DeferredGridEffect::ResumeGridOpen => {
                 debug!(
                     hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+                    grace_ms = RESUME_GRID_IGNORE_INACTIVE_MS,
                     "Exiting context_menu_active mode -> resuming open grid"
                 );
+                let grace_deadline =
+                    Instant::now() + Duration::from_millis(RESUME_GRID_IGNORE_INACTIVE_MS);
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.stop_context_menu_tracking();
                     st.rmb_injected = false;
                     st.pre_inject_fg_raw = 0;
                     st.ready_for_deactivate = false;
+                    st.ignore_inactive_until = Some(grace_deadline);
                 }
                 emit_grid_action(OverflowGridAction::ContextMenuModeChanged { active: false });
                 if !IsWindowVisible(hwnd).as_bool() {
@@ -2229,6 +2241,8 @@ unsafe fn apply_deferred_grid_effects(
                 // Immediately clear WS_EX_TRANSPARENT, restore HWND_TOPMOST, and refresh hover tile.
                 apply_grid_click_through_and_zorder(hwnd, false, true);
                 force_foreground_window(hwnd);
+                let post_focus_deadline =
+                    Instant::now() + Duration::from_millis(RESUME_GRID_IGNORE_INACTIVE_MS);
                 let mut repaint = false;
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.cancel_tooltip();
@@ -2241,6 +2255,7 @@ unsafe fn apply_deferred_grid_effects(
                     let _ = TrackMouseEvent(&mut tme);
                     st.mouse_tracking = false;
                     repaint = st.refresh_hover_from_cursor();
+                    st.ignore_inactive_until = Some(post_focus_deadline);
                     st.ready_for_deactivate = true;
                 }
                 if repaint {
@@ -2977,10 +2992,12 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                         if p == h {
                             if let Some(item) = st.items.get(h) {
                                 if st.host_mode {
+                                    let item_index = item.index;
                                     let (sx, sy) = st.screen_point_for_client(cx, cy);
                                     let tile_rect = st.tile_screen_rect(h);
+                                    st.ignore_inactive_until = None;
                                     deferred_click = Some(OverflowGridAction::LeftClick {
-                                        index: item.index,
+                                        index: item_index,
                                         cursor_x: sx,
                                         cursor_y: sy,
                                         tile_rect,
@@ -3413,6 +3430,15 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                                     .context_menu_fsm
                                     .handle_event(ContextMenuEvent::WindowDeactivated);
                                 debug!("Ignored WA_INACTIVE while context_menu_active == true");
+                            } else if is_within_resume_inactive_grace(
+                                Instant::now(),
+                                st.ignore_inactive_until,
+                            ) {
+                                debug!(
+                                    hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+                                    grace_ms = RESUME_GRID_IGNORE_INACTIVE_MS,
+                                    "Ignored late WA_INACTIVE within ResumeGridOpen grace window"
+                                );
                             } else {
                                 let act = st
                                     .context_menu_fsm
@@ -3542,6 +3568,7 @@ where
         ctx_menu_switch_armed: false,
         ctx_menu_rbutton_poll_armed: false,
         ignore_synthetic_escape_until_ms: 0,
+        ignore_inactive_until: None,
         pending_switch_rmb: None,
         pre_grid_fg_raw,
         pre_inject_fg_raw: 0,
@@ -3850,7 +3877,7 @@ mod tests {
         );
         assert!(!fsm.is_active());
 
-        // LMB on menu item overlapping the grid (cursor_in_menu == true, RMB not down) closes grid.
+        // LMB inside grid (even if old menu overlapped the grid) keeps grid open with ResumeGridOpen.
         assert_eq!(
             fsm.handle_event(ContextMenuEvent::RightClickTile {
                 tile_idx: 0,
@@ -3876,8 +3903,9 @@ mod tests {
                 rbutton_physically_down: false,
                 now_ms: 400,
             }),
-            ContextMenuAction::CloseGrid
+            ContextMenuAction::ResumeGridOpen
         );
+        assert!(!fsm.is_active());
 
         // Esc closes grid even if cursor is inside grid.
         assert_eq!(
@@ -4193,14 +4221,15 @@ mod tests {
             decide_menu_end_action(true, false, false, false, false),
             MenuEndDecision::KeepGridOpen
         );
-        // Case B2: LMB on menu item overlapping grid -> CloseGrid (user selected a menu action).
+        // Case B2: cursor_in_grid == true (tile OR empty padding) ALWAYS keeps grid open
+        // even when cursor_in_menu == true, preventing accidental close on RMB+LMB sequences.
         assert_eq!(
             decide_menu_end_action(true, true, true, false, false),
-            MenuEndDecision::CloseGrid
+            MenuEndDecision::KeepGridOpen
         );
         assert_eq!(
             decide_menu_end_action(true, false, true, false, false),
-            MenuEndDecision::CloseGrid
+            MenuEndDecision::KeepGridOpen
         );
         // Case C: Click outside grid or Esc/Enter -> CloseGrid.
         assert_eq!(
@@ -4423,5 +4452,22 @@ mod tests {
             ContextMenuAction::CloseGrid
         );
         assert!(!fsm.is_active());
+    }
+
+    #[test]
+    fn resume_grid_inactive_grace_period_matches_220ms() {
+        assert_eq!(RESUME_GRID_IGNORE_INACTIVE_MS, 220);
+        let t0 = Instant::now();
+        let until = Some(t0 + Duration::from_millis(RESUME_GRID_IGNORE_INACTIVE_MS));
+        assert!(is_within_resume_inactive_grace(t0, until));
+        assert!(is_within_resume_inactive_grace(
+            t0 + Duration::from_millis(219),
+            until
+        ));
+        assert!(!is_within_resume_inactive_grace(
+            t0 + Duration::from_millis(220),
+            until
+        ));
+        assert!(!is_within_resume_inactive_grace(t0, None));
     }
 }

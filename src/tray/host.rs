@@ -18,7 +18,7 @@
 //!   icon's registered `NOTIFYICON_VERSION` (`< 4` vs `>= 4`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::mem::size_of;
 use std::rc::Rc;
@@ -28,22 +28,25 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 use windows::core::{w, GUID, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Storage::FileSystem::{GetLogicalDriveStringsW, QueryDosDeviceW};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+};
 use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetWindowLongPtrW, IsWindow, PeekMessageW,
-    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, TranslateMessage, CHANGEFILTERSTRUCT, GWLP_USERDATA, HICON,
-    HWND_TOPMOST, MSG, MSGFLT_ALLOW, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    WM_APPCOMMAND, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_NCDESTROY, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, PeekMessageW, PostMessageW,
+    RegisterClassExW, RegisterWindowMessageW, SendMessageW, SendNotifyMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TranslateMessage, CHANGEFILTERSTRUCT,
+    GWLP_USERDATA, HICON, HWND_TOPMOST, MSG, MSGFLT_ALLOW, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, WINDOW_EX_STYLE, WM_APPCOMMAND, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_NCDESTROY,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::render::icons::{hicon_to_bgra_premultiplied_scaled, IconImage};
@@ -89,13 +92,16 @@ pub const NOTIFYICON_VERSION_4: u32 = 4;
 pub const WM_TOUCHPAD_GESTURE: u32 = WM_USER + 449; // 0x05C1
 
 const SHELL_TRAY_CLASS: PCWSTR = w!("Shell_TrayWnd");
+const TRAY_NOTIFY_CLASS: PCWSTR = w!("TrayNotifyWnd");
 const MAX_COPYDATA_BYTES: usize = 16 * 1024;
 const MAX_HOST_ICON_DIM: u32 = 64;
 const MAX_PID_META_CACHE: usize = 256;
+const MAX_REPROBE_HWNDS: usize = 512;
 const MAX_FORWARD_DEPTH: u32 = 4;
 const LAST_CLICK_RECT_TTL_MS: u64 = 5_000;
 
 static REGISTER_PROXY_CLASS: Once = Once::new();
+static REGISTER_TRAY_NOTIFY_CLASS: Once = Once::new();
 static EXPLORER_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
@@ -330,8 +336,8 @@ pub struct ParsedTrayIconPosition {
 /// Bounds-checked parser for `TRAYICONPOSITION` (`dwSignature = 0x34753423`).
 ///
 /// Supports both:
-/// - 32-byte `{ dwSignature, subcmd, hWnd, uID, guidItem }`
-/// - 36-byte Windows `WINNOTIFYICONIDENTIFIER` `{ dwSignature, subcmd, cbSize (28|32|36|40), hWnd, uID, guidItem }`
+/// - 36-byte Windows 11 x64 layout `{ dwSignature, subcmd, reserved_or_cbSize (0 | cbSize), hWnd, uID, guidItem }`
+/// - legacy 32-byte layout (`cbData == 32`) `{ dwSignature, subcmd, hWnd, uID, guidItem }`
 pub fn parse_tray_icon_position(bytes: &[u8]) -> Option<ParsedTrayIconPosition> {
     if bytes.len() < 32 {
         return None;
@@ -345,21 +351,20 @@ pub fn parse_tray_icon_position(bytes: &[u8]) -> Option<ParsedTrayIconPosition> 
         return None;
     }
 
-    let has_cb_size = bytes.len() >= 36
-        && matches!(read_u32_le(bytes, 8), Some(28 | 32 | 36 | 40));
-
-    let (hwnd_raw, uid, guid_opt) = if has_cb_size {
+    let (hwnd_raw, uid, guid_opt) = if bytes.len() >= 36 {
         (
             sign_extend_u32_handle(read_u32_le(bytes, 12)?),
             read_u32_le(bytes, 16)?,
             read_guid_le(bytes, 20),
         )
-    } else {
+    } else if bytes.len() == 32 {
         (
             sign_extend_u32_handle(read_u32_le(bytes, 8)?),
             read_u32_le(bytes, 12)?,
             read_guid_le(bytes, 16),
         )
+    } else {
+        return None;
     };
 
     Some(ParsedTrayIconPosition {
@@ -509,10 +514,14 @@ impl TrayIconRegistry {
             return Some(hwnd_key);
         }
         // Fallback: if an icon was previously registered with a GUID and is now addressed by (hwnd, uid).
-        self.icons
-            .iter()
-            .find(|(_, item)| item.hwnd_raw == hwnd_raw && item.uid == uid)
-            .map(|(k, _)| *k)
+        if hwnd_raw != 0 {
+            return self
+                .icons
+                .iter()
+                .find(|(_, item)| item.hwnd_raw == hwnd_raw && item.uid == uid)
+                .map(|(k, _)| *k);
+        }
+        None
     }
 
     /// Applies one parsed `SHELLTRAYDATA` packet. Returns `true` when registry state changed.
@@ -539,7 +548,7 @@ impl TrayIconRegistry {
                         entry.guid = Some(g);
                         entry.guid_string = Some(format_guid_braced_upper(&g));
                     }
-                    if (parsed.flags & NIF_MESSAGE) != 0 {
+                    if (parsed.flags & NIF_MESSAGE) != 0 && parsed.callback_message != 0 {
                         entry.callback_message = parsed.callback_message;
                     }
                     if (parsed.flags & NIF_ICON) != 0
@@ -621,7 +630,9 @@ impl TrayIconRegistry {
                     self.find_existing_key(parsed.hwnd_raw, parsed.uid, parsed.guid.as_ref());
                 let Some(old_key) = existing_key else {
                     // Upsert gracefully if an app modifies an icon added before AuraBar started.
-                    if parsed.hwnd_raw != 0 && (parsed.flags & (NIF_ICON | NIF_MESSAGE)) != 0 {
+                    if parsed.hwnd_raw != 0
+                        && (parsed.flags & (NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_GUID)) != 0
+                    {
                         let mut synthetic = parsed.clone();
                         synthetic.message = NIM_ADD;
                         return self.apply_parsed(&synthetic, decoded_icon, meta_lookup);
@@ -651,6 +662,7 @@ impl TrayIconRegistry {
                     changed = true;
                 }
                 if (parsed.flags & NIF_MESSAGE) != 0
+                    && parsed.callback_message != 0
                     && entry.callback_message != parsed.callback_message
                 {
                     entry.callback_message = parsed.callback_message;
@@ -937,12 +949,190 @@ pub fn partition_host_icons(
     (pinned, overflow)
 }
 
+/// Pure deduplication check testing whether a UIA-discovered Explorer tray icon already exists
+/// in `TrayIconHost`'s non-hidden icon list.
+pub fn is_uia_icon_present_in_host(
+    uia_name: &str,
+    uia_exe_path: Option<&str>,
+    uia_is_unnamed: bool,
+    hosted_icons: &[HostedTrayIcon],
+    device_map: &[(String, String)],
+) -> bool {
+    let norm_uia_exe = uia_exe_path
+        .map(|p| normalize_tray_path_with_map(p, device_map))
+        .filter(|p| !p.is_empty());
+    let uia_lower = if uia_is_unnamed {
+        String::new()
+    } else {
+        uia_name.trim().to_lowercase()
+    };
+    let uia_chars = uia_lower.chars().count();
+
+    for icon in hosted_icons {
+        if icon.is_hidden() {
+            continue;
+        }
+        if let Some(ref exe_norm) = norm_uia_exe {
+            if !icon.norm_exe_path.is_empty() {
+                let host_norm = normalize_tray_path_with_map(&icon.norm_exe_path, device_map);
+                if host_norm == *exe_norm {
+                    return true;
+                }
+            }
+        }
+        if !uia_lower.is_empty() {
+            let tip_lower = icon.tooltip.trim().to_lowercase();
+            let disp_lower = icon.display_name().trim().to_lowercase();
+            for candidate in [tip_lower, disp_lower] {
+                if candidate.is_empty() {
+                    continue;
+                }
+                if candidate == uia_lower {
+                    return true;
+                }
+                if uia_chars >= 4
+                    && candidate.chars().count() >= 4
+                    && (candidate.contains(&uia_lower) || uia_lower.contains(&candidate))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Pure filter deciding whether an Explorer UIA icon should be kept in `supplemental_uia_icons`.
+/// Unnamed UIA placeholders without an executable path are excluded so apps already hosted in
+/// `TrayIconHost` are never duplicated.
+pub fn should_include_supplemental_uia_icon(
+    uia_name: &str,
+    uia_exe_path: Option<&str>,
+    uia_is_unnamed: bool,
+    hosted_icons: &[HostedTrayIcon],
+    device_map: &[(String, String)],
+) -> bool {
+    if uia_is_unnamed && uia_exe_path.is_none() {
+        return false;
+    }
+    !is_uia_icon_present_in_host(uia_name, uia_exe_path, uia_is_unnamed, hosted_icons, device_map)
+}
+
+/// Per-monitor right-segment screen coordinates used for `NIM_GETRECT` positioning across
+/// primary and secondary monitors (including negative virtual-desktop coordinates).
+#[derive(Debug, Clone, Default)]
+pub struct MonitorRightSegmentRects {
+    pub hmonitor_raw: isize,
+    pub monitor_bounds: RectPx,
+    pub is_primary: bool,
+    pub chevron_rect: Option<RectPx>,
+    pub pinned_rects: HashMap<TrayIconKey, RectPx>,
+}
+
+fn rect_contains_point(b: RectPx, x: i32, y: i32) -> bool {
+    x >= b.left && x < b.right && y >= b.top && y < b.bottom
+}
+
+/// Pure `NIM_GETRECT` coordinate resolver with deterministic priority:
+/// 1. `last_clicked` (within TTL, exact clicked button rect on clicked monitor)
+/// 2. `grid_tile` (currently open overflow grid tile rect)
+/// 3. `pinned_button` (monitor under cursor -> primary -> any)
+/// 4. `chevron_fallback` (monitor under cursor -> primary -> any)
+pub fn resolve_tray_icon_position_rect(
+    registry: &TrayIconRegistry,
+    pos: &ParsedTrayIconPosition,
+    last_clicked: Option<(TrayIconKey, RectPx, bool)>,
+    overflow_tile_rects: &HashMap<TrayIconKey, RectPx>,
+    monitor_rects: &[MonitorRightSegmentRects],
+    cursor_pt: Option<(i32, i32)>,
+) -> Option<(RectPx, &'static str)> {
+    let icon_opt = registry.find_by_position(pos.hwnd_raw, pos.uid, pos.guid.as_ref());
+    let key_opt = icon_opt.map(|i| i.key);
+
+    if let (Some(key), Some((clicked_key, rect, within_ttl))) = (key_opt, last_clicked) {
+        if key == clicked_key && within_ttl {
+            return Some((rect, "last_clicked"));
+        }
+    }
+    if let Some(key) = key_opt {
+        if let Some(&rect) = overflow_tile_rects.get(&key) {
+            return Some((rect, "grid_tile"));
+        }
+    }
+
+    let cursor_mon_idx = cursor_pt.and_then(|(cx, cy)| {
+        monitor_rects
+            .iter()
+            .position(|m| rect_contains_point(m.monitor_bounds, cx, cy))
+    });
+    let primary_mon_idx = monitor_rects.iter().position(|m| m.is_primary);
+
+    if let Some(key) = key_opt {
+        if let Some(idx) = cursor_mon_idx {
+            if let Some(&rect) = monitor_rects[idx].pinned_rects.get(&key) {
+                return Some((rect, "pinned_button"));
+            }
+        }
+        if let Some(idx) = primary_mon_idx {
+            if let Some(&rect) = monitor_rects[idx].pinned_rects.get(&key) {
+                return Some((rect, "pinned_button"));
+            }
+        }
+        for mon in monitor_rects {
+            if let Some(&rect) = mon.pinned_rects.get(&key) {
+                return Some((rect, "pinned_button"));
+            }
+        }
+    }
+
+    if let Some(idx) = cursor_mon_idx {
+        if let Some(rect) = monitor_rects[idx].chevron_rect {
+            return Some((rect, "chevron_fallback"));
+        }
+    }
+    if let Some(idx) = primary_mon_idx {
+        if let Some(rect) = monitor_rects[idx].chevron_rect {
+            return Some((rect, "chevron_fallback"));
+        }
+    }
+    for mon in monitor_rects {
+        if let Some(rect) = mon.chevron_rect {
+            return Some((rect, "chevron_fallback"));
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayClickKind {
     Left,
     DoubleLeft,
     Middle,
     Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayClickOrigin {
+    PinnedSegment,
+    OverflowGrid,
+}
+
+/// Pure predicate deciding whether AuraBar must actively grant and transfer foreground focus
+/// to the owning tray icon window before `PostMessageW`.
+///
+/// - Any click from the `WS_EX_NOACTIVATE` right segment (`PinnedSegment`) transfers focus so
+///   WinUI flyouts like `OneDrive` reliably open on both LMB and RMB.
+/// - Any `Right` or `DoubleLeft` click transfers focus.
+/// - In `OverflowGrid`, single `Left` clicks transfer focus for `NOTIFYICON_VERSION_4` apps
+///   (modern flyouts), while legacy `version < 4` single LMB keeps the grid open for double-clicks.
+pub fn should_transfer_foreground_on_tray_click(
+    origin: TrayClickOrigin,
+    kind: TrayClickKind,
+    version: u32,
+) -> bool {
+    origin == TrayClickOrigin::PinnedSegment
+        || matches!(kind, TrayClickKind::Right | TrayClickKind::DoubleLeft)
+        || (kind == TrayClickKind::Left && version >= NOTIFYICON_VERSION_4)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1060,10 +1250,11 @@ struct HostInnerState {
     pid_meta_cache: HashMap<u32, ProcessMeta>,
     device_map: Vec<(String, String)>,
     reg_entries: Vec<NotifyIconRegEntry>,
-    pinned_rects: HashMap<TrayIconKey, RectPx>,
+    monitor_rects: Vec<MonitorRightSegmentRects>,
     overflow_tile_rects: HashMap<TrayIconKey, RectPx>,
-    chevron_rect: Option<RectPx>,
     last_clicked: Option<(TrayIconKey, RectPx, Instant)>,
+    taskbar_created_msg: u32,
+    reprobe_sent_hwnds: HashSet<isize>,
     notify_posted: bool,
 }
 
@@ -1083,33 +1274,52 @@ impl HostInnerState {
         }
     }
 
-    fn resolve_position_rect(&self, pos: &ParsedTrayIconPosition) -> Option<RectPx> {
-        let icon_opt = self
-            .registry
-            .find_by_position(pos.hwnd_raw, pos.uid, pos.guid.as_ref());
-        let key_opt = icon_opt.map(|i| i.key);
-
-        if let (Some(key), Some((clicked_key, rect, at))) = (key_opt, &self.last_clicked) {
-            if key == *clicked_key && at.elapsed() <= Duration::from_millis(LAST_CLICK_RECT_TTL_MS)
-            {
-                return Some(*rect);
-            }
-        }
-        if let Some(key) = key_opt {
-            if let Some(rect) = self.overflow_tile_rects.get(&key) {
-                return Some(*rect);
-            }
-            if let Some(rect) = self.pinned_rects.get(&key) {
-                return Some(*rect);
-            }
-        }
-        self.chevron_rect
+    fn resolve_position_rect(
+        &self,
+        pos: &ParsedTrayIconPosition,
+        cursor_pt: Option<(i32, i32)>,
+    ) -> Option<(RectPx, &'static str)> {
+        let last_clicked = self.last_clicked.as_ref().map(|(k, r, at)| {
+            (*k, *r, at.elapsed() <= Duration::from_millis(LAST_CLICK_RECT_TTL_MS))
+        });
+        resolve_tray_icon_position_rect(
+            &self.registry,
+            pos,
+            last_clicked,
+            &self.overflow_tile_rects,
+            &self.monitor_rects,
+            cursor_pt,
+        )
     }
 
-    fn handle_tray_notify_copydata(&mut self, bytes: &[u8]) -> LRESULT {
+    fn handle_tray_notify_copydata(&mut self, bytes: &[u8]) -> (LRESULT, Option<(HWND, u32)>) {
         let Some(parsed) = parse_shell_tray_data(bytes) else {
-            return LRESULT(0);
+            return (LRESULT(0), None);
         };
+        let msg_name = match parsed.message {
+            NIM_ADD => "NIM_ADD",
+            NIM_MODIFY => "NIM_MODIFY",
+            NIM_DELETE => "NIM_DELETE",
+            NIM_SETFOCUS => "NIM_SETFOCUS",
+            NIM_SETVERSION => "NIM_SETVERSION",
+            _ => "NIM_UNKNOWN",
+        };
+        debug!(
+            msg = msg_name,
+            dw_message = parsed.message,
+            cb_size = parsed.cb_size,
+            u_flags = format_args!("0x{:X}", parsed.flags),
+            u_callback_message = format_args!("0x{:X}", parsed.callback_message),
+            hwnd = format_args!("0x{:X}", parsed.hwnd_raw),
+            uid = parsed.uid,
+            "TrayIconHost SHELLTRAYDATA packet"
+        );
+
+        let was_missing = self
+            .registry
+            .find_by_position(parsed.hwnd_raw, parsed.uid, parsed.guid.as_ref())
+            .is_none();
+
         let decoded_icon = if (parsed.flags & NIF_ICON) != 0 && parsed.hicon_raw != 0 {
             let hicon = HICON(parsed.hicon_raw as *mut _);
             // Immediately copy HICON into CPU RAM before returning from WM_COPYDATA because
@@ -1132,14 +1342,7 @@ impl HostInnerState {
                     query_process_meta(hwnd_raw, meta_cache, device_map)
                 });
 
-        let msg_name = match parsed.message {
-            NIM_ADD => "NIM_ADD",
-            NIM_MODIFY => "NIM_MODIFY",
-            NIM_DELETE => "NIM_DELETE",
-            NIM_SETFOCUS => "NIM_SETFOCUS",
-            NIM_SETVERSION => "NIM_SETVERSION",
-            _ => "NIM_UNKNOWN",
-        };
+        let mut reprobe_target: Option<(HWND, u32)> = None;
         if let Some(key) = key_opt {
             if let Some(icon) = self.registry.get(&key) {
                 let promoted =
@@ -1160,6 +1363,18 @@ impl HostInnerState {
                     changed,
                     "TrayIconHost WM_COPYDATA"
                 );
+                if parsed.message == NIM_MODIFY
+                    && parsed.hwnd_raw != 0
+                    && (was_missing || icon.callback_message == 0)
+                    && self.taskbar_created_msg != 0
+                    && self.reprobe_sent_hwnds.len() < MAX_REPROBE_HWNDS
+                    && self.reprobe_sent_hwnds.insert(parsed.hwnd_raw)
+                {
+                    reprobe_target = Some((
+                        HWND(parsed.hwnd_raw as *mut _),
+                        self.taskbar_created_msg,
+                    ));
+                }
             } else {
                 debug!(
                     msg = msg_name,
@@ -1169,12 +1384,23 @@ impl HostInnerState {
                     "TrayIconHost WM_COPYDATA (removed)"
                 );
             }
+        } else if parsed.message == NIM_MODIFY
+            && parsed.hwnd_raw != 0
+            && was_missing
+            && self.taskbar_created_msg != 0
+            && self.reprobe_sent_hwnds.len() < MAX_REPROBE_HWNDS
+            && self.reprobe_sent_hwnds.insert(parsed.hwnd_raw)
+        {
+            reprobe_target = Some((
+                HWND(parsed.hwnd_raw as *mut _),
+                self.taskbar_created_msg,
+            ));
         }
 
         if changed {
             self.schedule_notify_coordinator();
         }
-        LRESULT(1)
+        (LRESULT(1), reprobe_target)
     }
 }
 
@@ -1197,6 +1423,68 @@ fn ensure_proxy_class_registered() {
             );
         }
     });
+}
+
+unsafe extern "system" fn tray_notify_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn ensure_tray_notify_class_registered() {
+    REGISTER_TRAY_NOTIFY_CLASS.call_once(|| unsafe {
+        let hinstance = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(tray_notify_wnd_proc),
+            hInstance: hinstance.into(),
+            lpszClassName: TRAY_NOTIFY_CLASS,
+            ..Default::default()
+        };
+        let atom = RegisterClassExW(&wc);
+        if atom == 0 {
+            let err = GetLastError();
+            debug!(
+                code = err.0,
+                "RegisterClassExW(\"TrayNotifyWnd\") returned 0 in AuraBar process"
+            );
+        }
+    });
+}
+
+fn grant_foreground_for_tray_icon(hwnd: HWND, target_pid: u32) {
+    if target_pid != 0 {
+        let _ = unsafe { AllowSetForegroundWindow(target_pid) };
+    }
+    let fg_ok = unsafe { SetForegroundWindow(hwnd).as_bool() };
+    if fg_ok {
+        if target_pid != 0 {
+            let _ = unsafe { AllowSetForegroundWindow(target_pid) };
+        }
+        return;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    let cur_tid = unsafe { GetCurrentThreadId() };
+    let fg_tid = if !fg.is_invalid() {
+        unsafe { GetWindowThreadProcessId(fg, None) }
+    } else {
+        0
+    };
+    if fg_tid != 0 && fg_tid != cur_tid {
+        let attached = unsafe { AttachThreadInput(cur_tid, fg_tid, true).as_bool() };
+        if attached {
+            if target_pid != 0 {
+                let _ = unsafe { AllowSetForegroundWindow(target_pid) };
+            }
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+            unsafe {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
+    }
 }
 
 fn allow_uipi_message(hwnd: HWND, message: u32, label: &str) {
@@ -1259,12 +1547,32 @@ unsafe extern "system" fn host_wnd_proc(
                     let bytes = std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cb);
                     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA)
                         as *const RefCell<HostInnerState>;
-                    if let Some(cell) = ptr.as_ref() {
+                    let (result, reprobe_target) = if let Some(cell) = ptr.as_ref() {
                         if let Ok(mut st) = cell.try_borrow_mut() {
-                            return st.handle_tray_notify_copydata(bytes);
+                            st.handle_tray_notify_copydata(bytes)
+                        } else {
+                            (LRESULT(0), None)
+                        }
+                    } else {
+                        (LRESULT(0), None)
+                    };
+                    if let Some((target_hwnd, tc_msg)) = reprobe_target {
+                        let self_pid = GetCurrentProcessId();
+                        let target_pid = window_process_id(target_hwnd);
+                        if !target_hwnd.is_invalid()
+                            && IsWindow(Some(target_hwnd)).as_bool()
+                            && target_pid != 0
+                            && target_pid != self_pid
+                        {
+                            let _ = SendNotifyMessageW(target_hwnd, tc_msg, WPARAM(0), LPARAM(0));
+                            debug!(
+                                hwnd = format_args!("0x{:X}", target_hwnd.0 as isize),
+                                pid = target_pid,
+                                "Sent one-shot TaskbarCreated reprobe for NIM_MODIFY with missing/zero callback_message"
+                            );
                         }
                     }
-                    LRESULT(0)
+                    result
                 }
                 COPYDATA_TRAY_POSITION => {
                     let cb = cds.cbData as usize;
@@ -1275,19 +1583,27 @@ unsafe extern "system" fn host_wnd_proc(
                     let Some(pos) = parse_tray_icon_position(bytes) else {
                         return LRESULT(0);
                     };
+                    let mut pt = POINT::default();
+                    let cursor_pt = if GetCursorPos(&mut pt).is_ok() {
+                        Some((pt.x, pt.y))
+                    } else {
+                        None
+                    };
                     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA)
                         as *const RefCell<HostInnerState>;
-                    let rect_opt = ptr
+                    let resolved = ptr
                         .as_ref()
                         .and_then(|cell| cell.try_borrow().ok())
-                        .and_then(|st| st.resolve_position_rect(&pos));
-                    if let Some(rect) = rect_opt {
+                        .and_then(|st| st.resolve_position_rect(&pos, cursor_pt));
+                    if let Some((rect, matched_source)) = resolved {
                         let res = encode_tray_icon_position_result(rect, pos.subcmd);
                         debug!(
+                            cb_data = cb,
                             subcmd = pos.subcmd,
                             hwnd = format_args!("0x{:X}", pos.hwnd_raw),
                             uid = pos.uid,
                             guid = ?pos.guid.as_ref().map(format_guid_braced_upper),
+                            matched_source,
                             ?rect,
                             lresult = format_args!("0x{:X}", res.0),
                             "TrayIconHost NIM_GETRECT"
@@ -1335,6 +1651,7 @@ impl TrayIconHost {
         EXPLORER_TRAY_HWND.store(explorer_raw, Ordering::SeqCst);
 
         ensure_proxy_class_registered();
+        ensure_tray_notify_class_registered();
         let hinstance = unsafe { GetModuleHandleW(None)? };
         let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
         let proxy_hwnd = unsafe {
@@ -1353,6 +1670,31 @@ impl TrayIconHost {
                 None,
             )?
         };
+
+        // Hidden 0x0 "TrayNotifyWnd" child satisfies drivers/apps checking
+        // FindWindowExW(Shell_TrayWnd, NULL, "TrayNotifyWnd", NULL) before NIM_ADD.
+        let tray_notify_child = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                TRAY_NOTIFY_CLASS,
+                w!(""),
+                WS_CHILD,
+                0,
+                0,
+                0,
+                0,
+                Some(proxy_hwnd),
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+        };
+        let has_tray_notify_child = tray_notify_child
+            .as_ref()
+            .is_ok_and(|h| !h.is_invalid());
+        if let Err(ref err) = tray_notify_child {
+            debug!(error = %err, "Failed to create hidden TrayNotifyWnd child inside proxy Shell_TrayWnd");
+        }
 
         // Keep hidden (no SWP_SHOWWINDOW) while placing above explorer.exe's Shell_TrayWnd in Z-order
         // so shell32.dll's FindWindowW("Shell_TrayWnd", NULL) hits our proxy window first.
@@ -1386,10 +1728,11 @@ impl TrayIconHost {
             pid_meta_cache: HashMap::new(),
             device_map,
             reg_entries,
-            pinned_rects: HashMap::new(),
+            monitor_rects: Vec::new(),
             overflow_tile_rects: HashMap::new(),
-            chevron_rect: None,
             last_clicked: None,
+            taskbar_created_msg,
+            reprobe_sent_hwnds: HashSet::new(),
             notify_posted: false,
         }));
 
@@ -1407,6 +1750,7 @@ impl TrayIconHost {
             explorer_hwnd = format_args!("0x{explorer_raw:X}"),
             find_window_match = (found_hwnd == proxy_hwnd.0 as isize),
             find_window_hwnd = format_args!("0x{found_hwnd:X}"),
+            has_tray_notify_child,
             notify_settings = inner.borrow().reg_entries.len(),
             "Initialized native TrayIconHost proxy Shell_TrayWnd"
         );
@@ -1485,14 +1829,8 @@ impl TrayIconHost {
         )
     }
 
-    pub fn set_right_segment_rects(
-        &self,
-        chevron_rect: Option<RectPx>,
-        pinned_rects: HashMap<TrayIconKey, RectPx>,
-    ) {
-        let mut st = self.inner.borrow_mut();
-        st.chevron_rect = chevron_rect;
-        st.pinned_rects = pinned_rects;
+    pub fn set_monitor_right_segment_rects(&self, rects: Vec<MonitorRightSegmentRects>) {
+        self.inner.borrow_mut().monitor_rects = rects;
     }
 
     pub fn set_overflow_tile_rects(&self, rects: HashMap<TrayIconKey, RectPx>) {
@@ -1501,6 +1839,36 @@ impl TrayIconHost {
 
     pub fn clear_overflow_tile_rects(&self) {
         self.inner.borrow_mut().overflow_tile_rects.clear();
+    }
+
+    pub fn all_non_hidden_icons(&self) -> Vec<HostedTrayIcon> {
+        self.inner
+            .borrow()
+            .registry
+            .ordered_icons()
+            .into_iter()
+            .filter(|i| !i.is_hidden())
+            .collect()
+    }
+
+    pub fn device_map(&self) -> Vec<(String, String)> {
+        self.inner.borrow().device_map.clone()
+    }
+
+    pub fn icon_exe_and_name(&self, key: TrayIconKey) -> Option<(Option<String>, String)> {
+        let st = self.inner.borrow();
+        let icon = st.registry.get(&key)?;
+        Some((icon.exe_path.clone(), icon.display_name().to_string()))
+    }
+
+    pub fn icon_lookup_info(&self, key: TrayIconKey) -> Option<(String, String, Option<String>)> {
+        let st = self.inner.borrow();
+        let icon = st.registry.get(&key)?;
+        Some((
+            icon.display_name().to_string(),
+            icon.tooltip.clone(),
+            icon.exe_path.clone(),
+        ))
     }
 
     /// Refreshes `explorer_tray_hwnd` and re-lifts `proxy_hwnd` after a real `explorer.exe` restart.
@@ -1524,6 +1892,7 @@ impl TrayIconHost {
                 );
             }
         }
+        self.inner.borrow_mut().reprobe_sent_hwnds.clear();
         let _ = self.prune_dead_icons();
         self.reload_notify_icon_settings();
         let changed = new_raw != 0 && new_raw != prev_raw;
@@ -1544,6 +1913,7 @@ impl TrayIconHost {
         click_x: i32,
         click_y: i32,
         icon_rect: Option<RectPx>,
+        origin: TrayClickOrigin,
     ) -> HostClickOutcome {
         let (hwnd_raw, uid, version, callback_msg, pid, tip) = {
             let mut st = self.inner.borrow_mut();
@@ -1584,13 +1954,10 @@ impl TrayIconHost {
         } else {
             window_process_id(hwnd)
         };
-        if target_pid != 0 {
+        if should_transfer_foreground_on_tray_click(origin, kind, version) {
+            grant_foreground_for_tray_icon(hwnd, target_pid);
+        } else if target_pid != 0 {
             let _ = unsafe { AllowSetForegroundWindow(target_pid) };
-        }
-        // Only raise target window on RMB so legacy TrackPopupMenu dismisses cleanly;
-        // single LMB keeps an open overflow grid focused for double-click apps (RTSS/360).
-        if kind == TrayClickKind::Right {
-            let _ = unsafe { SetForegroundWindow(hwnd) };
         }
 
         let messages = build_tray_click_messages(uid, version, click_x, click_y, kind);
@@ -1842,6 +2209,25 @@ mod tests {
         let p_no_guid = parse_shell_tray_data(&v4).expect("parse without NIF_GUID");
         assert!(p_no_guid.guid.is_none());
 
+        // V4 32-bit wire (cbSize = 956): hBalloonIcon ends at byte 956 (offset 952..956).
+        let mut v4_956 = vec![0u8; 8 + 956];
+        put_u32(&mut v4_956, 0, SHELLTRAYDATA_SIGNATURE);
+        put_u32(&mut v4_956, 4, NIM_ADD);
+        put_u32(&mut v4_956, 8, 956);
+        put_u32(&mut v4_956, 12, 0x0001_0414);
+        put_u32(&mut v4_956, 16, 501);
+        put_u32(&mut v4_956, 20, NIF_MESSAGE | NIF_TIP | NIF_GUID);
+        put_u32(&mut v4_956, 24, 0x8123);
+        put_utf16(&mut v4_956, 8 + 24, "NVIDIA");
+        put_guid(&mut v4_956, 8 + 936, &sample_guid);
+        put_u32(&mut v4_956, 8 + 952, 0x0000_CAFE);
+        let p4_956 = parse_shell_tray_data(&v4_956).expect("parse v4 956");
+        assert_eq!(p4_956.cb_size, 956);
+        assert_eq!(p4_956.tip.as_deref(), Some("NVIDIA"));
+        assert_eq!(p4_956.callback_message, 0x8123);
+        assert_eq!(p4_956.guid, Some(sample_guid));
+        assert_eq!(p4_956.hballoon_icon_raw, 0xCAFE);
+
         // Truncated V2 buffer claiming cbSize = 952 must never panic or read out of bounds.
         let mut trunc = vec![0u8; 8 + 60];
         put_u32(&mut trunc, 0, SHELLTRAYDATA_SIGNATURE);
@@ -1870,22 +2256,27 @@ mod tests {
         assert_eq!(pos32.uid, 99);
         assert_eq!(pos32.guid, Some(g));
 
-        // 36-byte WINNOTIFYICONIDENTIFIER layout (with cbSize = 28).
-        let mut raw36 = vec![0u8; 36];
-        put_u32(&mut raw36, 0, SHELLTRAYDATA_SIGNATURE);
-        put_u32(&mut raw36, 4, 2);
-        put_u32(&mut raw36, 8, 28);
-        put_u32(&mut raw36, 12, 0x0044_5566);
-        put_u32(&mut raw36, 16, 55);
-        put_guid(&mut raw36, 20, &g);
-        let pos36 = parse_tray_icon_position(&raw36).expect("parse 36-byte position");
-        assert_eq!(pos36.subcmd, 2);
-        assert_eq!(pos36.hwnd_raw, 0x0044_5566);
-        assert_eq!(pos36.uid, 55);
-        assert_eq!(pos36.guid, Some(g));
+        // 36-byte Windows 11 x64 dump (subcmd=1 and 2, 4-byte zero pad at [8..12],
+        // hwnd=0x10414=66580, uid=501=0x1F5, guid at [20..36]).
+        for subcmd in [1u32, 2u32] {
+            let mut raw36 = vec![0u8; 36];
+            put_u32(&mut raw36, 0, SHELLTRAYDATA_SIGNATURE);
+            put_u32(&mut raw36, 4, subcmd);
+            put_u32(&mut raw36, 8, 0);
+            put_u32(&mut raw36, 12, 0x0001_0414);
+            put_u32(&mut raw36, 16, 501);
+            put_guid(&mut raw36, 20, &g);
+            let pos36 = parse_tray_icon_position(&raw36).expect("parse 36-byte Win11 x64 dump");
+            assert_eq!(pos36.subcmd, subcmd);
+            assert_eq!(pos36.hwnd_raw, 0x0001_0414);
+            assert_eq!(pos36.uid, 501);
+            assert_eq!(pos36.guid, Some(g));
+        }
 
-        // Invalid signature / subcmd / short buffer rejected.
+        // Invalid signature / subcmd / short / 34-byte buffer rejected.
         assert!(parse_tray_icon_position(&raw32[..20]).is_none());
+        let raw34 = vec![0u8; 34];
+        assert!(parse_tray_icon_position(&raw34).is_none());
         let mut bad_sub = raw32.clone();
         put_u32(&mut bad_sub, 4, 9);
         assert!(parse_tray_icon_position(&bad_sub).is_none());
@@ -2198,5 +2589,323 @@ mod tests {
             o_ign.iter().map(HostedTrayIcon::display_name).collect::<Vec<_>>(),
             vec!["OneDrive", "AmneziaVPN"]
         );
+    }
+
+    #[test]
+    fn nim_getrect_priority_supports_display2_negative_coords_and_fallbacks() {
+        let mut reg = TrayIconRegistry::new();
+        let onedrive_add = ParsedShellTrayData {
+            message: NIM_ADD,
+            cb_size: 956,
+            hwnd_raw: 0x10414,
+            uid: 501,
+            flags: NIF_MESSAGE | NIF_TIP,
+            callback_message: 0x8055,
+            hicon_raw: 0,
+            tip: Some("OneDrive".to_string()),
+            state: 0,
+            state_mask: 0,
+            info_text: None,
+            version_or_timeout: NOTIFYICON_VERSION_4,
+            info_title: None,
+            info_flags: 0,
+            guid: None,
+            hballoon_icon_raw: 0,
+        };
+        let (_, key_opt) = reg.apply_parsed(&onedrive_add, None, |_| {
+            mock_meta(100, "C:\\OneDrive.exe", "OneDrive")
+        });
+        let key = key_opt.expect("onedrive key");
+
+        let pos = ParsedTrayIconPosition {
+            subcmd: 2,
+            hwnd_raw: 0x10414,
+            uid: 501,
+            guid: None,
+        };
+        let rect_display2_clicked = RectPx::new(-280, 1029, -252, 1069);
+        let rect_grid_tile = RectPx::new(1500, 960, 1540, 1000);
+        let rect_primary_pin = RectPx::new(1579, 1029, 1607, 1069);
+        let rect_secondary_chevron = RectPx::new(-320, 1029, -292, 1069);
+        let rect_primary_chevron = RectPx::new(1540, 1029, 1568, 1069);
+
+        let mut primary_pins = HashMap::new();
+        primary_pins.insert(key, rect_primary_pin);
+        let mut secondary_pins = HashMap::new();
+        secondary_pins.insert(key, rect_display2_clicked);
+
+        let monitors = vec![
+            MonitorRightSegmentRects {
+                hmonitor_raw: 1,
+                monitor_bounds: RectPx::new(0, 0, 1920, 1080),
+                is_primary: true,
+                chevron_rect: Some(rect_primary_chevron),
+                pinned_rects: primary_pins,
+            },
+            MonitorRightSegmentRects {
+                hmonitor_raw: 2,
+                monitor_bounds: RectPx::new(-1920, 0, 0, 1080),
+                is_primary: false,
+                chevron_rect: Some(rect_secondary_chevron),
+                pinned_rects: secondary_pins,
+            },
+        ];
+
+        let mut tiles = HashMap::new();
+        tiles.insert(key, rect_grid_tile);
+
+        // 1. Priority 1: last_clicked within TTL returns DISPLAY2 rect (-280..-252).
+        let (r, src) = resolve_tray_icon_position_rect(
+            &reg,
+            &pos,
+            Some((key, rect_display2_clicked, true)),
+            &tiles,
+            &monitors,
+            Some((1580, 1040)),
+        )
+        .expect("resolved last_clicked");
+        assert_eq!(src, "last_clicked");
+        assert_eq!(r, rect_display2_clicked);
+
+        // 2. Priority 2: expired last_clicked falls back to grid_tile.
+        let (r, src) = resolve_tray_icon_position_rect(
+            &reg,
+            &pos,
+            Some((key, rect_display2_clicked, false)),
+            &tiles,
+            &monitors,
+            Some((-260, 1040)),
+        )
+        .expect("resolved grid_tile");
+        assert_eq!(src, "grid_tile");
+        assert_eq!(r, rect_grid_tile);
+
+        // 3. Priority 3: pinned_button prefers monitor under cursor (DISPLAY2).
+        let (r, src) = resolve_tray_icon_position_rect(
+            &reg,
+            &pos,
+            None,
+            &HashMap::new(),
+            &monitors,
+            Some((-260, 1040)),
+        )
+        .expect("resolved pinned_button");
+        assert_eq!(src, "pinned_button");
+        assert_eq!(r, rect_display2_clicked);
+
+        // 4. Priority 4: unknown icon falls back to chevron of monitor under cursor.
+        let unknown = ParsedTrayIconPosition {
+            subcmd: 1,
+            hwnd_raw: 0x9999,
+            uid: 1,
+            guid: None,
+        };
+        let (r, src) = resolve_tray_icon_position_rect(
+            &reg,
+            &unknown,
+            None,
+            &HashMap::new(),
+            &monitors,
+            Some((-260, 1040)),
+        )
+        .expect("resolved chevron_fallback");
+        assert_eq!(src, "chevron_fallback");
+        assert_eq!(r, rect_secondary_chevron);
+    }
+
+    #[test]
+    fn callback_message_never_overwritten_with_zero_on_add_or_modify() {
+        let mut reg = TrayIconRegistry::new();
+        let add_ok = ParsedShellTrayData {
+            message: NIM_ADD,
+            cb_size: 956,
+            hwnd_raw: 0x10406,
+            uid: 100,
+            flags: NIF_MESSAGE | NIF_TIP,
+            callback_message: 0x8020,
+            hicon_raw: 0,
+            tip: Some("Безопасность Windows".to_string()),
+            state: 0,
+            state_mask: 0,
+            info_text: None,
+            version_or_timeout: 0,
+            info_title: None,
+            info_flags: 0,
+            guid: None,
+            hballoon_icon_raw: 0,
+        };
+        let (_, key_opt) = reg.apply_parsed(&add_ok, None, |_| {
+            mock_meta(10, "C:\\Windows\\System32\\SecurityHealthSystray.exe", "SecurityHealth")
+        });
+        let key = key_opt.expect("security health key");
+        assert_eq!(reg.get(&key).unwrap().callback_message, 0x8020);
+
+        // NIM_MODIFY without NIF_MESSAGE and zero callback_message preserves 0x8020.
+        let mod_no_flag = ParsedShellTrayData {
+            message: NIM_MODIFY,
+            flags: NIF_TIP,
+            callback_message: 0,
+            tip: Some("Безопасность Windows - ОК".to_string()),
+            ..add_ok.clone()
+        };
+        reg.apply_parsed(&mod_no_flag, None, |_| {
+            mock_meta(10, "C:\\Windows\\System32\\SecurityHealthSystray.exe", "SecurityHealth")
+        });
+        assert_eq!(reg.get(&key).unwrap().callback_message, 0x8020);
+
+        // NIM_MODIFY with NIF_MESSAGE set but callback_message == 0 still preserves 0x8020.
+        let mod_zero_cb = ParsedShellTrayData {
+            message: NIM_MODIFY,
+            flags: NIF_MESSAGE,
+            callback_message: 0,
+            ..add_ok.clone()
+        };
+        reg.apply_parsed(&mod_zero_cb, None, |_| {
+            mock_meta(10, "C:\\Windows\\System32\\SecurityHealthSystray.exe", "SecurityHealth")
+        });
+        assert_eq!(reg.get(&key).unwrap().callback_message, 0x8020);
+
+        // NIM_ADD update branch with callback_message == 0 also preserves 0x8020.
+        let readd_zero = ParsedShellTrayData {
+            message: NIM_ADD,
+            flags: NIF_MESSAGE | NIF_TIP,
+            callback_message: 0,
+            ..add_ok.clone()
+        };
+        reg.apply_parsed(&readd_zero, None, |_| {
+            mock_meta(10, "C:\\Windows\\System32\\SecurityHealthSystray.exe", "SecurityHealth")
+        });
+        assert_eq!(reg.get(&key).unwrap().callback_message, 0x8020);
+
+        // Non-zero NIF_MESSAGE legitimately updates callback_message.
+        let mod_new = ParsedShellTrayData {
+            message: NIM_MODIFY,
+            flags: NIF_MESSAGE,
+            callback_message: 0x8099,
+            ..add_ok
+        };
+        reg.apply_parsed(&mod_new, None, |_| {
+            mock_meta(10, "C:\\Windows\\System32\\SecurityHealthSystray.exe", "SecurityHealth")
+        });
+        assert_eq!(reg.get(&key).unwrap().callback_message, 0x8099);
+    }
+
+    #[test]
+    fn foreground_transfer_and_supplemental_uia_dedup_rules() {
+        // Pinned clicks always transfer foreground (LMB and RMB); v4 overflow LMB also does.
+        assert!(should_transfer_foreground_on_tray_click(
+            TrayClickOrigin::PinnedSegment,
+            TrayClickKind::Left,
+            0
+        ));
+        assert!(should_transfer_foreground_on_tray_click(
+            TrayClickOrigin::PinnedSegment,
+            TrayClickKind::Right,
+            0
+        ));
+        assert!(should_transfer_foreground_on_tray_click(
+            TrayClickOrigin::OverflowGrid,
+            TrayClickKind::Left,
+            NOTIFYICON_VERSION_4
+        ));
+        assert!(!should_transfer_foreground_on_tray_click(
+            TrayClickOrigin::OverflowGrid,
+            TrayClickKind::Left,
+            0
+        ));
+        assert!(should_transfer_foreground_on_tray_click(
+            TrayClickOrigin::OverflowGrid,
+            TrayClickKind::Right,
+            0
+        ));
+
+        // Supplemental UIA dedup: excludes matching exe/name and unnamed without exe,
+        // keeps missing NVIDIA/Opera, and removes once added to TrayIconHost.
+        let mut reg = TrayIconRegistry::new();
+        reg.apply_parsed(
+            &ParsedShellTrayData {
+                message: NIM_ADD,
+                cb_size: 956,
+                hwnd_raw: 0x101,
+                uid: 1,
+                flags: NIF_MESSAGE | NIF_TIP,
+                callback_message: 0x8001,
+                hicon_raw: 0,
+                tip: Some("Antigravity".to_string()),
+                state: 0,
+                state_mask: 0,
+                info_text: None,
+                version_or_timeout: 0,
+                info_title: None,
+                info_flags: 0,
+                guid: None,
+                hballoon_icon_raw: 0,
+            },
+            None,
+            |_| mock_meta(1, "C:\\Apps\\Antigravity.exe", "Antigravity"),
+        );
+        let hosted = reg.ordered_icons();
+        let dev_map = vec![("\\device\\harddiskvolume3\\".to_string(), "c:\\".to_string())];
+
+        assert!(!should_include_supplemental_uia_icon(
+            "Antigravity",
+            Some("C:\\Apps\\Antigravity.exe"),
+            false,
+            &hosted,
+            &dev_map
+        ));
+        assert!(!should_include_supplemental_uia_icon(
+            "",
+            None,
+            true,
+            &hosted,
+            &dev_map
+        ));
+        assert!(should_include_supplemental_uia_icon(
+            "Настройки NVIDIA",
+            Some("C:\\Program Files\\NVIDIA Corporation\\NvContainer\\nvcontainer.exe"),
+            false,
+            &hosted,
+            &dev_map
+        ));
+        assert!(should_include_supplemental_uia_icon(
+            "Opera",
+            Some("C:\\Users\\a\\AppData\\Local\\Programs\\Opera\\assistant\\browser_assistant.exe"),
+            false,
+            &hosted,
+            &dev_map
+        ));
+
+        // Once Opera registers via NIM_ADD, it is excluded from supplemental UIA.
+        reg.apply_parsed(
+            &ParsedShellTrayData {
+                message: NIM_ADD,
+                cb_size: 956,
+                hwnd_raw: 0x202,
+                uid: 2,
+                flags: NIF_MESSAGE | NIF_TIP,
+                callback_message: 0x8002,
+                hicon_raw: 0,
+                tip: Some("Opera".to_string()),
+                state: 0,
+                state_mask: 0,
+                info_text: None,
+                version_or_timeout: 0,
+                info_title: None,
+                info_flags: 0,
+                guid: None,
+                hballoon_icon_raw: 0,
+            },
+            None,
+            |_| mock_meta(2, "C:\\Users\\a\\AppData\\Local\\Programs\\Opera\\assistant\\browser_assistant.exe", "Opera"),
+        );
+        let hosted_with_opera = reg.ordered_icons();
+        assert!(!should_include_supplemental_uia_icon(
+            "Opera",
+            Some("C:\\Users\\a\\AppData\\Local\\Programs\\Opera\\assistant\\browser_assistant.exe"),
+            false,
+            &hosted_with_opera,
+            &dev_map
+        ));
     }
 }

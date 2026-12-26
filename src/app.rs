@@ -30,8 +30,8 @@ use crate::taskbar::{
     TIMER_OCCLUSION_DEBOUNCE, TIMER_OVERFLOW_DONOR_CLEANUP, TIMER_OVERFLOW_MENU_GUARD,
     TIMER_OVERFLOW_RMB_STAGE, TIMER_OVERFLOW_VERIFY, TIMER_OVERFLOW_WAKE_GUARD,
     TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_PINNED_MENU_WATCHDOG, TIMER_PINNED_TRAY_DEBOUNCE,
-    TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_HOST_REBROADCAST, TIMER_TRAY_TOOLTIP,
-    TRAY_HOST_REBROADCAST_DELAY_MS,
+    TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_HOST_REBROADCAST, TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN,
+    TIMER_TRAY_TOOLTIP, TRAY_HOST_REBROADCAST_DELAY_MS, TRAY_HOST_SUPPLEMENTAL_SCAN_DELAY_MS,
 };
 use crate::tray::host::TrayClickKind;
 use crate::win32::app_visibility::AppVisibilityMonitor;
@@ -239,6 +239,7 @@ impl Drop for AppCoordinator {
             let _ = KillTimer(Some(self.hwnd), TIMER_PINNED_TRAY_DEBOUNCE);
             let _ = KillTimer(Some(self.hwnd), TIMER_PINNED_MENU_WATCHDOG);
             let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_HOST_REBROADCAST);
+            let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN);
             let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_REAPPLY);
             let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_VERIFY);
             if IsWindow(Some(self.hwnd)).as_bool() {
@@ -602,6 +603,12 @@ unsafe extern "system" fn coordinator_wnd_proc(
             };
             if let Some(msg) = rebroadcast_msg {
                 broadcast_taskbar_created(msg);
+                let _ = SetTimer(
+                    Some(hwnd),
+                    TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN,
+                    TRAY_HOST_SUPPLEMENTAL_SCAN_DELAY_MS,
+                    None,
+                );
             }
             LRESULT(0)
         }
@@ -632,6 +639,12 @@ unsafe extern "system" fn coordinator_wnd_proc(
                 .and_then(|state| state.taskbar_manager.tray_host_taskbar_created_msg());
             if let Some(msg) = msg {
                 broadcast_taskbar_created(msg);
+                let _ = SetTimer(
+                    Some(hwnd),
+                    TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN,
+                    TRAY_HOST_SUPPLEMENTAL_SCAN_DELAY_MS,
+                    None,
+                );
             }
             LRESULT(0)
         }
@@ -888,6 +901,12 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         .and_then(|state| state.taskbar_manager.tray_host_taskbar_created_msg());
                     if let Some(msg) = msg {
                         broadcast_taskbar_created(msg);
+                        let _ = SetTimer(
+                            Some(hwnd),
+                            TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN,
+                            TRAY_HOST_SUPPLEMENTAL_SCAN_DELAY_MS,
+                            None,
+                        );
                     }
                     return LRESULT(0);
                 }

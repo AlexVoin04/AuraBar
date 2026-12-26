@@ -39,6 +39,13 @@ use crate::tray::tooltip::FluentTooltip;
 use crate::tray::volume::VolumeController;
 use crate::win32::monitor::RectPx;
 
+/// Identifies which backing source owns a slot inside the overflow grid in `TrayBackend::Host`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostOverflowSlot {
+    Hosted(TrayIconKey),
+    SupplementalUia(usize),
+}
+
 /// Coordinates all Stage 3 system tray data providers, native `TrayIconHost` (default) or
 /// UIA overflow bridge (fallback), pinned tray icons, and Fluent tooltip.
 pub struct TrayService {
@@ -49,7 +56,9 @@ pub struct TrayService {
     pub layout_lang: KeyboardLayoutState,
     pub host: Option<TrayIconHost>,
     pub host_pinned_keys: Vec<TrayIconKey>,
-    pub host_overflow_keys: Vec<TrayIconKey>,
+    pub host_overflow_slots: Vec<HostOverflowSlot>,
+    pub explorer_fallback_entries: Vec<OverflowIconEntry>,
+    pub supplemental_uia_icons: Vec<OverflowIconEntry>,
     pub overflow: OverflowTrayBridge,
     pub pinned_visuals: Vec<PinnedTrayVisual>,
     _pinned_watcher: Option<NotifyIconSettingsWatcher>,
@@ -92,7 +101,9 @@ impl TrayService {
             layout_lang,
             host,
             host_pinned_keys: Vec::new(),
-            host_overflow_keys: Vec::new(),
+            host_overflow_slots: Vec::new(),
+            explorer_fallback_entries: Vec::new(),
+            supplemental_uia_icons: Vec::new(),
             overflow: OverflowTrayBridge::new(),
             pinned_visuals: Vec::new(),
             _pinned_watcher: pinned_watcher,
@@ -119,7 +130,9 @@ impl TrayService {
                         let msg = h.taskbar_created_msg();
                         self.host = Some(h);
                         self.host_pinned_keys.clear();
-                        self.host_overflow_keys.clear();
+                        self.host_overflow_slots.clear();
+                        self.explorer_fallback_entries.clear();
+                        self.supplemental_uia_icons.clear();
                         self.pinned_visuals.clear();
                         Some(msg)
                     }
@@ -135,7 +148,9 @@ impl TrayService {
             TrayBackend::Uia => {
                 if self.host.take().is_some() {
                     self.host_pinned_keys.clear();
-                    self.host_overflow_keys.clear();
+                    self.host_overflow_slots.clear();
+                    self.explorer_fallback_entries.clear();
+                    self.supplemental_uia_icons.clear();
                     self.pinned_visuals.clear();
                 }
                 None
