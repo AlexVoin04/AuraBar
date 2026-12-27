@@ -16,26 +16,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, IsWindowVisible, PostMessageW, CHILDID_SELF, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER, GWL_EXSTYLE,
     GWL_STYLE, GW_OWNER, OBJID_WINDOW, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
 };
 
 use crate::shyness::occlusion::{
-    is_classic_start_class, is_shell_overlay_host_exe, is_task_view_window,
-    probe_foreground_shell_overlay, ShellOverlayWindowInfo,
-};
-use crate::win32::failsafe::{
-    is_native_tray_probe_active, is_overflow_donor_active, is_shell_tray_hit_test_active,
-    is_shell_tray_wake_active, primary_taskbar_hwnd_raw,
+    is_classic_start_class, is_control_center_class, is_input_switcher_class,
+    is_shell_overlay_host_exe, is_task_view_class, is_task_view_window,
+    is_tray_overflow_class, probe_foreground_shell_overlay, ShellOverlayWindowInfo,
 };
 use crate::win32::window_util::{
     display_name_from_path, is_window_cloaked, normalize_launch_id, process_image_path,
     read_window_app_properties, resolve_launch_command_fs, window_class_name, window_process_id,
     window_title,
 };
-use crate::win32::{TRAY_EVENT_PINNED_CHANGED, WM_APP_TRAY_EVENT, WM_APP_WIN_EVENT};
+use crate::win32::WM_APP_WIN_EVENT;
 
 const MAX_QUEUED_EVENTS: usize = 512;
 
@@ -94,6 +91,7 @@ pub struct TrackerDelta {
     pub destroyed_hwnds: Vec<isize>,
     pub needs_occlusion_check: bool,
     pub location_only: bool,
+    pub critical_overlay_event: bool,
     pub foreground_changed: bool,
     pub foreground_overlay: Option<ShellOverlayWindowInfo>,
     pub minimize_changed: bool,
@@ -105,9 +103,40 @@ pub struct TrackerDelta {
 thread_local! {
     static WIN_EVENT_TARGET_HWND: Cell<isize> = const { Cell::new(0) };
     static WIN_EVENT_POSTED: Cell<bool> = const { Cell::new(false) };
-    static PINNED_TRAY_EVENT_POSTED: Cell<bool> = const { Cell::new(false) };
     static NATIVE_TASKBAR_RESUPPRESSED: Cell<bool> = const { Cell::new(false) };
     static WIN_EVENT_QUEUE: RefCell<VecDeque<RawWinEvent>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// Returns `true` for transient or shell-chrome window classes that can never occlude a monitor
+/// and therefore must not trigger an `EnumWindows` occlusion pass on WinEvent bursts.
+pub fn is_non_occluding_transient_class(class_name: &str) -> bool {
+    let trimmed = class_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AuraBar"))
+        || is_tray_overflow_class(trimmed)
+        || crate::win32::failsafe::is_native_taskbar_class(trimmed)
+        || matches!(
+            trimmed,
+            "tooltips_class32" | "SysShadow" | "MSCTFIME UI" | "IME"
+        )
+}
+
+/// Returns `true` for window classes belonging to critical shell overlays (`Start`, `Search`,
+/// `TaskView`, `QuickSettings`, `NotificationCenter`, `InputSwitcher`) that bypass occlusion
+/// burst coalescing for 0 ms response.
+pub fn is_critical_shell_overlay_class(class_name: &str) -> bool {
+    is_classic_start_class(class_name)
+        || is_control_center_class(class_name)
+        || is_input_switcher_class(class_name)
+        || is_task_view_class(class_name)
+        || matches!(
+            class_name,
+            "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow"
+        )
 }
 
 /// Pure helper producing a stable grouping identifier for a window.
@@ -130,7 +159,6 @@ impl WinEventHooks {
     fn install(coordinator_hwnd: HWND) -> Self {
         WIN_EVENT_TARGET_HWND.with(|c| c.set(coordinator_hwnd.0 as isize));
         WIN_EVENT_POSTED.with(|c| c.set(false));
-        PINNED_TRAY_EVENT_POSTED.with(|c| c.set(false));
         NATIVE_TASKBAR_RESUPPRESSED.with(|c| c.set(false));
         WIN_EVENT_QUEUE.with(|q| q.borrow_mut().clear());
 
@@ -170,7 +198,6 @@ impl Drop for WinEventHooks {
         }
         WIN_EVENT_TARGET_HWND.with(|c| c.set(0));
         WIN_EVENT_POSTED.with(|c| c.set(false));
-        PINNED_TRAY_EVENT_POSTED.with(|c| c.set(false));
         NATIVE_TASKBAR_RESUPPRESSED.with(|c| c.set(false));
         WIN_EVENT_QUEUE.with(|q| q.borrow_mut().clear());
     }
@@ -189,31 +216,6 @@ unsafe extern "system" fn win_event_proc(
     let target_raw = WIN_EVENT_TARGET_HWND.with(Cell::get);
     if target_raw == 0 {
         return;
-    }
-
-    // Lightweight event-driven trigger for Shell_TrayWnd child create/destroy changes
-    // (0% CPU when idle; skipped during AuraBar's own tray probes/RMB phases).
-    if matches!(event, EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY)
-        && !hwnd.is_invalid()
-        && !PINNED_TRAY_EVENT_POSTED.with(Cell::get)
-        && !is_native_tray_probe_active()
-        && !is_shell_tray_wake_active()
-        && !is_shell_tray_hit_test_active()
-        && !is_overflow_donor_active()
-    {
-        let tray_raw = primary_taskbar_hwnd_raw();
-        if tray_raw != 0
-            && (hwnd_raw == tray_raw || GetAncestor(hwnd, GA_ROOT).0 as isize == tray_raw)
-        {
-            PINNED_TRAY_EVENT_POSTED.with(|f| f.set(true));
-            let target = HWND(target_raw as *mut _);
-            let _ = PostMessageW(
-                Some(target),
-                WM_APP_TRAY_EVENT,
-                WPARAM(TRAY_EVENT_PINNED_CHANGED),
-                LPARAM(0),
-            );
-        }
     }
 
     let is_system = matches!(
@@ -608,11 +610,6 @@ impl WindowTracker {
         NATIVE_TASKBAR_RESUPPRESSED.with(|f| f.replace(false))
     }
 
-    /// Resets the coalescing latch for `Shell_TrayWnd` create/destroy pinned-tray notifications.
-    pub fn clear_pinned_tray_event_posted() {
-        PINNED_TRAY_EVENT_POSTED.with(|f| f.set(false));
-    }
-
     /// Performs a full `EnumWindows` scan while preserving existing window ordering.
     pub fn rescan_all(&mut self) {
         let active_hwnd_raw = resolve_effective_foreground_hwnd();
@@ -679,12 +676,21 @@ impl WindowTracker {
         for ev in events {
             match ev.event {
                 EVENT_OBJECT_DESTROY => {
-                    all_location_only = false;
-                    delta.needs_occlusion_check = true;
                     if ev.hwnd_raw != 0 {
                         delta.destroyed_hwnds.push(ev.hwnd_raw);
                         if self.by_hwnd.remove(&ev.hwnd_raw).is_some() {
                             delta.windows_changed = true;
+                            all_location_only = false;
+                            delta.needs_occlusion_check = true;
+                        } else {
+                            let cls = window_class_name(HWND(ev.hwnd_raw as *mut _));
+                            if !is_non_occluding_transient_class(&cls) {
+                                all_location_only = false;
+                                delta.needs_occlusion_check = true;
+                                if is_critical_shell_overlay_class(&cls) {
+                                    delta.critical_overlay_event = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -701,6 +707,7 @@ impl WindowTracker {
                             rect = ?overlay_info.rect,
                             "EVENT_SYSTEM_FOREGROUND matched shell overlay directly"
                         );
+                        delta.critical_overlay_event = true;
                         delta.foreground_overlay = Some(overlay_info);
                     } else {
                         self.update_last_non_aurabar_foreground();
@@ -728,26 +735,72 @@ impl WindowTracker {
                     }
                 }
                 EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED => {
-                    all_location_only = false;
-                    delta.needs_occlusion_check = true;
-                    if ev.event == EVENT_OBJECT_HIDE {
-                        delta.show_or_hide_changed = true;
-                    }
-                    if ev.event == EVENT_OBJECT_CLOAKED {
-                        delta.cloak_changed = true;
-                    }
-                    if ev.hwnd_raw != 0 && self.by_hwnd.remove(&ev.hwnd_raw).is_some() {
+                    let removed = ev.hwnd_raw != 0 && self.by_hwnd.remove(&ev.hwnd_raw).is_some();
+                    if removed {
                         delta.windows_changed = true;
+                    }
+                    let cls = if ev.hwnd_raw != 0 {
+                        window_class_name(HWND(ev.hwnd_raw as *mut _))
+                    } else {
+                        String::new()
+                    };
+                    if removed || !is_non_occluding_transient_class(&cls) {
+                        all_location_only = false;
+                        delta.needs_occlusion_check = true;
+                        if ev.event == EVENT_OBJECT_HIDE {
+                            delta.show_or_hide_changed = true;
+                        } else {
+                            delta.cloak_changed = true;
+                        }
+                        if is_critical_shell_overlay_class(&cls) {
+                            delta.critical_overlay_event = true;
+                        }
+                    }
+                }
+                EVENT_OBJECT_NAMECHANGE => {
+                    // Title changes never alter monitor occlusion or overlay geometry.
+                    if ev.hwnd_raw != 0 && self.by_hwnd.contains_key(&ev.hwnd_raw) {
+                        let hwnd = HWND(ev.hwnd_raw as *mut _);
+                        let prev = self.by_hwnd.get(&ev.hwnd_raw);
+                        let seq = prev.map(|p| p.order_seq).unwrap_or(self.next_seq);
+                        if let Some(updated) = inspect_taskbar_window(
+                            hwnd,
+                            self.our_pid,
+                            shell_hwnd,
+                            desktop_hwnd,
+                            prev,
+                            self.active_hwnd_raw,
+                            seq,
+                        ) {
+                            if prev != Some(&updated) {
+                                self.by_hwnd.insert(ev.hwnd_raw, updated);
+                                delta.windows_changed = true;
+                            }
+                        }
                     }
                 }
                 EVENT_OBJECT_CREATE
                 | EVENT_OBJECT_SHOW
                 | EVENT_OBJECT_UNCLOAKED
-                | EVENT_OBJECT_NAMECHANGE
                 | EVENT_SYSTEM_MINIMIZESTART
                 | EVENT_SYSTEM_MINIMIZEEND => {
+                    if ev.hwnd_raw == 0 {
+                        continue;
+                    }
+                    let hwnd = HWND(ev.hwnd_raw as *mut _);
+                    let cls = window_class_name(hwnd);
+                    if is_non_occluding_transient_class(&cls) {
+                        continue;
+                    }
+                    if ev.event == EVENT_OBJECT_CREATE && !unsafe { IsWindowVisible(hwnd).as_bool() }
+                    {
+                        continue;
+                    }
                     all_location_only = false;
                     delta.needs_occlusion_check = true;
+                    if is_critical_shell_overlay_class(&cls) {
+                        delta.critical_overlay_event = true;
+                    }
                     if ev.event == EVENT_OBJECT_SHOW {
                         delta.show_or_hide_changed = true;
                     }
@@ -757,47 +810,49 @@ impl WindowTracker {
                     if matches!(ev.event, EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND) {
                         delta.minimize_changed = true;
                     }
-                    if ev.hwnd_raw != 0 {
-                        let hwnd = HWND(ev.hwnd_raw as *mut _);
-                        let prev = self.by_hwnd.get(&ev.hwnd_raw);
-                        let seq = prev.map(|p| p.order_seq).unwrap_or(self.next_seq);
-                        match inspect_taskbar_window(
-                            hwnd,
-                            self.our_pid,
-                            shell_hwnd,
-                            desktop_hwnd,
-                            prev,
-                            self.active_hwnd_raw,
-                            seq,
-                        ) {
-                            Some(updated) => {
-                                let is_new = prev.is_none();
-                                let differs = prev.map(|p| p != &updated).unwrap_or(true);
-                                if is_new {
-                                    self.next_seq += 1;
-                                }
-                                if differs {
-                                    self.by_hwnd.insert(ev.hwnd_raw, updated);
-                                    delta.windows_changed = true;
-                                }
+                    let prev = self.by_hwnd.get(&ev.hwnd_raw);
+                    let seq = prev.map(|p| p.order_seq).unwrap_or(self.next_seq);
+                    match inspect_taskbar_window(
+                        hwnd,
+                        self.our_pid,
+                        shell_hwnd,
+                        desktop_hwnd,
+                        prev,
+                        self.active_hwnd_raw,
+                        seq,
+                    ) {
+                        Some(updated) => {
+                            let is_new = prev.is_none();
+                            let differs = prev.map(|p| p != &updated).unwrap_or(true);
+                            if is_new {
+                                self.next_seq += 1;
                             }
-                            None => {
-                                if self.by_hwnd.remove(&ev.hwnd_raw).is_some() {
-                                    delta.windows_changed = true;
-                                }
+                            if differs {
+                                self.by_hwnd.insert(ev.hwnd_raw, updated);
+                                delta.windows_changed = true;
+                            }
+                        }
+                        None => {
+                            if self.by_hwnd.remove(&ev.hwnd_raw).is_some() {
+                                delta.windows_changed = true;
                             }
                         }
                     }
                 }
                 EVENT_OBJECT_LOCATIONCHANGE => {
-                    delta.needs_occlusion_check = true;
-                    if ev.hwnd_raw != 0
-                        && crate::shyness::occlusion::is_input_switcher_class(&window_class_name(
-                            HWND(ev.hwnd_raw as *mut _),
-                        ))
-                    {
-                        all_location_only = false;
-                        delta.show_or_hide_changed = true;
+                    if ev.hwnd_raw != 0 {
+                        let cls = window_class_name(HWND(ev.hwnd_raw as *mut _));
+                        if is_non_occluding_transient_class(&cls) {
+                            continue;
+                        }
+                        delta.needs_occlusion_check = true;
+                        if is_input_switcher_class(&cls) {
+                            all_location_only = false;
+                            delta.show_or_hide_changed = true;
+                            delta.critical_overlay_event = true;
+                        }
+                    } else {
+                        delta.needs_occlusion_check = true;
                     }
                     if let Some(prev) = self.by_hwnd.get(&ev.hwnd_raw) {
                         let hwnd = HWND(ev.hwnd_raw as *mut _);
@@ -926,5 +981,45 @@ mod tests {
             "Notepad",
             Some("C:\\Windows\\System32\\notepad.exe"),
         ));
+    }
+
+    #[test]
+    fn transient_and_critical_shell_overlay_classifiers() {
+        for cls in [
+            "tooltips_class32",
+            "SysShadow",
+            "MSCTFIME UI",
+            "IME",
+            "TopLevelWindowForOverflowXamlIsland",
+            "NotifyIconOverflowWindow",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "AuraBarSegmentWindow",
+            "AuraBarTooltipWindow",
+        ] {
+            assert!(
+                is_non_occluding_transient_class(cls),
+                "expected {cls} to be filtered as non-occluding transient class"
+            );
+        }
+        assert!(!is_non_occluding_transient_class("Chrome_WidgetWin_1"));
+        assert!(!is_non_occluding_transient_class("Windows.UI.Core.CoreWindow"));
+
+        for cls in [
+            "Windows.UI.Core.CoreWindow",
+            "XamlExplorerHostIslandWindow",
+            "ControlCenterWindow",
+            "Shell_InputSwitchTopLevelWindow",
+            "InputSwitchWindow",
+            "MultitaskingViewFrame",
+            "DV2ControlHost",
+            "ImmersiveLauncher",
+        ] {
+            assert!(
+                is_critical_shell_overlay_class(cls),
+                "expected {cls} to bypass burst coalescing"
+            );
+        }
+        assert!(!is_critical_shell_overlay_class("Chrome_WidgetWin_1"));
     }
 }

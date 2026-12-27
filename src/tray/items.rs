@@ -360,11 +360,9 @@ mod tests {
 
     #[test]
     fn dynamic_right_width_never_collides_with_center_across_dpis() {
-        let tray_cfg = TrayConfig {
-            clock_show_seconds: true,
-            padding: SizePreset::L,
-            ..TrayConfig::default()
-        };
+        let mut tray_cfg = TrayConfig::default();
+        tray_cfg.clock_show_seconds = true;
+        tray_cfg.padding = SizePreset::L;
         let taskbar_cfg = TaskbarConfig::default();
         let snap = TrayVisualSnapshot {
             clock_time: "23:59:59".to_string(),

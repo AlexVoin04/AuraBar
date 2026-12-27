@@ -2810,26 +2810,6 @@ fn restore_shell_tray_exstyle_inner(tray: HWND, force_strip_if_zero_alpha: bool)
     }
 }
 
-/// Toggles only `WS_EX_TRANSPARENT` on `Shell_TrayWnd` (without altering Z-order) while keeping
-/// `WS_EX_LAYERED` + `LWA_ALPHA == 0` enforced so it stays invisible during `Chevron.Invoke()`.
-pub fn set_shell_tray_transparent(transparent: bool) {
-    if !TASKBAR_HIDDEN.load(Ordering::SeqCst) && !SHELL_TRAY_WAKE_ACTIVE.load(Ordering::SeqCst) {
-        return;
-    }
-    let Some(tray) = primary_taskbar_hwnd() else {
-        return;
-    };
-    record_original_taskbar_style_once(tray);
-    unsafe {
-        let cur_ex = GetWindowLongPtrW(tray, GWL_EXSTYLE);
-        let next_ex = compute_donor_ex_style(cur_ex, !transparent);
-        if next_ex != cur_ex {
-            let _ = SetWindowLongPtrW(tray, GWL_EXSTYLE, next_ex);
-        }
-        let _ = SetLayeredWindowAttributes(tray, COLORREF(0), 0, LWA_ALPHA);
-    }
-}
-
 /// Toggles `WS_EX_TRANSPARENT` and `LWA_ALPHA` (`1` when hit-testable, `0` when click-through)
 /// on `Shell_TrayWnd`. When `hit_testable` is `true`, blocks reactive WinEvent rollback via
 /// `SHELL_TRAY_HIT_TEST_ACTIVE`, strips `WS_EX_TRANSPARENT`, sets `LWA_ALPHA = 1` (never `0`),
@@ -3147,60 +3127,6 @@ pub fn restore_and_hide_overflow_donor(hwnd_opt: Option<HWND>, send_inactive: bo
             strip_zero_alpha_layered_style(extra);
         }
     }
-}
-
-/// Restores an overflow donor window's original `GWL_EXSTYLE` / opacity WITHOUT hiding it,
-/// used when opening the real Windows 11 flyout in `overflow_mode = "native"`.
-pub fn restore_overflow_donor_visible_for_native(hwnd: HWND) {
-    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
-        return;
-    }
-    let hwnd_raw = hwnd.0 as isize;
-    if OVERFLOW_DONOR_ACTIVE.load(Ordering::SeqCst)
-        && OVERFLOW_DONOR_HWND.load(Ordering::SeqCst) == hwnd_raw
-        && OVERFLOW_DONOR_ACTIVE.swap(false, Ordering::SeqCst)
-    {
-        let _ = OVERFLOW_DONOR_HWND.swap(0, Ordering::SeqCst);
-        let had_custom_rgn = OVERFLOW_DONOR_HAS_CUSTOM_RGN.swap(false, Ordering::SeqCst);
-        let orig_ex = OVERFLOW_DONOR_ORIG_EXSTYLE.load(Ordering::SeqCst);
-        let had_attrs = OVERFLOW_DONOR_ORIG_HAD_LAYERED_ATTRS.swap(false, Ordering::SeqCst);
-        let orig_ck = OVERFLOW_DONOR_ORIG_COLORKEY.load(Ordering::SeqCst);
-        let orig_alpha = OVERFLOW_DONOR_ORIG_ALPHA.load(Ordering::SeqCst);
-        let orig_flags = OVERFLOW_DONOR_ORIG_LWA_FLAGS.load(Ordering::SeqCst);
-        let _ = OVERFLOW_DONOR_ORIG_HAS_RECT.swap(false, Ordering::SeqCst);
-        unsafe {
-            if had_custom_rgn {
-                let _ = SetWindowRgn(hwnd, None, false);
-            }
-            if ((orig_ex as u32) & WS_EX_LAYERED.0) != 0 {
-                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_ex);
-                if had_attrs {
-                    let _ = SetLayeredWindowAttributes(
-                        hwnd,
-                        COLORREF(orig_ck),
-                        orig_alpha,
-                        LAYERED_WINDOW_ATTRIBUTES_FLAGS(orig_flags),
-                    );
-                } else {
-                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-                }
-            } else {
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_ex);
-            }
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
-        return;
-    }
-    strip_zero_alpha_layered_style(hwnd);
 }
 
 /// Returns `Shell_TrayWnd` to its suppressed steady-state after an invisible overflow wake.

@@ -1,17 +1,24 @@
 # AuraBar
 
-**AuraBar** — легковесная нативная замена панели задач и меню «Пуск» для Windows 11 на Rust (Win32 / DWM Acrylic / Direct2D / DirectWrite / WIC / COM / Shell), работающая строго в user-space без DLL-инжекта и хуков внутрь `explorer.exe`.
+**AuraBar** — легковесная нативная замена панели задач и меню «Пуск» для Windows 11 на Rust (Win32 / DWM Acrylic / Direct2D / DirectWrite / WIC / COM / Shell / TSF), работающая строго в user-space без DLL-инжекта и хуков внутрь `explorer.exe`.
 
-## Статус проекта
+## Статус и возможности
 
-- **Этапы 1–2 — готовы:** фундамент и failsafe-восстановление штатной панели, мультимониторность и Per-Monitor DPI v2, плавающие сегменты с DWM Acrylic, отслеживание окон через `SetWinEventHook`, WIC-кэш иконок, центральный сегмент с объединением при переполнении, нативное Fluent-меню ПКМ с user-space Jump Lists, анти-мерцающий Intelli-Hide (`ShynessStateMachine` с полноширинной keep-alive зоной) и поддержка экрана «Представление задач» (`Win+Tab`) через `ZBID_UIACCESS`.
-- **Этапы 3–4 — в работе:** правый системный сегмент (часы, раскладка, CoreAudio громкость, сеть, UIA-трей), двухколоночное меню «Пуск», окно настроек и автозапуск.
+- **Этапы 1–3, Стабилизация А и Нативный трей Б (Б.1 + Б.2) — завершены:**
+  - **Фундамент и безопасность:** мультимониторность (включая отрицательные координаты `DISPLAY2`), Per-Monitor DPI v2, плавающие сегменты с DWM Acrylic / Mica / SWCA, многоуровневый failsafe-возврат штатной панели Windows.
+  - **Центральный сегмент и Intelli-Hide:** отслеживание окон через `SetWinEventHook`, WIC-кэш иконок, объединение при переполнении, тёмное Fluent-меню ПКМ с user-space Jump Lists, анти-мерцающий `ShynessStateMachine` с полноширинной keep-alive зоной, поддержка `Task View` (`Win+Tab`, слой `ZBID_UIACCESS`), `Start` (`IAppVisibility`), `Search` (`Win+S`) с автоподъёмом над панелью, `QuickSettings` (`Win+A`) и `NotificationCenter` (`Win+N`).
+  - **Нативный трей (`WM_COPYDATA`):** user-space прокси `Shell_TrayWnd` (`TrayIconHost`) с прямым `PostMessageW`-диспатчем кликов, мгновенной тёмной Fluent-сеткой `^`, закреплёнными иконками (событийная синхронизация с `NotifyIconSettings`, 0% CPU в простое) и минимальным изолированным UIA-fallback (`Opera`/`NVIDIA`, `callback_message == 0`).
+  - **Системные виджеты и раскладка:** часы/дата, CoreAudio-громкость (колесо мыши, mute), сеть (`Ethernet` / `Wi-Fi` / `Offline`), Fluent-меню переключения раскладки клавиатуры через COM TSF (`ITfInputProcessorProfileMgr`) по клику на `РУС`/`ENG`, пробуждение панели по `Win+Space` и защищённые Fluent-подсказки.
+- **Этап 4 — следующий:** двухколоночное меню «Пуск», легковесное окно настроек и автозапуск.
 
-Подробная архитектура, список крейтов/feature-флагов и диаграмма состояний: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Документация проекта:
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — подробная архитектура, список зависимостей/feature-флагов, структура модулей и диаграмма состояний.
+- [AGENTS.md](AGENTS.md) — справочник-инструкция и критические Win32-инварианты для ИИ-агентов.
+- [CHANGELOG.md](CHANGELOG.md) — хронология завершённых этапов.
 
 ---
 
-## Сборка и запуск в режиме разработки
+## Сборка, CLI-флаги и запуск в режиме разработки
 
 Требуется Rust (`rust-version = 1.85+`) с тулчейном `x86_64-pc-windows-msvc` под Windows 11.
 
@@ -19,11 +26,17 @@
 # Проверка окружения без скрытия штатной панели (DPI, мониторы, конфиг, D2D/DWrite/WIC, UIAccess)
 cargo run --target x86_64-pc-windows-msvc -- --check-env
 
+# Диагностический снимок иконок через временный TrayIconHost с возвратом Explorer
+cargo run --target x86_64-pc-windows-msvc -- --dump-tray-host
+
 # Безопасный debug-запуск без скрытия штатной панели Windows
 cargo run --target x86_64-pc-windows-msvc -- --no-hide-native
 
 # Обычный debug-запуск (скрывает штатную панель и восстанавливает её при выходе)
 cargo run --target x86_64-pc-windows-msvc
+
+# Запуск с альтернативным файлом конфигурации
+cargo run --target x86_64-pc-windows-msvc -- --config C:\path\to\config.toml
 
 # Включение подробных логов
 $env:RUST_LOG = "aurabar=debug"
@@ -32,6 +45,17 @@ cargo run --target x86_64-pc-windows-msvc -- --no-hide-native
 # Запуск unit-тестов
 cargo test --target x86_64-pc-windows-msvc
 ```
+
+### Справка по CLI-флагам
+
+| Флаг | Назначение |
+| --- | --- |
+| `--check-env` | Read-only диагностика окружения (DPI, мониторы, конфиг, D2D/DWrite/WIC, статус `UIAccess`) |
+| `--dump-tray-host` | Запуск временного `TrayIconHost`, однократная рассылка `TaskbarCreated`, дамп иконок и возврат в `explorer.exe` |
+| `--restore` | Принудительное восстановление штатной панели задач Windows (`Shell_TrayWnd` / `Secondary`) и выход |
+| `--no-hide-native` | Запуск `AuraBar` без скрытия штатной панели Windows (режим разработки) |
+| `--config <PATH>` | Использование указанного `config.toml` вместо `%APPDATA%\AuraBar\config.toml` |
+| `-h`, `--help` | Вывод справки по аргументам |
 
 ---
 

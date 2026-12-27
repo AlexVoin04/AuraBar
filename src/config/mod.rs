@@ -70,6 +70,19 @@ impl AuraConfig {
         self.tray.overflow_tile_size_dip = self.tray.overflow_tile_size_dip.clamp(min_tile_size, 48.0);
         self.tray.max_pinned_icons = self.tray.max_pinned_icons.clamp(0, 16);
 
+        if let Some(old_backend) = self.tray.legacy_backend.take() {
+            tracing::warn!(
+                deprecated_backend = %old_backend,
+                "Ignoring deprecated [tray].backend; TrayIconHost is always used"
+            );
+        }
+        if let Some(old_overflow_mode) = self.tray.legacy_overflow_mode.take() {
+            tracing::warn!(
+                deprecated_overflow_mode = %old_overflow_mode,
+                "Ignoring deprecated [tray].overflow_mode; AuraBar overflow grid is always used"
+            );
+        }
+
         self.start_menu.max_pinned_items = self.start_menu.max_pinned_items.clamp(1, 20);
     }
 
@@ -334,27 +347,10 @@ impl Default for ShynessConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum TrayBackend {
-    #[default]
-    Host,
-    Uia,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
 pub enum OverflowStyle {
     #[default]
     Grid,
     List,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum OverflowMode {
-    #[default]
-    #[serde(alias = "custom", alias = "grid", alias = "auto")]
-    Aurabar,
-    Native,
 }
 
 fn default_overflow_icon_size_dip() -> f32 {
@@ -376,8 +372,9 @@ fn default_max_pinned_icons() -> usize {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrayConfig {
-    #[serde(default, alias = "tray_backend")]
-    pub backend: TrayBackend,
+    /// Deprecated `[tray].backend` / `tray_backend` field kept strictly for backward-compatible parsing.
+    #[serde(default, rename = "backend", alias = "tray_backend", skip_serializing)]
+    legacy_backend: Option<String>,
     pub show_on_secondary_monitors: bool,
     pub show_chevron: bool,
     #[serde(default = "default_show_pinned_icons")]
@@ -394,8 +391,9 @@ pub struct TrayConfig {
     pub clock_show_seconds: bool,
     pub volume_wheel_step: f32,
     pub padding: SizePreset,
-    #[serde(default)]
-    pub overflow_mode: OverflowMode,
+    /// Deprecated `[tray].overflow_mode` field kept strictly for backward-compatible parsing.
+    #[serde(default, rename = "overflow_mode", skip_serializing)]
+    legacy_overflow_mode: Option<String>,
     #[serde(default)]
     pub overflow_style: OverflowStyle,
     #[serde(default)]
@@ -409,7 +407,7 @@ pub struct TrayConfig {
 impl Default for TrayConfig {
     fn default() -> Self {
         Self {
-            backend: TrayBackend::Host,
+            legacy_backend: None,
             show_on_secondary_monitors: true,
             show_chevron: true,
             show_pinned_icons: default_show_pinned_icons(),
@@ -423,7 +421,7 @@ impl Default for TrayConfig {
             clock_show_seconds: false,
             volume_wheel_step: 0.02,
             padding: SizePreset::M,
-            overflow_mode: OverflowMode::Aurabar,
+            legacy_overflow_mode: None,
             overflow_style: OverflowStyle::Grid,
             overflow_ignore: Vec::new(),
             overflow_icon_size_dip: default_overflow_icon_size_dip(),
@@ -667,7 +665,6 @@ enabled = true
         assert!(partial_tray.tray.clock_show_seconds);
         assert!((partial_tray.tray.volume_wheel_step - 0.05).abs() < 1e-6);
         assert_eq!(partial_tray.tray.padding, SizePreset::S);
-        assert_eq!(partial_tray.tray.overflow_mode, OverflowMode::Aurabar);
         assert_eq!(partial_tray.tray.overflow_style, OverflowStyle::Grid);
         assert!(partial_tray.tray.overflow_ignore.is_empty());
         assert!((partial_tray.tray.overflow_icon_size_dip - 16.0).abs() < 1e-6);
@@ -676,8 +673,7 @@ enabled = true
         let custom_overflow = AuraConfig::load_from_str(
             "[tray]\noverflow_mode = \"native\"\noverflow_style = \"list\"\noverflow_ignore = [\"Foo\", \"Bar\"]\noverflow_icon_size_dip = 20.0\noverflow_tile_size_dip = 24.0\n",
         )
-        .expect("parse custom tray overflow config");
-        assert_eq!(custom_overflow.tray.overflow_mode, OverflowMode::Native);
+        .expect("parse custom tray overflow config with deprecated overflow_mode");
         assert_eq!(custom_overflow.tray.overflow_style, OverflowStyle::List);
         assert_eq!(
             custom_overflow.tray.overflow_ignore,
@@ -687,8 +683,7 @@ enabled = true
         assert!((custom_overflow.tray.overflow_tile_size_dip - 28.0).abs() < 1e-6);
 
         let aurabar_mode = AuraConfig::load_from_str("[tray]\noverflow_mode = \"aurabar\"\n")
-            .expect("parse aurabar overflow_mode");
-        assert_eq!(aurabar_mode.tray.overflow_mode, OverflowMode::Aurabar);
+            .expect("parse deprecated aurabar overflow_mode");
         assert!(aurabar_mode.tray.show_pinned_icons);
         assert!(!aurabar_mode.tray.show_pinned_on_secondary_monitors);
         assert_eq!(aurabar_mode.tray.max_pinned_icons, 8);
@@ -704,7 +699,6 @@ enabled = true
         assert!(legacy_tray.tray.show_pinned_icons);
         assert!(!legacy_tray.tray.show_pinned_on_secondary_monitors);
         assert_eq!(legacy_tray.tray.max_pinned_icons, 8);
-        assert_eq!(legacy_tray.tray.overflow_mode, OverflowMode::Aurabar);
 
         // Explicit custom values including out-of-range max_pinned_icons (> 16).
         let custom = AuraConfig::load_from_str(
@@ -723,24 +717,20 @@ enabled = true
     }
 
     #[test]
-    fn tray_backend_defaults_to_host_and_supports_uia_fallback() {
-        assert_eq!(TrayConfig::default().backend, TrayBackend::Host);
-
-        let legacy = AuraConfig::load_from_str("[tray]\nshow_chevron = true\n")
-            .expect("parse legacy config without backend");
-        assert_eq!(legacy.tray.backend, TrayBackend::Host);
-
-        let host = AuraConfig::load_from_str("[tray]\nbackend = \"host\"\n")
-            .expect("parse backend = host");
-        assert_eq!(host.tray.backend, TrayBackend::Host);
-
-        let uia = AuraConfig::load_from_str("[tray]\nbackend = \"uia\"\n")
-            .expect("parse backend = uia");
-        assert_eq!(uia.tray.backend, TrayBackend::Uia);
+    fn deprecated_tray_backend_and_overflow_mode_are_ignored_and_not_reserialized() {
+        let legacy = AuraConfig::load_from_str(
+            "[tray]\nbackend = \"uia\"\noverflow_mode = \"native\"\nshow_chevron = true\n",
+        )
+        .expect("parse deprecated backend and overflow_mode");
+        assert_eq!(legacy.tray, TrayConfig::default());
 
         let alias_uia = AuraConfig::load_from_str("[tray]\ntray_backend = \"uia\"\n")
-            .expect("parse tray_backend alias");
-        assert_eq!(alias_uia.tray.backend, TrayBackend::Uia);
+            .expect("parse deprecated tray_backend alias");
+        assert_eq!(alias_uia.tray, TrayConfig::default());
+
+        let serialized = toml::to_string_pretty(&legacy).expect("serialize normalized config");
+        assert!(!serialized.contains("backend"));
+        assert!(!serialized.contains("overflow_mode"));
     }
 
     #[test]

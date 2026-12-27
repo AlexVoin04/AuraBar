@@ -113,7 +113,6 @@ pub enum ShellOverlayKind {
     Search,
     QuickSettings,
     NotificationCenter,
-    TrayOverflow,
     InputSwitcher,
 }
 
@@ -125,7 +124,6 @@ pub enum ActiveShellOverlay {
     Search { hmonitor_raw: isize },
     QuickSettings { hmonitor_raw: isize },
     NotificationCenter { hmonitor_raw: isize },
-    TrayOverflow { hmonitor_raw: isize },
     InputSwitcher { hmonitor_raw: isize },
     TaskView,
 }
@@ -141,7 +139,6 @@ impl ActiveShellOverlay {
             Self::Search { .. } => Some(ShellOverlayKind::Search),
             Self::QuickSettings { .. } => Some(ShellOverlayKind::QuickSettings),
             Self::NotificationCenter { .. } => Some(ShellOverlayKind::NotificationCenter),
-            Self::TrayOverflow { .. } => Some(ShellOverlayKind::TrayOverflow),
             Self::InputSwitcher { .. } => Some(ShellOverlayKind::InputSwitcher),
             Self::None | Self::TaskView => None,
         }
@@ -153,7 +150,6 @@ impl ActiveShellOverlay {
             | Self::Search { hmonitor_raw }
             | Self::QuickSettings { hmonitor_raw }
             | Self::NotificationCenter { hmonitor_raw }
-            | Self::TrayOverflow { hmonitor_raw }
             | Self::InputSwitcher { hmonitor_raw } => Some(hmonitor_raw),
             Self::None | Self::TaskView => None,
         }
@@ -169,7 +165,6 @@ impl ActiveShellOverlay {
             | Self::Search { hmonitor_raw }
             | Self::QuickSettings { hmonitor_raw }
             | Self::NotificationCenter { hmonitor_raw }
-            | Self::TrayOverflow { hmonitor_raw }
             | Self::InputSwitcher { hmonitor_raw } => {
                 hmonitor_raw == 0 || hmonitor_raw == target_hmonitor_raw
             }
@@ -328,7 +323,7 @@ pub fn is_classic_start_class(class_name: &str) -> bool {
 }
 
 /// Classifies a window as `Start`, `Search`, `QuickSettings`, `NotificationCenter`,
-/// `TrayOverflow`, or `InputSwitcher` using its executable path, window class, and title.
+/// or `InputSwitcher` using its executable path, window class, and title.
 pub fn classify_shell_overlay_by_exe_class_title(
     exe_path: Option<&str>,
     class_name: &str,
@@ -337,9 +332,6 @@ pub fn classify_shell_overlay_by_exe_class_title(
 ) -> Option<ShellOverlayKind> {
     if is_input_switcher_class(class_name) && is_input_switcher_host_exe(exe_path) {
         return Some(ShellOverlayKind::InputSwitcher);
-    }
-    if is_tray_overflow_class(class_name) {
-        return Some(ShellOverlayKind::TrayOverflow);
     }
     if is_start_overlay_exe(exe_path) || is_classic_start_class(class_name) {
         return Some(ShellOverlayKind::Start);
@@ -397,7 +389,6 @@ fn overlay_from_kind(kind: ShellOverlayKind, hmonitor_raw: isize) -> ActiveShell
         ShellOverlayKind::NotificationCenter => {
             ActiveShellOverlay::NotificationCenter { hmonitor_raw }
         }
-        ShellOverlayKind::TrayOverflow => ActiveShellOverlay::TrayOverflow { hmonitor_raw },
         ShellOverlayKind::InputSwitcher => ActiveShellOverlay::InputSwitcher { hmonitor_raw },
     }
 }
@@ -584,25 +575,6 @@ pub fn resolve_monitors_occlusion_with_launcher(
     launcher_visible: bool,
     fallback_start_hmonitor_raw: isize,
 ) -> OcclusionEvaluation {
-    resolve_monitors_occlusion_with_launcher_and_probe(
-        targets,
-        windows,
-        launcher_visible,
-        fallback_start_hmonitor_raw,
-        false,
-    )
-}
-
-/// Pure evaluator extending `resolve_monitors_occlusion_with_launcher` with
-/// `overflow_donor_probe_active`: when `true`, suppresses `ActiveShellOverlay::TrayOverflow`
-/// transitions while AuraBar internally wakes `0x3027E` so monitor occlusion never thrashes.
-pub fn resolve_monitors_occlusion_with_launcher_and_probe(
-    targets: &[MonitorOcclusionTarget],
-    windows: &[WindowSnapshot],
-    launcher_visible: bool,
-    fallback_start_hmonitor_raw: isize,
-    overflow_donor_probe_active: bool,
-) -> OcclusionEvaluation {
     if targets.is_empty() {
         return OcclusionEvaluation {
             active_overlay: ActiveShellOverlay::None,
@@ -708,7 +680,6 @@ pub fn resolve_monitors_occlusion_with_launcher_and_probe(
     let mut first_search: Option<(usize, ShellOverlayWindowInfo)> = None;
     let mut first_qs: Option<ShellOverlayWindowInfo> = None;
     let mut first_nc: Option<ShellOverlayWindowInfo> = None;
-    let mut first_tray_overflow: Option<ShellOverlayWindowInfo> = None;
     let mut first_input_switcher: Option<ShellOverlayWindowInfo> = None;
     let input_switcher_is_fg = !start_is_fg
         && !search_is_fg
@@ -829,23 +800,6 @@ pub fn resolve_monitors_occlusion_with_launcher_and_probe(
                     });
                 }
             }
-            Some(ShellOverlayKind::TrayOverflow)
-                if !overflow_donor_probe_active && first_tray_overflow.is_none() =>
-            {
-                if win.rect.width() > 32 && win.rect.height() > 32 {
-                    let overlay = ActiveShellOverlay::TrayOverflow {
-                        hmonitor_raw: win.monitor_raw,
-                    };
-                    first_tray_overflow = Some(ShellOverlayWindowInfo {
-                        overlay,
-                        hwnd_raw: win.hwnd_raw,
-                        process_name,
-                        class_name: win.class_name.clone(),
-                        title: win.title.clone(),
-                        rect: win.rect,
-                    });
-                }
-            }
             _ => {}
         }
     }
@@ -908,12 +862,9 @@ pub fn resolve_monitors_occlusion_with_launcher_and_probe(
         }
     }
 
-    // Step 3 (Z-order fallback): InputSwitcher or TrayOverflow when no foreground overlay or launcher is active.
+    // Step 3 (Z-order fallback): InputSwitcher when no foreground overlay or launcher is active.
     if !active_overlay.is_active() {
         if let Some(info) = first_input_switcher {
-            active_overlay = info.overlay;
-            overlay_info = Some(info);
-        } else if let Some(info) = first_tray_overflow {
             active_overlay = info.overlay;
             overlay_info = Some(info);
         }
@@ -929,6 +880,7 @@ pub fn resolve_monitors_occlusion_with_launcher_and_probe(
         }
         if win.is_tool_or_noactivate
             || IGNORED_OCCLUSION_CLASSES.contains(&win.class_name.as_str())
+            || is_tray_overflow_class(&win.class_name)
             || is_classic_start_class(&win.class_name)
             || is_shell_overlay_host_exe(win.exe_path.as_deref())
         {
@@ -1026,7 +978,10 @@ fn inspect_shell_overlay_hwnd(
     pending_kind_hint: Option<ShellOverlayKind>,
     allow_small_or_cloaked_if_fg: bool,
 ) -> Option<ShellOverlayWindowInfo> {
-    if hwnd.is_invalid() || unsafe { IsIconic(hwnd).as_bool() } {
+    if hwnd.is_invalid()
+        || !unsafe { IsWindowVisible(hwnd).as_bool() }
+        || unsafe { IsIconic(hwnd).as_bool() }
+    {
         return None;
     }
     let pid = window_process_id(hwnd);
@@ -1046,7 +1001,6 @@ fn inspect_shell_overlay_hwnd(
         return None;
     }
 
-    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
     let cloaked = is_window_cloaked(hwnd);
     let rect = overlay_window_bounds(hwnd).unwrap_or_else(|| RectPx::new(0, 0, 0, 0));
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -1061,7 +1015,7 @@ fn inspect_shell_overlay_hwnd(
             class = %class_name,
             process = %process_name,
             rect = ?rect,
-            visible,
+            visible = true,
             cloaked,
             hmonitor = hmon_raw,
             "Inspected InputSwitcher candidate window"
@@ -1072,17 +1026,13 @@ fn inspect_shell_overlay_hwnd(
             hwnd = format_args!("0x{:X}", hwnd.0 as isize),
             class = %class_name,
             process = %process_name,
-            visible,
+            visible = true,
             cloaked,
             rect = ?rect,
             hmonitor = hmon_raw,
             launcher_visible = ?launcher_visible,
             "Inspected shell overlay window"
         );
-    }
-
-    if !visible {
-        return None;
     }
 
     match kind {
@@ -1101,15 +1051,6 @@ fn inspect_shell_overlay_hwnd(
                 return None;
             }
         }
-        ShellOverlayKind::TrayOverflow => {
-            if is_overflow_donor_probe_active() {
-                return None;
-            }
-            let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-            if cloaked || unsafe { is_invisible_layered(hwnd, ex_style) } {
-                return None;
-            }
-        }
         ShellOverlayKind::InputSwitcher => {
             let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
             if cloaked || (ex_style & WS_EX_TRANSPARENT.0) != 0 {
@@ -1123,9 +1064,7 @@ fn inspect_shell_overlay_hwnd(
         }
     }
 
-    let min_size_ok = if kind == ShellOverlayKind::TrayOverflow {
-        rect.width() > 32 && rect.height() > 32
-    } else if kind == ShellOverlayKind::InputSwitcher {
+    let min_size_ok = if kind == ShellOverlayKind::InputSwitcher {
         rect.width() > 16 && rect.height() > 16
     } else {
         is_large_overlay_rect(rect)
@@ -1196,10 +1135,7 @@ pub fn probe_foreground_shell_overlay_with_hint(
             inspect_shell_overlay_hwnd(cand, None, launcher_visible, pending_kind_hint, true)
         {
             if is_large_overlay_rect(info.rect)
-                || matches!(
-                    info.overlay.kind(),
-                    Some(ShellOverlayKind::TrayOverflow | ShellOverlayKind::InputSwitcher)
-                )
+                || info.overlay.kind() == Some(ShellOverlayKind::InputSwitcher)
             {
                 return Some(info);
             }
@@ -1236,9 +1172,6 @@ pub fn find_shell_overlay_window(
                 inspect_shell_overlay_hwnd(cand, Some(kind), launcher_visible, Some(kind), true)
             {
                 if is_large_overlay_rect(info.rect)
-                    || (kind == ShellOverlayKind::TrayOverflow
-                        && info.rect.width() > 32
-                        && info.rect.height() > 32)
                     || (kind == ShellOverlayKind::InputSwitcher
                         && info.rect.width() > 16
                         && info.rect.height() > 16)
@@ -1272,10 +1205,6 @@ pub fn find_shell_overlay_window(
             w!("Windows.UI.Core.CoreWindow"),
             w!("XamlExplorerHostIslandWindow"),
         ],
-        ShellOverlayKind::TrayOverflow => &[
-            w!("TopLevelWindowForOverflowXamlIsland"),
-            w!("NotifyIconOverflowWindow"),
-        ],
         ShellOverlayKind::InputSwitcher => &[
             w!("Shell_InputSwitchTopLevelWindow"),
             w!("InputSwitchWindow"),
@@ -1294,6 +1223,9 @@ pub fn find_shell_overlay_window(
                 break;
             }
             prev = Some(hwnd);
+            if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+                continue;
+            }
 
             let require_large = true;
             if let Some(info) = inspect_shell_overlay_hwnd(
@@ -1303,9 +1235,7 @@ pub fn find_shell_overlay_window(
                 Some(kind),
                 !require_large,
             ) {
-                let sized_ok = if kind == ShellOverlayKind::TrayOverflow {
-                    info.rect.width() > 32 && info.rect.height() > 32
-                } else if kind == ShellOverlayKind::InputSwitcher {
+                let sized_ok = if kind == ShellOverlayKind::InputSwitcher {
                     info.rect.width() > 16 && info.rect.height() > 16
                 } else {
                     is_large_overlay_rect(info.rect)
@@ -1679,7 +1609,6 @@ pub fn select_shell_overlay_deterministic(
     fallback_start_hmonitor_raw: isize,
     start_win: Option<(usize, ShellOverlayWindowInfo)>,
     search_win: Option<(usize, ShellOverlayWindowInfo)>,
-    tray_overflow: Option<ShellOverlayWindowInfo>,
     pending_kind_hint: Option<ShellOverlayKind>,
 ) -> (ActiveShellOverlay, Option<ShellOverlayWindowInfo>, &'static str) {
     // Step 1: Foreground window has highest priority.
@@ -1736,10 +1665,6 @@ pub fn select_shell_overlay_deterministic(
                 let ov = fg.overlay;
                 return (ov, Some(fg), "step1_fg_notification_center");
             }
-            Some(ShellOverlayKind::TrayOverflow) => {
-                let ov = fg.overlay;
-                return (ov, Some(fg), "step1_fg_tray_overflow");
-            }
             Some(ShellOverlayKind::InputSwitcher) => {
                 let ov = fg.overlay;
                 return (ov, Some(fg), "step1_fg_input_switcher");
@@ -1766,11 +1691,6 @@ pub fn select_shell_overlay_deterministic(
     }
 
     // Step 3: EnumWindows Z-order fallback (top-to-bottom).
-    if let Some(ov) = tray_overflow {
-        let active = ov.overlay;
-        return (active, Some(ov), "step3_zorder_tray_overflow");
-    }
-
     if pending_kind_hint == Some(ShellOverlayKind::Start) {
         if let Some((_, sw)) = start_win {
             return (sw.overlay, Some(sw), "step3_zorder_pending_start");
@@ -1778,8 +1698,6 @@ pub fn select_shell_overlay_deterministic(
     } else if pending_kind_hint == Some(ShellOverlayKind::Search) {
         match (start_win, search_win) {
             (Some((sz, sw)), Some((qz, qw))) => {
-                // Only select Search when it is actually above Start in Z-order and sized;
-                // otherwise prioritize StartMenuExperienceHost over background SearchHost.
                 if qz < sz && is_large_overlay_rect(qw.rect) {
                     return (qw.overlay, Some(qw), "step3_zorder_search_above_start");
                 }
@@ -1798,46 +1716,6 @@ pub fn select_shell_overlay_deterministic(
     (ActiveShellOverlay::None, None, "none")
 }
 
-/// Pure wrapper over [`select_shell_overlay_deterministic`] suppressing `ActiveShellOverlay::TrayOverflow`
-/// transitions (from both foreground and Z-order candidates) while `overflow_donor_probe_active == true`.
-#[allow(clippy::too_many_arguments)]
-pub fn select_shell_overlay_deterministic_with_probe(
-    fg_info: Option<ShellOverlayWindowInfo>,
-    fg_is_search_process: bool,
-    launcher_visible: Option<bool>,
-    fallback_start_hmonitor_raw: isize,
-    start_win: Option<(usize, ShellOverlayWindowInfo)>,
-    search_win: Option<(usize, ShellOverlayWindowInfo)>,
-    tray_overflow: Option<ShellOverlayWindowInfo>,
-    pending_kind_hint: Option<ShellOverlayKind>,
-    overflow_donor_probe_active: bool,
-) -> (ActiveShellOverlay, Option<ShellOverlayWindowInfo>, &'static str) {
-    let eff_fg_info = if overflow_donor_probe_active
-        && fg_info
-            .as_ref()
-            .is_some_and(|i| i.overlay.kind() == Some(ShellOverlayKind::TrayOverflow))
-    {
-        None
-    } else {
-        fg_info
-    };
-    let eff_tray_overflow = if overflow_donor_probe_active {
-        None
-    } else {
-        tray_overflow
-    };
-    select_shell_overlay_deterministic(
-        eff_fg_info,
-        fg_is_search_process,
-        launcher_visible,
-        fallback_start_hmonitor_raw,
-        start_win,
-        search_win,
-        eff_tray_overflow,
-        pending_kind_hint,
-    )
-}
-
 struct OcclusionScanCtx<'a> {
     our_pid: u32,
     shell_hwnd: HWND,
@@ -1849,13 +1727,11 @@ struct OcclusionScanCtx<'a> {
     fg_is_shell_overlay_host: bool,
     launcher_visible: Option<bool>,
     pending_kind_hint: Option<ShellOverlayKind>,
-    suppress_tray_overflow: bool,
     targets: &'a [MonitorOcclusionTarget],
     z_index: usize,
     task_view_overlay: Option<ShellOverlayWindowInfo>,
     first_start_window: Option<(usize, ShellOverlayWindowInfo)>,
     first_search_window: Option<(usize, ShellOverlayWindowInfo)>,
-    first_tray_overflow: Option<ShellOverlayWindowInfo>,
     first_input_switcher: Option<ShellOverlayWindowInfo>,
     occluded: Vec<Option<OccludingWindowInfo>>,
 }
@@ -1882,8 +1758,10 @@ unsafe extern "system" fn occlusion_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOO
     }
 
     let class_name = window_class_name(hwnd);
-    // Explicitly ignore native Windows taskbars even when Shell_TrayWnd stays IsWindowVisible == true.
-    if crate::win32::failsafe::is_native_taskbar_class(&class_name) {
+    // Explicitly ignore native Windows taskbars and overflow donor windows before any DWM/OpenProcess probes.
+    if crate::win32::failsafe::is_native_taskbar_class(&class_name)
+        || is_tray_overflow_class(&class_name)
+    {
         return BOOL(1);
     }
 
@@ -1891,24 +1769,20 @@ unsafe extern "system" fn occlusion_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOO
     ctx.z_index = ctx.z_index.saturating_add(1);
 
     let is_classic_start = is_classic_start_class(&class_name);
-    let is_tray_overflow = is_tray_overflow_class(&class_name);
     let is_control_center = is_control_center_class(&class_name);
     let is_input_switcher = is_input_switcher_class(&class_name);
 
-    // Inspect Start / Search / QuickSettings / NotificationCenter / TrayOverflow / InputSwitcher
+    // Inspect Start / Search / QuickSettings / NotificationCenter / InputSwitcher
     // BEFORE filtering layered/transparent chrome, and never treat them as regular occluders.
     let matches_fg_overlay = ctx.fg_is_shell_overlay_host
         && (hwnd == ctx.fg_hwnd || hwnd == ctx.fg_root_owner || pid == ctx.fg_pid);
     if matches_fg_overlay
         || is_classic_start
         || is_control_center
-        || is_tray_overflow
         || is_input_switcher
         || is_candidate_shell_overlay_class(&class_name)
     {
         let owned_exe = if matches_fg_overlay {
-            None
-        } else if is_tray_overflow {
             None
         } else {
             process_image_path(pid)
@@ -1922,7 +1796,6 @@ unsafe extern "system" fn occlusion_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOO
         let is_shell_host = is_shell_overlay_host_exe(exe_opt)
             || is_classic_start
             || is_control_center
-            || is_tray_overflow
             || is_input_switcher_win;
 
         if is_shell_host {
@@ -1988,27 +1861,6 @@ unsafe extern "system" fn occlusion_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOO
                                 rect: win_rect,
                             });
                         }
-                    }
-                }
-                Some(ShellOverlayKind::TrayOverflow)
-                    if !ctx.suppress_tray_overflow && ctx.first_tray_overflow.is_none() =>
-                {
-                    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-                    if !cloaked
-                        && !is_invisible_layered(hwnd, ex_style)
-                        && win_rect.width() > 32
-                        && win_rect.height() > 32
-                    {
-                        ctx.first_tray_overflow = Some(ShellOverlayWindowInfo {
-                            overlay: ActiveShellOverlay::TrayOverflow {
-                                hmonitor_raw: hmon_raw,
-                            },
-                            hwnd_raw: hwnd.0 as isize,
-                            process_name,
-                            class_name,
-                            title,
-                            rect: win_rect,
-                        });
                     }
                 }
                 Some(ShellOverlayKind::Start) if ctx.first_start_window.is_none() => {
@@ -2174,15 +2026,6 @@ unsafe extern "system" fn occlusion_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOO
                 rect: win_rect,
                 is_zoomed,
             };
-            debug!(
-                hmonitor = target.hmonitor_raw,
-                hwnd = format_args!("0x{:X}", info.hwnd_raw),
-                class = %info.class_name,
-                title = %info.title,
-                rect = ?info.rect,
-                is_zoomed = info.is_zoomed,
-                "Occlusion detected"
-            );
             ctx.occluded[idx] = Some(info);
         }
     }
@@ -2256,7 +2099,6 @@ pub fn evaluate_monitors_occlusion_with_hints_and_pending(
         .unwrap_or("")
         .to_string();
 
-    let suppress_tray_overflow = is_overflow_donor_probe_active();
     let mut ctx = OcclusionScanCtx {
         our_pid: unsafe { GetCurrentProcessId() },
         shell_hwnd: unsafe { GetShellWindow() },
@@ -2268,13 +2110,11 @@ pub fn evaluate_monitors_occlusion_with_hints_and_pending(
         fg_is_shell_overlay_host,
         launcher_visible,
         pending_kind_hint,
-        suppress_tray_overflow,
         targets,
         z_index: 0,
         task_view_overlay: None,
         first_start_window: None,
         first_search_window: None,
-        first_tray_overflow: None,
         first_input_switcher: None,
         occluded: vec![None; targets.len()],
     };
@@ -2338,35 +2178,20 @@ pub fn evaluate_monitors_occlusion_with_hints_and_pending(
             }
         }
 
-        let mut tray_overflow = if suppress_tray_overflow {
-            None
-        } else {
-            ctx.first_tray_overflow
-        };
-        if !suppress_tray_overflow
-            && tray_overflow.is_none()
-            && fg_info.is_none()
-            && launcher_visible != Some(true)
-        {
-            tray_overflow = find_shell_overlay_window(ShellOverlayKind::TrayOverflow, launcher_visible);
-        }
-
         let mut input_switcher = ctx.first_input_switcher;
         if input_switcher.is_none() && launcher_visible != Some(true) {
             input_switcher = find_shell_overlay_window(ShellOverlayKind::InputSwitcher, launcher_visible);
         }
 
         let (mut chosen_overlay, mut chosen_info, mut reason) =
-            select_shell_overlay_deterministic_with_probe(
+            select_shell_overlay_deterministic(
                 fg_info,
                 fg_is_search_process,
                 launcher_visible,
                 fallback_start_hmonitor_raw,
                 start_candidate,
                 ctx.first_search_window,
-                tray_overflow,
                 pending_kind_hint,
-                suppress_tray_overflow,
             );
 
         if !chosen_overlay.is_active() {
@@ -3292,13 +3117,10 @@ mod tests {
             is_foreground: false,
         };
         let eval_ov = resolve_monitors_occlusion(&targets, &[ov, max_primary.clone()]);
-        assert_eq!(
-            eval_ov.active_overlay,
-            ActiveShellOverlay::TrayOverflow { hmonitor_raw: 1 }
-        );
-        assert!(eval_ov.per_monitor[0].is_none());
+        assert_eq!(eval_ov.active_overlay, ActiveShellOverlay::None);
+        assert!(eval_ov.per_monitor[0].is_some());
 
-        // Classic / StartAllBack NotifyIconOverflowWindow is also treated as TrayOverflow.
+        // Classic / StartAllBack NotifyIconOverflowWindow is likewise skipped as neither overlay nor occluder.
         let classic_ov = WindowSnapshot {
             hwnd_raw: 0x704,
             class_name: "NotifyIconOverflowWindow".to_string(),
@@ -3311,11 +3133,8 @@ mod tests {
             is_foreground: false,
         };
         let eval_classic_ov = resolve_monitors_occlusion(&targets, &[classic_ov, max_primary]);
-        assert_eq!(
-            eval_classic_ov.active_overlay,
-            ActiveShellOverlay::TrayOverflow { hmonitor_raw: 1 }
-        );
-        assert!(eval_classic_ov.per_monitor[0].is_none());
+        assert_eq!(eval_classic_ov.active_overlay, ActiveShellOverlay::None);
+        assert!(eval_classic_ov.per_monitor[0].is_some());
 
         // RightEdge alignment on negative-origin secondary monitor.
         let moved = reposition_overlay_rect_aligned(
@@ -3464,7 +3283,6 @@ mod tests {
             Some((2, start_info.clone())),
             Some((0, search_info.clone())),
             None,
-            None,
         );
         assert_eq!(ov1, ActiveShellOverlay::Start { hmonitor_raw: 1 });
 
@@ -3476,7 +3294,6 @@ mod tests {
             1,
             None,
             Some((1, search_info.clone())),
-            None,
             None,
         );
         assert_eq!(ov2, ActiveShellOverlay::Search { hmonitor_raw: 1 });
@@ -3490,7 +3307,6 @@ mod tests {
             Some((0, start_info.clone())),
             Some((1, search_info.clone())),
             None,
-            None,
         );
         assert_eq!(ov2b, ActiveShellOverlay::Start { hmonitor_raw: 1 });
 
@@ -3502,7 +3318,6 @@ mod tests {
             1,
             Some((0, start_info)),
             Some((1, search_info.clone())),
-            None,
             Some(ShellOverlayKind::Search),
         );
         assert_eq!(ov2c, ActiveShellOverlay::Search { hmonitor_raw: 1 });
@@ -3514,7 +3329,6 @@ mod tests {
             1,
             None,
             Some((0, search_info)),
-            None,
             None,
         );
         assert_eq!(ov3, ActiveShellOverlay::Start { hmonitor_raw: 1 });
@@ -3570,7 +3384,6 @@ mod tests {
             Some((usize::MAX, start_win.clone())),
             None,
             None,
-            None,
         );
         assert_eq!(chosen, ActiveShellOverlay::Start { hmonitor_raw: hmon });
         assert_eq!(info.as_ref().map(|i| i.hwnd_raw), Some(0x2706D8));
@@ -3582,7 +3395,6 @@ mod tests {
             true,
             Some(true),
             0,
-            None,
             None,
             None,
             None,
@@ -3599,7 +3411,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         assert_eq!(chosen_search, ActiveShellOverlay::Search { hmonitor_raw: hmon });
         assert_eq!(info_search.as_ref().map(|i| i.hwnd_raw), Some(0x15096A));
@@ -3607,64 +3418,9 @@ mod tests {
     }
 
     #[test]
-    fn overflow_donor_probe_suppresses_tray_overflow_overlay_and_prevents_occlusion_churn() {
+    fn tray_overflow_windows_are_skipped_without_overlay_or_occlusion() {
         let targets = [primary_target(), secondary_target()];
         let hmon = targets[0].hmonitor_raw;
-        let tray_info = ShellOverlayWindowInfo {
-            overlay: ActiveShellOverlay::TrayOverflow { hmonitor_raw: hmon },
-            hwnd_raw: 0x3027E,
-            process_name: "explorer.exe".to_string(),
-            class_name: "TopLevelWindowForOverflowXamlIsland".to_string(),
-            title: String::new(),
-            rect: RectPx::new(1500, 880, 1720, 1020),
-        };
-
-        // 1. Selector with overflow_donor_probe_active == true suppresses BOTH foreground and Z-order TrayOverflow.
-        let (ov_fg_suppressed, info_fg, _) = select_shell_overlay_deterministic_with_probe(
-            Some(tray_info.clone()),
-            false,
-            Some(false),
-            0,
-            None,
-            None,
-            Some(tray_info.clone()),
-            None,
-            true,
-        );
-        assert_eq!(ov_fg_suppressed, ActiveShellOverlay::None);
-        assert!(info_fg.is_none());
-
-        let (ov_z_suppressed, info_z, _) = select_shell_overlay_deterministic_with_probe(
-            None,
-            false,
-            Some(false),
-            0,
-            None,
-            None,
-            Some(tray_info.clone()),
-            None,
-            true,
-        );
-        assert_eq!(ov_z_suppressed, ActiveShellOverlay::None);
-        assert!(info_z.is_none());
-
-        // 2. When overflow_donor_probe_active == false (e.g. native overflow mode), TrayOverflow resolves normally.
-        let (ov_normal, info_normal, _) = select_shell_overlay_deterministic_with_probe(
-            None,
-            false,
-            Some(false),
-            0,
-            None,
-            None,
-            Some(tray_info),
-            None,
-            false,
-        );
-        assert_eq!(ov_normal, ActiveShellOverlay::TrayOverflow { hmonitor_raw: hmon });
-        assert_eq!(info_normal.as_ref().map(|i| i.hwnd_raw), Some(0x3027E));
-
-        // 3. Full occlusion resolver: maximized app on primary monitor + internally probed 0x3027E
-        //    MUST keep primary monitor occluded = true (no false -> true flicker!) when probe is active.
         let windows = [
             WindowSnapshot {
                 hwnd_raw: 0x3027E,
@@ -3690,21 +3446,13 @@ mod tests {
             },
         ];
 
-        let eval_probing = resolve_monitors_occlusion_with_launcher_and_probe(
-            &targets, &windows, false, 0, true,
-        );
-        assert_eq!(eval_probing.active_overlay, ActiveShellOverlay::None);
-        assert!(eval_probing.per_monitor[0].is_some());
-        assert!(eval_probing.per_monitor[1].is_none());
-
-        let eval_native = resolve_monitors_occlusion_with_launcher_and_probe(
-            &targets, &windows, false, 0, false,
-        );
-        assert_eq!(
-            eval_native.active_overlay,
-            ActiveShellOverlay::TrayOverflow { hmonitor_raw: hmon }
-        );
-        assert!(eval_native.per_monitor[0].is_none());
+        let eval = resolve_monitors_occlusion_with_launcher(&targets, &windows, false, 0);
+        assert_eq!(eval.active_overlay, ActiveShellOverlay::None);
+        assert!(eval.per_monitor[0].is_some());
+        assert!(eval.per_monitor[1].is_none());
+        assert!(is_tray_overflow_class("TopLevelWindowForOverflowXamlIsland"));
+        assert!(is_tray_overflow_class("NotifyIconOverflowWindow"));
+        assert!(!is_tray_overflow_class("Chrome_WidgetWin_1"));
     }
 
     #[test]

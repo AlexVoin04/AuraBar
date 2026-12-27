@@ -59,8 +59,8 @@ use crate::config::{AppearanceConfig, BackdropMode, ColorRgba};
 use crate::render::icons::IconImage;
 use crate::render::RenderContext;
 use crate::shyness::occlusion::is_explorer_exe;
-use crate::taskbar::popup_menu::{is_popup_menu_open, PopupMenuCommand};
-use crate::tray::overflow::ExternalMenuSignal;
+use crate::taskbar::popup_menu::is_popup_menu_open;
+use crate::tray::uia_fallback::ExternalMenuSignal;
 use crate::tray::tooltip::{
     is_mouse_button_down, is_tooltip_blocked, FluentTooltip, TooltipBlockContext,
     TooltipHoverAction, TooltipHoverState,
@@ -1326,7 +1326,6 @@ pub struct PendingOverflowGrid {
     pub anchor_top_y: i32,
     pub icon_size_dip: f32,
     pub tile_size_dip: f32,
-    pub host_mode: bool,
     pub appearance: AppearanceConfig,
     pub render_ctx: Rc<RenderContext>,
     pub items: Vec<OverflowGridItem>,
@@ -1566,7 +1565,6 @@ struct OverflowPopupState {
     height_px: u32,
     icon_size_dip: f32,
     tile_size_dip: f32,
-    host_mode: bool,
     appearance: AppearanceConfig,
     render_ctx: Rc<RenderContext>,
     items: Vec<OverflowGridItem>,
@@ -1591,7 +1589,6 @@ struct OverflowPopupState {
     mouse_tracking: bool,
     ready_for_deactivate: bool,
     done: bool,
-    chosen: Option<PopupMenuCommand>,
     target: Option<ID2D1HwndRenderTarget>,
     tile_bitmaps: HashMap<usize, ID2D1Bitmap>,
     badge_fmt: Option<IDWriteTextFormat>,
@@ -2131,9 +2128,7 @@ unsafe fn apply_deferred_grid_effects(
     for effect in effects {
         match effect {
             DeferredGridEffect::EnterContextMenu => {
-                let mut host_mode = false;
                 if let Ok(mut st) = cell.try_borrow_mut() {
-                    host_mode = st.host_mode;
                     st.cancel_tooltip();
                     st.stop_rbutton_release_poll();
                     st.rmb_injected = false;
@@ -2153,14 +2148,12 @@ unsafe fn apply_deferred_grid_effects(
                 }
                 debug!(
                     hwnd = format_args!("0x{:X}", hwnd.0 as isize),
-                    host_mode,
                     "Entering overflow grid context_menu_active mode"
                 );
                 reset_escape_and_enter_latches();
                 // Keep the AuraBar grid VISIBLE (never SW_HIDE!) behind the context menu.
-                // In native host mode, NEVER enable WS_EX_TRANSPARENT (direct PostMessageW needs
-                // no hit-test passthrough). Only legacy UIA fallback uses WS_EX_TRANSPARENT.
-                apply_grid_click_through_and_zorder(hwnd, !host_mode, false);
+                // Never enable WS_EX_TRANSPARENT: TrayIconHost dispatches direct PostMessageW.
+                apply_grid_click_through_and_zorder(hwnd, false, false);
                 emit_grid_action(OverflowGridAction::ContextMenuModeChanged { active: true });
             }
             DeferredGridEffect::BeginWaitRbuttonRelease { tile_idx } => {
@@ -2991,24 +2984,16 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                     if let (Some(p), Some(h)) = (prev_pressed, hit) {
                         if p == h {
                             if let Some(item) = st.items.get(h) {
-                                if st.host_mode {
-                                    let item_index = item.index;
-                                    let (sx, sy) = st.screen_point_for_client(cx, cy);
-                                    let tile_rect = st.tile_screen_rect(h);
-                                    st.ignore_inactive_until = None;
-                                    deferred_click = Some(OverflowGridAction::LeftClick {
-                                        index: item_index,
-                                        cursor_x: sx,
-                                        cursor_y: sy,
-                                        tile_rect,
-                                    });
-                                } else {
-                                    st.chosen = Some(PopupMenuCommand::InvokeOverflowIcon {
-                                        index: item.index,
-                                        right_click: false,
-                                    });
-                                    st.done = true;
-                                }
+                                let item_index = item.index;
+                                let (sx, sy) = st.screen_point_for_client(cx, cy);
+                                let tile_rect = st.tile_screen_rect(h);
+                                st.ignore_inactive_until = None;
+                                deferred_click = Some(OverflowGridAction::LeftClick {
+                                    index: item_index,
+                                    cursor_x: sx,
+                                    cursor_y: sy,
+                                    tile_rect,
+                                });
                             }
                         }
                     }
@@ -3039,7 +3024,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                 GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverflowPopupState>;
             let mut effects = Vec::new();
             let mut deferred_dbl: Option<OverflowGridAction> = None;
-            let (captured, repaint) = if let Some(cell) = ptr.as_ref() {
+            let repaint = if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.cancel_tooltip();
                     let scale = dpi_to_scale(st.dpi);
@@ -3048,62 +3033,35 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                         px_to_dip(cx, scale),
                         px_to_dip(cy, scale),
                     );
-                    if st.host_mode {
-                        if let Some(h) = hit {
-                            if let Some(item_index) = st.items.get(h).map(|item| item.index) {
-                                let (sx, sy) = st.screen_point_for_client(cx, cy);
-                                let tile_rect = st.tile_screen_rect(h);
-                                st.pressed_idx = None;
-                                st.selected_idx = Some(h);
-                                st.done = true;
-                                deferred_dbl = Some(OverflowGridAction::DoubleLeftClick {
-                                    index: item_index,
-                                    cursor_x: sx,
-                                    cursor_y: sy,
-                                    tile_rect,
-                                });
-                            }
-                            (false, true)
-                        } else {
-                            if st.context_menu_fsm.is_active() {
-                                let act = st
-                                    .context_menu_fsm
-                                    .handle_event(ContextMenuEvent::EmptyGridAreaLeftClick);
-                                push_fsm_action(&mut effects, act);
-                            }
-                            let changed = st.pressed_idx.take().is_some()
-                                || st.selected_idx.take().is_some();
-                            (false, changed)
+                    if let Some(h) = hit {
+                        if let Some(item_index) = st.items.get(h).map(|item| item.index) {
+                            let (sx, sy) = st.screen_point_for_client(cx, cy);
+                            let tile_rect = st.tile_screen_rect(h);
+                            st.pressed_idx = None;
+                            st.selected_idx = Some(h);
+                            st.done = true;
+                            deferred_dbl = Some(OverflowGridAction::DoubleLeftClick {
+                                index: item_index,
+                                cursor_x: sx,
+                                cursor_y: sy,
+                                tile_rect,
+                            });
                         }
+                        true
                     } else {
-                        if let Some(tile_idx) = hit {
-                            if st.context_menu_fsm.is_active() {
-                                let now_ms = st.now_ms();
-                                let act = st.context_menu_fsm.handle_event(
-                                    ContextMenuEvent::GridTileMouseDown {
-                                        tile_idx,
-                                        is_right_button: false,
-                                        now_ms,
-                                    },
-                                );
-                                push_fsm_action(&mut effects, act);
-                            }
-                        } else if st.context_menu_fsm.is_active() {
+                        if st.context_menu_fsm.is_active() {
                             let act = st
                                 .context_menu_fsm
                                 .handle_event(ContextMenuEvent::EmptyGridAreaLeftClick);
                             push_fsm_action(&mut effects, act);
                         }
-                        let changed = hit != st.pressed_idx || hit != st.selected_idx;
-                        st.pressed_idx = hit;
-                        st.selected_idx = hit;
-                        (hit.is_some(), changed)
+                        st.pressed_idx.take().is_some() || st.selected_idx.take().is_some()
                     }
                 } else {
-                    (false, false)
+                    false
                 }
             } else {
-                (false, false)
+                false
             };
             if let Some(cell) = ptr.as_ref() {
                 if !effects.is_empty() {
@@ -3112,9 +3070,6 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
             }
             if let Some(action) = deferred_dbl {
                 emit_grid_action(action);
-            }
-            if captured {
-                let _ = SetCapture(hwnd);
             }
             if repaint {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -3133,9 +3088,6 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                 .and_then(|cell| cell.try_borrow_mut().ok())
                 .and_then(|mut st| {
                     st.cancel_tooltip();
-                    if !st.host_mode {
-                        return None;
-                    }
                     let scale = dpi_to_scale(st.dpi);
                     let hit = hit_test_overflow_grid_tile(
                         &st.layout,
@@ -3333,6 +3285,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
             let ptr =
                 GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverflowPopupState>;
             let mut effects = Vec::new();
+            let mut deferred_click: Option<OverflowGridAction> = None;
             let repaint = if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.cancel_tooltip();
@@ -3388,12 +3341,17 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                         true
                     } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
                         if let Some(idx) = st.selected_idx {
-                            if let Some(item) = st.items.get(idx) {
-                                st.chosen = Some(PopupMenuCommand::InvokeOverflowIcon {
-                                    index: item.index,
-                                    right_click: false,
+                            if let Some(item_index) = st.items.get(idx).map(|item| item.index) {
+                                let tile_rect = st.tile_screen_rect(idx);
+                                let cx = tile_rect.left + tile_rect.width() / 2;
+                                let cy = tile_rect.top + tile_rect.height() / 2;
+                                st.ignore_inactive_until = None;
+                                deferred_click = Some(OverflowGridAction::LeftClick {
+                                    index: item_index,
+                                    cursor_x: cx,
+                                    cursor_y: cy,
+                                    tile_rect,
                                 });
-                                st.done = true;
                             }
                         }
                         false
@@ -3410,6 +3368,9 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                 if !effects.is_empty() {
                     apply_deferred_grid_effects(hwnd, cell, effects);
                 }
+            }
+            if let Some(action) = deferred_click {
+                emit_grid_action(action);
             }
             if repaint {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -3483,10 +3444,7 @@ fn callback_trampoline<F: FnMut(OverflowGridAction)>(ctx: *mut c_void, action: O
 /// underneath external application context menus triggered by right-clicking a tile.
 ///
 /// Must be called OUTSIDE any `RefCell` borrow on `CoordinatorState`.
-pub fn show_overflow_grid_popup<F>(
-    grid: &PendingOverflowGrid,
-    mut on_action: F,
-) -> Option<PopupMenuCommand>
+pub fn show_overflow_grid_popup<F>(grid: &PendingOverflowGrid, mut on_action: F)
 where
     F: FnMut(OverflowGridAction),
 {
@@ -3514,10 +3472,12 @@ where
         scale,
     );
 
-    let hinstance = unsafe { GetModuleHandleW(None).ok()? };
+    let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
+        return;
+    };
     // NO WS_EX_NOACTIVATE so WA_INACTIVE and keyboard navigation work natively.
     let ex_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-    let hwnd = unsafe {
+    let Ok(hwnd) = (unsafe {
         CreateWindowExW(
             ex_style,
             OVERFLOW_POPUP_CLASS_NAME,
@@ -3532,7 +3492,8 @@ where
             Some(hinstance.into()),
             None,
         )
-        .ok()?
+    }) else {
+        return;
     };
 
     let mut popup_appearance = grid.appearance.clone();
@@ -3544,7 +3505,6 @@ where
     let state = Box::new(RefCell::new(OverflowPopupState {
         hwnd,
         our_pid: unsafe { GetCurrentProcessId() },
-        host_mode: grid.host_mode,
         monitor_bounds: grid.monitor_bounds,
         anchor_center_x: grid.anchor_center_x,
         anchor_top_y: grid.anchor_top_y,
@@ -3577,7 +3537,6 @@ where
         mouse_tracking: false,
         ready_for_deactivate: false,
         done: false,
-        chosen: None,
         target: None,
         tile_bitmaps: HashMap::new(),
         badge_fmt: None,
@@ -3671,14 +3630,13 @@ where
     }
 
     unsafe {
-        (raw_state as *const RefCell<OverflowPopupState>)
+        if let Some(mut st) = (raw_state as *const RefCell<OverflowPopupState>)
             .as_ref()
             .and_then(|c| c.try_borrow_mut().ok())
-            .and_then(|mut st| {
-                st.stop_context_menu_tracking();
-                st.cancel_tooltip();
-                st.chosen.take()
-            })
+        {
+            st.stop_context_menu_tracking();
+            st.cancel_tooltip();
+        }
     }
 }
 
