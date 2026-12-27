@@ -78,8 +78,8 @@ use crate::taskbar::popup_menu::{is_popup_menu_open, MenuGlyph, MenuRow, MenuRow
 use crate::taskbar::segment::{SegmentUiEvent, SegmentWindow};
 use crate::taskbar::window_tracker::TrackedWindow;
 use crate::tray::host::{
-    should_include_supplemental_uia_icon, HostedTrayIcon, HostClickOutcome,
-    MonitorRightSegmentRects, TrayClickKind, TrayClickOrigin, TrayIconKey,
+    compute_proxy_and_tray_notify_rects, should_include_supplemental_uia_icon, HostedTrayIcon,
+    HostClickOutcome, MonitorRightSegmentRects, TrayClickKind, TrayClickOrigin, TrayIconKey,
 };
 use crate::tray::items::{build_right_items, TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
 use crate::tray::layout_lang::{
@@ -403,8 +403,46 @@ pub struct SegmentZOrderPolicy {
     pub right_topmost: bool,
 }
 
-/// Pure Z-order invariant: opening a tray context menu or native overflow flyout may ONLY yield
-/// Z-order on the right segment; the left and center segments NEVER drop to `HWND_NOTOPMOST`.
+/// Policy action deciding how AuraBar reacts to vertical overlap of an active shell overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayOverlapAction {
+    /// Leave both the overlay window and taskbar Z-order untouched.
+    None,
+    /// Vertically lift the overlay window above AuraBar via `SetWindowPos` (`Search` only).
+    LiftWindowViaSetWindowPos,
+    /// Never move the overlay window; temporarily yield ONLY the monitor's right segment to
+    /// `HWND_NOTOPMOST` while the overlay overlaps `bar_top_px` (`InputSwitcher`).
+    YieldRightSegmentOnly,
+}
+
+/// Pure overlap policy for active shell overlays:
+/// - `Search` (`Win+S`): lifts via `SetWindowPos` (`lift_shell_overlay_above_bar`).
+/// - `InputSwitcher` (`Win+Space`): NEVER moves `Shell_InputSwitchTopLevelWindow` via
+///   `SetWindowPos`; yields ONLY the right segment (`HWND_NOTOPMOST`) when `rect.bottom > bar_top_px`.
+/// - All other overlays: no vertical lift or right-segment yielding.
+pub fn decide_overlay_overlap_action(
+    overlay: ActiveShellOverlay,
+    overlay_rect: Option<RectPx>,
+    bar_top_px: i32,
+) -> OverlayOverlapAction {
+    match overlay {
+        ActiveShellOverlay::Search { .. } => OverlayOverlapAction::LiftWindowViaSetWindowPos,
+        ActiveShellOverlay::InputSwitcher { .. } => {
+            if overlay_rect
+                .is_some_and(|r| r.width() > 0 && r.height() > 0 && r.bottom > bar_top_px)
+            {
+                OverlayOverlapAction::YieldRightSegmentOnly
+            } else {
+                OverlayOverlapAction::None
+            }
+        }
+        _ => OverlayOverlapAction::None,
+    }
+}
+
+/// Pure Z-order invariant: opening a tray context menu, native overflow flyout, or overlapping
+/// `InputSwitcher` may ONLY yield Z-order on the right segment; the left and center segments NEVER
+/// drop to `HWND_NOTOPMOST`.
 pub fn compute_segment_zorder_policy(tray_menu_yielding_zorder: bool) -> SegmentZOrderPolicy {
     SegmentZOrderPolicy {
         left_topmost: true,
@@ -1363,9 +1401,31 @@ impl TaskbarManager {
         Self::should_use_temp_work_area_for_exe_and_name(exe.as_deref(), &name)
     }
 
+    /// Syncs the hidden proxy `Shell_TrayWnd` and child `TrayNotifyWnd` to the primary monitor's
+    /// taskbar strip and right-segment horizontal bounds (strictly hidden, no `SWP_SHOWWINDOW`).
+    pub fn sync_host_proxy_bounds(&self) {
+        let Some(host) = &self.tray.host else {
+            return;
+        };
+        let Some(primary) = self
+            .monitors
+            .iter()
+            .find(|tb| tb.monitor.is_primary)
+            .or_else(|| self.monitors.first())
+        else {
+            return;
+        };
+        let right_rect = primary.base_layout.right;
+        let bar_top_px = right_rect.unwrap_or(primary.base_layout.center).top;
+        let (primary_bar_rect, _) =
+            compute_proxy_and_tray_notify_rects(primary.monitor.bounds, bar_top_px, right_rect);
+        host.sync_proxy_bounds(primary_bar_rect, right_rect);
+    }
+
     /// Computes exact screen-space `RectPx` for Chevron and pinned tray icons across ALL monitors
     /// with a right segment and stores them in `TrayIconHost` for multi-monitor `NIM_GETRECT`.
     pub fn sync_host_icon_rects(&self) {
+        self.sync_host_proxy_bounds();
         let Some(host) = &self.tray.host else {
             return;
         };
@@ -4131,6 +4191,7 @@ impl TaskbarManager {
         &mut self,
         eval: &OcclusionEvaluation,
         entered_search: bool,
+        entered_input_switcher: bool,
     ) {
         let release_input_switcher_lowering = |mgr: &mut Self, keep_hmon: Option<isize>| {
             if let Some(prev_hmon) = mgr.input_switcher_lowering_hmonitor {
@@ -4184,19 +4245,28 @@ impl TaskbarManager {
                     .iter()
                     .find(|m| m.monitor.hmonitor_raw == target_hmon)
                 {
-                    let outcome = lift_shell_overlay_above_bar(
-                        hwnd,
-                        tb.monitor.bounds,
-                        tb.base_layout.center.top,
-                        LIFTED_OVERLAY_GAP_PX,
-                    );
-                    if !matches!(outcome, LiftOverlayOutcome::AlreadyClear) {
-                        debug!(
-                            hwnd = format_args!("0x{:X}", hwnd.0 as isize),
-                            target_hmon,
-                            ?outcome,
-                            "Applied Search overlay vertical lift above AuraBar"
+                    if matches!(
+                        decide_overlay_overlap_action(
+                            eval.active_overlay,
+                            read_window_rect_px(hwnd),
+                            tb.base_layout.center.top,
+                        ),
+                        OverlayOverlapAction::LiftWindowViaSetWindowPos
+                    ) {
+                        let outcome = lift_shell_overlay_above_bar(
+                            hwnd,
+                            tb.monitor.bounds,
+                            tb.base_layout.center.top,
+                            LIFTED_OVERLAY_GAP_PX,
                         );
+                        if !matches!(outcome, LiftOverlayOutcome::AlreadyClear) {
+                            debug!(
+                                hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+                                target_hmon,
+                                ?outcome,
+                                "Applied Search overlay vertical lift above AuraBar"
+                            );
+                        }
                     }
                 }
                 let hwnd_raw = hwnd.0 as isize;
@@ -4206,6 +4276,11 @@ impl TaskbarManager {
                 }
             }
             ActiveShellOverlay::InputSwitcher { hmonitor_raw } => {
+                // NEVER call SetWindowPos on Shell_InputSwitchTopLevelWindow: under uiAccess it
+                // can reset the switcher to (0, 0). Windows positions Win+Space in the bottom-right
+                // using our hidden proxy Shell_TrayWnd / TrayNotifyWnd bounds; if it still extends
+                // below bar_top_px on a specific Windows 11 build, safely yield ONLY the right
+                // segment to HWND_NOTOPMOST while InputSwitcher is open.
                 self.search_lift_verify_hwnd = 0;
                 let switcher_hwnd = eval
                     .overlay_info
@@ -4216,7 +4291,28 @@ impl TaskbarManager {
                     .map(|info| HWND(info.hwnd_raw as *mut core::ffi::c_void))
                     .or_else(find_primary_input_switcher_hwnd);
                 let Some(hwnd) = switcher_hwnd else {
+                    let prev_lowering = self.input_switcher_lowering_hmonitor;
                     release_input_switcher_lowering(self, None);
+                    if entered_input_switcher || prev_lowering.is_some() {
+                        let proxy_rect = self.tray.host.as_ref().and_then(|h| h.proxy_rect());
+                        let bar_top_px = self
+                            .monitors
+                            .iter()
+                            .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+                            .map(|tb| tb.base_layout.right.unwrap_or(tb.base_layout.center).top);
+                        let rect = eval.overlay_info.as_ref().map(|i| i.rect);
+                        debug!(
+                            hwnd = format_args!(
+                                "0x{:X}",
+                                eval.overlay_info.as_ref().map_or(0, |i| i.hwnd_raw)
+                            ),
+                            rect = ?rect,
+                            proxy_rect = ?proxy_rect,
+                            bar_top_px = ?bar_top_px,
+                            yielded_right_segment = false,
+                            "InputSwitcher overlay active (no primary switcher HWND)"
+                        );
+                    }
                     return;
                 };
                 let target_hmon = {
@@ -4227,37 +4323,20 @@ impl TaskbarManager {
                         hmonitor_raw
                     }
                 };
-                let mut needs_lowering = false;
-                if let Some(tb) = self
+                let switcher_rect = read_window_rect_px(hwnd)
+                    .or_else(|| eval.overlay_info.as_ref().map(|info| info.rect));
+                let bar_top_px = self
                     .monitors
                     .iter()
                     .find(|m| m.monitor.hmonitor_raw == target_hmon)
-                {
-                    let bar_top = tb.base_layout.right.unwrap_or(tb.base_layout.center).top;
-                    let outcome = lift_shell_overlay_above_bar(
-                        hwnd,
-                        tb.monitor.bounds,
-                        bar_top,
-                        LIFTED_OVERLAY_GAP_PX,
-                    );
-                    if !matches!(outcome, LiftOverlayOutcome::AlreadyClear) {
-                        debug!(
-                            hwnd = format_args!("0x{:X}", hwnd.0 as isize),
-                            target_hmon,
-                            bar_top,
-                            ?outcome,
-                            "Applied InputSwitcher overlay vertical lift above AuraBar"
-                        );
-                    }
-                    needs_lowering = matches!(
-                        outcome,
-                        LiftOverlayOutcome::Failed { overlaps_bar: true }
-                            | LiftOverlayOutcome::Moved {
-                                still_overlaps_bar: true,
-                                ..
-                            }
-                    );
-                }
+                    .map(|tb| tb.base_layout.right.unwrap_or(tb.base_layout.center).top);
+                let needs_lowering = bar_top_px.is_some_and(|bar_top| {
+                    matches!(
+                        decide_overlay_overlap_action(eval.active_overlay, switcher_rect, bar_top),
+                        OverlayOverlapAction::YieldRightSegmentOnly
+                    )
+                });
+                let prev_lowering = self.input_switcher_lowering_hmonitor;
                 if needs_lowering {
                     release_input_switcher_lowering(self, Some(target_hmon));
                     self.input_switcher_lowering_hmonitor = Some(target_hmon);
@@ -4270,6 +4349,18 @@ impl TaskbarManager {
                     }
                 } else {
                     release_input_switcher_lowering(self, None);
+                }
+                if entered_input_switcher || prev_lowering != self.input_switcher_lowering_hmonitor {
+                    let proxy_rect = self.tray.host.as_ref().and_then(|h| h.proxy_rect());
+                    debug!(
+                        hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+                        rect = ?switcher_rect,
+                        proxy_rect = ?proxy_rect,
+                        bar_top_px = ?bar_top_px,
+                        yielded_right_segment = needs_lowering,
+                        target_hmon,
+                        "InputSwitcher overlay active (no SetWindowPos lift)"
+                    );
                 }
             }
             _ => {
@@ -4321,6 +4412,13 @@ impl TaskbarManager {
 
         let entered_search = matches!(eval.active_overlay, ActiveShellOverlay::Search { .. })
             && !matches!(self.active_overlay, ActiveShellOverlay::Search { .. });
+        let entered_input_switcher = matches!(
+            eval.active_overlay,
+            ActiveShellOverlay::InputSwitcher { .. }
+        ) && !matches!(
+            self.active_overlay,
+            ActiveShellOverlay::InputSwitcher { .. }
+        );
 
         if self.active_overlay != eval.active_overlay {
             let prev_overlay = self.active_overlay;
@@ -4372,13 +4470,6 @@ impl TaskbarManager {
                 eval.active_overlay,
                 ActiveShellOverlay::InputSwitcher { .. }
             );
-            let entered_input_switcher = matches!(
-                eval.active_overlay,
-                ActiveShellOverlay::InputSwitcher { .. }
-            ) && !matches!(
-                prev_overlay,
-                ActiveShellOverlay::InputSwitcher { .. }
-            );
             if entered_input_switcher {
                 debug!(
                     hwnd = format_args!("0x{:X}", hwnd_raw),
@@ -4408,9 +4499,9 @@ impl TaskbarManager {
             self.active_overlay_info = eval.overlay_info.clone();
         }
 
-        // Lift Search (Win+S) and InputSwitcher (Win+Space) above AuraBar before per-monitor
-        // topmost healing runs so any InputSwitcher right-segment lowering takes effect immediately.
-        self.apply_search_and_input_switcher_lift(&eval, entered_search);
+        // Lift Search (Win+S) above AuraBar and apply safe right-segment Z-order yielding for
+        // InputSwitcher (Win+Space) before per-monitor topmost healing runs.
+        self.apply_search_and_input_switcher_lift(&eval, entered_search, entered_input_switcher);
 
         let pending_overflow_hmon = match self.pending_overflow {
             Some(PendingOverflowState {
@@ -7177,5 +7268,55 @@ mod tests {
         assert_eq!(sw.kind(), Some(ShellOverlayKind::InputSwitcher));
         assert!(sw.applies_to_monitor(1));
         assert!(!sw.applies_to_monitor(2));
+    }
+
+    #[test]
+    fn input_switcher_never_lifts_via_set_window_pos_and_yields_right_segment_on_overlap() {
+        let bar_top_px = 1026;
+        let sw = ActiveShellOverlay::InputSwitcher { hmonitor_raw: 1 };
+        let search = ActiveShellOverlay::Search { hmonitor_raw: 1 };
+
+        // Search continues to use SetWindowPos lifting.
+        assert_eq!(
+            decide_overlay_overlap_action(search, Some(RectPx::new(640, 340, 1280, 1072)), bar_top_px),
+            OverlayOverlapAction::LiftWindowViaSetWindowPos
+        );
+
+        // InputSwitcher overlapping AuraBar (rect.bottom > bar_top_px):
+        // NEVER returns LiftWindowViaSetWindowPos; activates right_yielding only.
+        let overlapping = RectPx::new(1600, 820, 1900, 1072);
+        let action_overlap = decide_overlay_overlap_action(sw, Some(overlapping), bar_top_px);
+        assert_eq!(action_overlap, OverlayOverlapAction::YieldRightSegmentOnly);
+        assert_ne!(action_overlap, OverlayOverlapAction::LiftWindowViaSetWindowPos);
+
+        // Right-segment yielding keeps Left & Center topmost and protects Right from self-healing.
+        let right_yielding = action_overlap == OverlayOverlapAction::YieldRightSegmentOnly;
+        let policy = compute_segment_zorder_policy(right_yielding);
+        assert!(policy.left_topmost);
+        assert!(policy.center_topmost);
+        assert!(!policy.right_topmost);
+        assert!(!should_self_heal_segment_topmost(
+            ShynessState::Visible,
+            !policy.right_topmost,
+            false,
+            false
+        ));
+
+        // InputSwitcher positioned cleanly above AuraBar (rect.bottom <= bar_top_px):
+        // no SetWindowPos lift and no right-segment yielding.
+        for clear_rect in [
+            RectPx::new(1600, 760, 1900, 1026),
+            RectPx::new(1600, 700, 1900, 1014),
+            RectPx::new(0, 0, 0, 0),
+        ] {
+            assert_eq!(
+                decide_overlay_overlap_action(sw, Some(clear_rect), bar_top_px),
+                OverlayOverlapAction::None
+            );
+        }
+        assert_eq!(
+            decide_overlay_overlap_action(sw, None, bar_top_px),
+            OverlayOverlapAction::None
+        );
     }
 }

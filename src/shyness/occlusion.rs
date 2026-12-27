@@ -1409,19 +1409,34 @@ pub fn reposition_shell_overlay_window_aligned(
     }
 }
 
-/// Pure helper computing a lifted top Y coordinate for `Search` (`Win+S`) or `InputSwitcher`
-/// (`Win+Space`) when its bottom edge drops below `bar_top_px - gap_px`, clamped to
-/// `monitor_bounds.top`. Returns `None` if already clear or if `overlay_rect` is invalid/empty.
+/// Guard predicate ensuring `lift_shell_overlay_above_bar` never moves uninitialized/tiny
+/// (`width <= 16 || height <= 16`) or fullscreen-height (`height >= monitor_height - 48`) windows.
+pub fn is_safe_overlay_rect_to_lift(rect: RectPx, monitor_bounds: RectPx) -> bool {
+    let w = rect.width();
+    let h = rect.height();
+    if w <= 16 || h <= 16 {
+        return false;
+    }
+    let mon_h = monitor_bounds.height();
+    if mon_h > 0 && h >= mon_h.saturating_sub(48) {
+        return false;
+    }
+    true
+}
+
+/// Pure helper computing a lifted top Y coordinate for `Search` (`Win+S`) when its bottom edge
+/// drops below `bar_top_px - gap_px`, clamped to `monitor_bounds.top`. Returns `None` if already
+/// clear or if `overlay_rect` fails [`is_safe_overlay_rect_to_lift`].
 pub fn compute_lifted_overlay_y(
     overlay_rect: RectPx,
     monitor_bounds: RectPx,
     bar_top_px: i32,
     gap_px: i32,
 ) -> Option<i32> {
-    let h = overlay_rect.height();
-    if overlay_rect.width() <= 0 || h <= 0 {
+    if !is_safe_overlay_rect_to_lift(overlay_rect, monitor_bounds) {
         return None;
     }
+    let h = overlay_rect.height();
     let floor_y = bar_top_px.saturating_sub(gap_px);
     if overlay_rect.bottom <= floor_y {
         return None;
@@ -1442,8 +1457,10 @@ pub enum LiftOverlayOutcome {
     Failed { overlaps_bar: bool },
 }
 
-/// Moves a visible `Search` or `InputSwitcher` window vertically upward so its bottom sits at
+/// Moves a visible `Search` (`Win+S`) overlay window vertically upward so its bottom sits at
 /// least `gap_px` pixels above `bar_top_px`, without changing size, Z-order, or focus.
+/// Never moves tiny/uninitialized (`<= 16px`) or fullscreen-height (`>= monitor_height - 48px`)
+/// windows.
 pub fn lift_shell_overlay_above_bar(
     hwnd: HWND,
     monitor_bounds: RectPx,
@@ -1453,6 +1470,15 @@ pub fn lift_shell_overlay_above_bar(
     let Some(rect) = window_rect_for_reposition(hwnd) else {
         return LiftOverlayOutcome::AlreadyClear;
     };
+    if !is_safe_overlay_rect_to_lift(rect, monitor_bounds) {
+        debug!(
+            hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+            rect = ?rect,
+            monitor_bounds = ?monitor_bounds,
+            "Skipping lift_shell_overlay_above_bar for tiny/uninitialized or fullscreen window"
+        );
+        return LiftOverlayOutcome::AlreadyClear;
+    }
     let Some(new_y) = compute_lifted_overlay_y(rect, monitor_bounds, bar_top_px, gap_px) else {
         return LiftOverlayOutcome::AlreadyClear;
     };
@@ -3848,9 +3874,9 @@ mod tests {
             None
         );
 
-        // Very tall overlay clamps to monitor_bounds.top.
+        // Very tall (non-fullscreen) overlay clamps to monitor_bounds.top.
         assert_eq!(
-            compute_lifted_overlay_y(RectPx::new(0, 10, 800, 1072), primary, 1026, 12),
+            compute_lifted_overlay_y(RectPx::new(0, 52, 800, 1072), primary, 1026, 12),
             Some(0)
         );
 
@@ -3861,8 +3887,68 @@ mod tests {
             Some(-66 - 592)
         );
         assert_eq!(
-            compute_lifted_overlay_y(RectPx::new(640, -1070, 1280, -8), mon_above, -54, 12),
+            compute_lifted_overlay_y(RectPx::new(640, -1028, 1280, -8), mon_above, -54, 12),
             Some(-1080)
+        );
+    }
+
+    #[test]
+    fn lift_shell_overlay_guard_rejects_empty_tiny_and_fullscreen_windows() {
+        let primary = RectPx::new(0, 0, 1920, 1080);
+        let bar_top_px = 1026;
+
+        // Empty (0x0) and tiny (<= 16px) uninitialized windows must NEVER be moved.
+        for bad_rect in [
+            RectPx::new(0, 0, 0, 0),
+            RectPx::new(1600, 1040, 1600, 1040),
+            RectPx::new(1600, 1040, 1616, 1056),
+            RectPx::new(1600, 1040, 1616, 1072),
+            RectPx::new(1600, 1060, 1900, 1076),
+        ] {
+            assert!(
+                !is_safe_overlay_rect_to_lift(bad_rect, primary),
+                "expected {bad_rect:?} to be rejected"
+            );
+            assert_eq!(
+                compute_lifted_overlay_y(bad_rect, primary, bar_top_px, LIFTED_OVERLAY_GAP_PX),
+                None
+            );
+        }
+
+        // Fullscreen (1920x1080) and near-fullscreen (>= monitor_height - 48 = 1032px) windows
+        // must NEVER be moved.
+        for fullscreen_rect in [
+            RectPx::new(0, 0, 1920, 1080),
+            RectPx::new(0, 48, 1920, 1080),
+            RectPx::new(100, 40, 900, 1072), // height = 1032 == 1080 - 48
+        ] {
+            assert!(
+                !is_safe_overlay_rect_to_lift(fullscreen_rect, primary),
+                "expected fullscreen-like {fullscreen_rect:?} to be rejected"
+            );
+            assert_eq!(
+                compute_lifted_overlay_y(
+                    fullscreen_rect,
+                    primary,
+                    bar_top_px,
+                    LIFTED_OVERLAY_GAP_PX
+                ),
+                None
+            );
+        }
+
+        // Normal Search overlay (640x732) remains eligible for vertical lifting.
+        let search_rect = RectPx::new(640, 340, 1280, 1072);
+        assert!(is_safe_overlay_rect_to_lift(search_rect, primary));
+        assert_eq!(
+            compute_lifted_overlay_y(search_rect, primary, bar_top_px, LIFTED_OVERLAY_GAP_PX),
+            Some(1014 - search_rect.height())
+        );
+
+        // Calling lift_shell_overlay_above_bar with an invalid HWND cleanly returns AlreadyClear.
+        assert_eq!(
+            lift_shell_overlay_above_bar(HWND::default(), primary, bar_top_px, LIFTED_OVERLAY_GAP_PX),
+            LiftOverlayOutcome::AlreadyClear
         );
     }
 }

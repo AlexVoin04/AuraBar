@@ -2,10 +2,12 @@
 //!
 //! Architecture (no DLL injection, 0% idle CPU):
 //! - Finds real `explorer.exe` `Shell_TrayWnd` **before** creating AuraBar's proxy window.
-//! - Creates a hidden `0×0` `WS_POPUP` proxy window with class name `"Shell_TrayWnd"` at
-//!   `HWND_TOPMOST` (without `WS_VISIBLE` / `SWP_SHOWWINDOW`) so `shell32.dll`'s
-//!   `FindWindowW(L"Shell_TrayWnd", NULL)` delivers `Shell_NotifyIconW` (`dwData == 1`) and
-//!   `Shell_NotifyIconGetRect` (`dwData == 3`) directly to AuraBar.
+//! - Creates a hidden `WS_POPUP` proxy window with class name `"Shell_TrayWnd"` at
+//!   `HWND_TOPMOST` (without `WS_VISIBLE` / `SWP_SHOWWINDOW`) synced to the primary monitor's
+//!   taskbar strip (with a hidden `TrayNotifyWnd` child aligned to the right segment) so
+//!   `shell32.dll`'s `FindWindowW(L"Shell_TrayWnd", NULL)` delivers `Shell_NotifyIconW`
+//!   (`dwData == 1`) and `Shell_NotifyIconGetRect` (`dwData == 3`) directly to AuraBar while
+//!   system shell overlays (`Win+Space` `InputSwitcher`) still resolve valid bottom-right bounds.
 //! - Adds UIPI allowances (`ChangeWindowMessageFilterEx` / `MSGFLT_ALLOW`) so Medium-integrity
 //!   processes can deliver `WM_COPYDATA`, `TaskbarCreated`, and shell messages into `uiAccess`
 //!   (`ZBID_UIACCESS`) builds.
@@ -28,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 use windows::core::{w, GUID, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Storage::FileSystem::{GetLogicalDriveStringsW, QueryDosDeviceW};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -39,13 +41,13 @@ use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, PeekMessageW, PostMessageW,
-    RegisterClassExW, RegisterWindowMessageW, SendMessageW, SendNotifyMessageW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow, PeekMessageW,
+    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SendNotifyMessageW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TranslateMessage, CHANGEFILTERSTRUCT,
     GWLP_USERDATA, HICON, HWND_TOPMOST, MSG, MSGFLT_ALLOW, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, WINDOW_EX_STYLE, WM_APPCOMMAND, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_NCDESTROY,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WM_APPCOMMAND, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_NCDESTROY, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -99,6 +101,7 @@ const MAX_PID_META_CACHE: usize = 256;
 const MAX_REPROBE_HWNDS: usize = 512;
 const MAX_FORWARD_DEPTH: u32 = 4;
 const LAST_CLICK_RECT_TTL_MS: u64 = 5_000;
+const TRAY_NOTIFY_FALLBACK_WIDTH_PX: i32 = 300;
 
 static REGISTER_PROXY_CLASS: Once = Once::new();
 static REGISTER_TRAY_NOTIFY_CLASS: Once = Once::new();
@@ -1634,9 +1637,51 @@ unsafe extern "system" fn host_wnd_proc(
     }
 }
 
+/// Pure geometry helper computing screen-space bounds for the hidden proxy `Shell_TrayWnd`
+/// (`(primary.left, bar_top_px, primary.right, primary.bottom)`) and client-space bounds for its
+/// hidden child `TrayNotifyWnd` aligned horizontally to `right_segment_rect` (or the rightmost
+/// 300px of the proxy bar when no right segment exists).
+pub fn compute_proxy_and_tray_notify_rects(
+    primary_bounds: RectPx,
+    bar_top_px: i32,
+    right_segment_rect: Option<RectPx>,
+) -> (RectPx, RectPx) {
+    let proxy_left = primary_bounds.left;
+    let proxy_w = primary_bounds.width().max(1);
+    let proxy_right = proxy_left.saturating_add(proxy_w);
+
+    let max_top = primary_bounds.bottom.saturating_sub(1);
+    let proxy_top = if primary_bounds.top <= max_top {
+        bar_top_px.clamp(primary_bounds.top, max_top)
+    } else {
+        bar_top_px
+    };
+    let proxy_bottom = primary_bounds.bottom.max(proxy_top.saturating_add(1));
+    let proxy_h = (proxy_bottom - proxy_top).max(1);
+    let proxy_rect = RectPx::new(proxy_left, proxy_top, proxy_right, proxy_bottom);
+
+    let (notify_left, notify_right) = match right_segment_rect.filter(|r| r.width() > 0) {
+        Some(r) => {
+            let max_left = proxy_w.saturating_sub(1);
+            let rel_left = (r.left - proxy_left).clamp(0, max_left);
+            let rel_right = (r.right - proxy_left).clamp(rel_left.saturating_add(1), proxy_w);
+            (rel_left, rel_right)
+        }
+        None => {
+            let fallback_w = TRAY_NOTIFY_FALLBACK_WIDTH_PX.min(proxy_w).max(1);
+            (proxy_w - fallback_w, proxy_w)
+        }
+    };
+    let tray_notify_client_rect = RectPx::new(notify_left, 0, notify_right, proxy_h);
+
+    (proxy_rect, tray_notify_client_rect)
+}
+
 /// Native `Shell_TrayWnd` proxy host owned on AuraBar's UI thread.
 pub struct TrayIconHost {
     proxy_hwnd: HWND,
+    tray_notify_hwnd: Option<HWND>,
+    last_synced_bounds: Cell<Option<(RectPx, RectPx)>>,
     taskbar_created_msg: u32,
     inner: Rc<RefCell<HostInnerState>>,
 }
@@ -1671,8 +1716,9 @@ impl TrayIconHost {
             )?
         };
 
-        // Hidden 0x0 "TrayNotifyWnd" child satisfies drivers/apps checking
-        // FindWindowExW(Shell_TrayWnd, NULL, "TrayNotifyWnd", NULL) before NIM_ADD.
+        // Hidden "TrayNotifyWnd" child satisfies drivers/apps checking
+        // FindWindowExW(Shell_TrayWnd, NULL, "TrayNotifyWnd", NULL) before NIM_ADD
+        // and provides real taskbar notification-area bounds for system overlays (Win+Space).
         let tray_notify_child = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -1689,9 +1735,12 @@ impl TrayIconHost {
                 None,
             )
         };
-        let has_tray_notify_child = tray_notify_child
+        let tray_notify_hwnd = tray_notify_child
             .as_ref()
-            .is_ok_and(|h| !h.is_invalid());
+            .ok()
+            .copied()
+            .filter(|h| !h.is_invalid());
+        let has_tray_notify_child = tray_notify_hwnd.is_some();
         if let Err(ref err) = tray_notify_child {
             debug!(error = %err, "Failed to create hidden TrayNotifyWnd child inside proxy Shell_TrayWnd");
         }
@@ -1757,6 +1806,8 @@ impl TrayIconHost {
 
         Ok(Self {
             proxy_hwnd,
+            tray_notify_hwnd,
+            last_synced_bounds: Cell::new(None),
             taskbar_created_msg,
             inner,
         })
@@ -1764,6 +1815,73 @@ impl TrayIconHost {
 
     pub fn proxy_hwnd(&self) -> HWND {
         self.proxy_hwnd
+    }
+
+    pub fn proxy_rect(&self) -> Option<RectPx> {
+        if self.proxy_hwnd.is_invalid() || !unsafe { IsWindow(Some(self.proxy_hwnd)).as_bool() } {
+            return None;
+        }
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(self.proxy_hwnd, &mut r).is_ok() } {
+            Some(RectPx::from(r))
+        } else {
+            None
+        }
+    }
+
+    /// Positions the hidden proxy `Shell_TrayWnd` across the primary monitor's taskbar strip and
+    /// its hidden `TrayNotifyWnd` child in client coordinates aligned horizontally to
+    /// `right_segment_rect` (or the rightmost 300px when absent), strictly without `SWP_SHOWWINDOW`.
+    pub fn sync_proxy_bounds(
+        &self,
+        primary_bar_rect: RectPx,
+        right_segment_rect: Option<RectPx>,
+    ) {
+        if self.proxy_hwnd.is_invalid() || !unsafe { IsWindow(Some(self.proxy_hwnd)).as_bool() } {
+            return;
+        }
+        let (proxy_rect, tray_notify_rect) = compute_proxy_and_tray_notify_rects(
+            primary_bar_rect,
+            primary_bar_rect.top,
+            right_segment_rect,
+        );
+        if self.last_synced_bounds.get() == Some((proxy_rect, tray_notify_rect))
+            && self.proxy_rect() == Some(proxy_rect)
+        {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                self.proxy_hwnd,
+                None,
+                proxy_rect.left,
+                proxy_rect.top,
+                proxy_rect.width(),
+                proxy_rect.height(),
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            if let Some(child) = self.tray_notify_hwnd {
+                if !child.is_invalid() && IsWindow(Some(child)).as_bool() {
+                    let _ = SetWindowPos(
+                        child,
+                        None,
+                        tray_notify_rect.left,
+                        tray_notify_rect.top,
+                        tray_notify_rect.width(),
+                        tray_notify_rect.height(),
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
+            }
+        }
+        self.last_synced_bounds
+            .set(Some((proxy_rect, tray_notify_rect)));
+        debug!(
+            proxy_hwnd = format_args!("0x{:X}", self.proxy_hwnd.0 as isize),
+            ?proxy_rect,
+            ?tray_notify_rect,
+            "Synced hidden proxy Shell_TrayWnd and TrayNotifyWnd bounds"
+        );
     }
 
     pub fn taskbar_created_msg(&self) -> u32 {
@@ -2907,5 +3025,40 @@ mod tests {
             &hosted_with_opera,
             &dev_map
         ));
+    }
+
+    #[test]
+    fn compute_proxy_and_tray_notify_rects_aligns_primary_strip_and_client_coords() {
+        let primary = RectPx::new(0, 0, 1920, 1080);
+        let right_seg = RectPx::new(1580, 1026, 1908, 1072);
+
+        // With a right segment on the primary monitor: proxy spans the full bottom taskbar strip,
+        // and TrayNotifyWnd sits in proxy client coordinates aligned horizontally to right_seg.
+        let (proxy, notify) =
+            compute_proxy_and_tray_notify_rects(primary, 1026, Some(right_seg));
+        assert_eq!(proxy, RectPx::new(0, 1026, 1920, 1080));
+        assert_eq!(notify, RectPx::new(1580, 0, 1908, 54));
+
+        // Without a right segment: TrayNotifyWnd falls back to the rightmost 300px of proxy_hwnd.
+        let (proxy_no_right, notify_fallback) =
+            compute_proxy_and_tray_notify_rects(primary, 1026, None);
+        assert_eq!(proxy_no_right, RectPx::new(0, 1026, 1920, 1080));
+        assert_eq!(notify_fallback, RectPx::new(1620, 0, 1920, 54));
+
+        // Negative virtual-desktop primary origin converts TrayNotifyWnd to client coordinates
+        // relative to proxy.left (0..width) and proxy.top (0..height).
+        let neg_primary = RectPx::new(-1920, -1080, 0, 0);
+        let neg_right = RectPx::new(-340, -54, -12, -8);
+        let (neg_proxy, neg_notify) =
+            compute_proxy_and_tray_notify_rects(neg_primary, -54, Some(neg_right));
+        assert_eq!(neg_proxy, RectPx::new(-1920, -54, 0, 0));
+        assert_eq!(neg_notify, RectPx::new(1580, 0, 1908, 54));
+
+        // Narrow monitor (< 300px) clamps fallback width to proxy width without underflow.
+        let narrow = RectPx::new(0, 0, 240, 480);
+        let (narrow_proxy, narrow_notify) =
+            compute_proxy_and_tray_notify_rects(narrow, 432, None);
+        assert_eq!(narrow_proxy, RectPx::new(0, 432, 240, 480));
+        assert_eq!(narrow_notify, RectPx::new(0, 0, 240, 48));
     }
 }
