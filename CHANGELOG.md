@@ -4,6 +4,13 @@
 
 ---
 
+## Этап 4B — Нативное окно настроек, автозапуск и тихий релиз (4B.1 + 4B.2)
+
+- **Нативное Fluent-окно настроек (`src/settings_ui/{mod,controls,layout}.rs`):** реализовано single-instance окно `AuraBarSettingsWindow` (Win32 + Direct2D + DirectWrite + тёмная строка заголовка Win11, Per-Monitor DPI v2, центрирование на целевом мониторе с поддержкой отрицательных координат `DISPLAY2`) без `WS_EX_TOPMOST`, с 5 разделами («Панель задач», «Автоскрытие», «Системный трей», «Меню Пуск», «Система»), живым применением (`WM_APP_SETTINGS_APPLIED`, дебаунс записи на диск при перетаскивании слайдеров, подавление ложного reload от `ConfigWatcher`), двухшаговым сбросом настроек и полной выгрузкой Direct2D/DirectWrite-ресурсов при закрытии (`WM_NCDESTROY`).
+- **Меню ПКМ:** активирован пункт «Настройки AuraBar» (`PopupMenuCommand::OpenSettings`), открытие окна выполняется строго после закрытия меню и вне `RefCell`-заимствования координатора.
+- **Автозапуск и установщик (`src/win32/autostart.rs`, `scripts/install-uiaccess.ps1`):** добавлен пользовательский автозапуск через `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AuraBar` (CLI `--autostart <status|on|off>` и живой переключатель в разделе «Система») без прав администратора.
+- **Тихий GUI-релиз и логирование (`src/main.rs`, `src/config/mod.rs`):** release-сборка запускается без консольного окна (`windows_subsystem = "windows"`, с `AttachConsole` для CLI-флагов) и пишет логи в `%APPDATA%\AuraBar\aurabar.log` с ротацией `2 MiB`; добавлен задел `[start_menu]` в `AuraConfig` для Этапа 4A.
+
 ## Этап Б.2 — Очистка legacy UIA-трея, оптимизация окклюзии и документация
 
 - Удалён устаревший primary UIA-движок (`src/tray/overflow.rs`), кэши и `PrintWindow`-захват; устаревшие поля `[tray].backend` и `[tray].overflow_mode` оставлены только для обратно-совместимого парсинга конфига.

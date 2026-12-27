@@ -4,12 +4,13 @@
 
 ## Статус и возможности
 
-- **Этапы 1–3, Стабилизация А и Нативный трей Б (Б.1 + Б.2) — завершены:**
+- **Этапы 1–3, Стабилизация А, Нативный трей Б (Б.1 + Б.2) и Этап 4B (Настройки, автозапуск, тихий релиз) — завершены:**
   - **Фундамент и безопасность:** мультимониторность (включая отрицательные координаты `DISPLAY2`), Per-Monitor DPI v2, плавающие сегменты с DWM Acrylic / Mica / SWCA, многоуровневый failsafe-возврат штатной панели Windows.
   - **Центральный сегмент и Intelli-Hide:** отслеживание окон через `SetWinEventHook`, WIC-кэш иконок, объединение при переполнении, тёмное Fluent-меню ПКМ с user-space Jump Lists, анти-мерцающий `ShynessStateMachine` с полноширинной keep-alive зоной, поддержка `Task View` (`Win+Tab`, слой `ZBID_UIACCESS`), `Start` (`IAppVisibility`), `Search` (`Win+S`) с автоподъёмом над панелью, `QuickSettings` (`Win+A`) и `NotificationCenter` (`Win+N`).
   - **Нативный трей (`WM_COPYDATA`):** user-space прокси `Shell_TrayWnd` (`TrayIconHost`) с прямым `PostMessageW`-диспатчем кликов, мгновенной тёмной Fluent-сеткой `^`, закреплёнными иконками (событийная синхронизация с `NotifyIconSettings`, 0% CPU в простое) и минимальным изолированным UIA-fallback (`Opera`/`NVIDIA`, `callback_message == 0`).
   - **Системные виджеты и раскладка:** часы/дата, CoreAudio-громкость (колесо мыши, mute), сеть (`Ethernet` / `Wi-Fi` / `Offline`), Fluent-меню переключения раскладки клавиатуры через COM TSF (`ITfInputProcessorProfileMgr`) по клику на `РУС`/`ENG`, пробуждение панели по `Win+Space` и защищённые Fluent-подсказки.
-- **Этап 4 — следующий:** двухколоночное меню «Пуск», легковесное окно настроек и автозапуск.
+  - **Окно настроек, автозапуск и тихий релиз (Этап 4B):** нативное Fluent-окно «Настройки AuraBar» (Win32 + Direct2D + DirectWrite, 5 разделов, live-применение, полная выгрузка ресурсов при закрытии), автозапуск через `HKCU\...\Run` (`--autostart <status|on|off>` и переключатель в UI), тихая release-сборка без консоли с логом `%APPDATA%\AuraBar\aurabar.log` (ротация `2 MiB`) и преднастройки `[start_menu]`.
+- **Этап 4A — следующий:** фирменное двухколоночное меню «Пуск» (`.lnk` + UWP, поиск, правая колонка и питание).
 
 Документация проекта:
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — подробная архитектура, список зависимостей/feature-флагов, структура модулей и диаграмма состояний.
@@ -53,6 +54,7 @@ cargo test --target x86_64-pc-windows-msvc
 | `--check-env` | Read-only диагностика окружения (DPI, мониторы, конфиг, D2D/DWrite/WIC, статус `UIAccess`) |
 | `--dump-tray-host` | Запуск временного `TrayIconHost`, однократная рассылка `TaskbarCreated`, дамп иконок и возврат в `explorer.exe` |
 | `--restore` | Принудительное восстановление штатной панели задач Windows (`Shell_TrayWnd` / `Secondary`) и выход |
+| `--autostart <status\|on\|off>` | Просмотр, включение или отключение автозапуска Windows (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AuraBar`) |
 | `--no-hide-native` | Запуск `AuraBar` без скрытия штатной панели Windows (режим разработки) |
 | `--config <PATH>` | Использование указанного `config.toml` вместо `%APPDATA%\AuraBar\config.toml` |
 | `-h`, `--help` | Вывод справки по аргументам |
@@ -105,5 +107,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-uiaccess.ps1 -Uninsta
   ```powershell
   aurabar.exe --restore
   ```
-- **Файл конфигурации:** `%APPDATA%\AuraBar\config.toml` (создаётся автоматически при первом запуске; поддерживается передача альтернативного пути через `--config <PATH>`).
+- **Файл конфигурации:** `%APPDATA%\AuraBar\config.toml` (создаётся автоматически при первом запуске; поддерживается передача альтернативного пути через `--config <PATH>` и редактирование через «Настройки AuraBar» в меню ПКМ).
+- **Лог release-сборки:** `%APPDATA%\AuraBar\aurabar.log` (автоматическая ротация при превышении `2 MiB` в `aurabar.log.old`; открывается из раздела «Система» окна настроек).
 - **Hot-reload:** изменения в `config.toml` применяются на лету (через нативный Win32 `FindFirstChangeNotificationW` с debounce 150 мс) без перезапуска приложения.

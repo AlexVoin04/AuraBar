@@ -95,6 +95,13 @@ pub const WM_APP_PINNED_MENU_EVENT: u32 = WM_APP + 10;
 /// outside any `RefCell` borrow when `TrayIconHost` is active.
 pub const WM_APP_TRAY_HOST_INIT: u32 = WM_APP + 11;
 
+/// Posted by `AuraBarSettingsWindow` when the user edits settings (live preview or persisted save).
+pub const WM_APP_SETTINGS_APPLIED: u32 = WM_APP + 12;
+
+/// Posted by `AppCoordinator` after `AuraBarPopupMenuWindow` closes to open/focus
+/// `AuraBarSettingsWindow` on the next message-loop tick outside any popup or `RefCell` borrow.
+pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 13;
+
 /// `WM_APP_TRAY_EVENT` payload: default endpoint volume level or mute state changed.
 pub const TRAY_EVENT_VOLUME_CHANGED: usize = 1;
 

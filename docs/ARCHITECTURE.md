@@ -95,7 +95,7 @@ AuraBar/
 │   └── install-uiaccess.ps1            # Сборка --features uiaccess, локальный сертификат, подпись и установка в Program Files
 └── src/
     ├── lib.rs                          # Экспорт всех модулей библиотеки
-    ├── main.rs                         # Точка входа, CLI (--check-env, --dump-tray-host, --restore, --no-hide-native, --config), RAII-цепочка
+    ├── main.rs                         # Точка входа, CLI (--check-env, --dump-tray-host, --restore, --autostart, --no-hide-native, --config), тихий release-лог, RAII-цепочка
     ├── app.rs                          # AppCoordinator: скрытое top-level окно, message loop, broadcast-сообщения, hot-reload, таймеры
     ├── config/
     │   ├── mod.rs                      # AuraConfig, ColorRgba, SizePreset, CombineMode, валидация, %APPDATA%\AuraBar\config.toml
@@ -108,7 +108,8 @@ AuraBar/
     │   ├── dwm.rs                      # DWM Acrylic / Mica / Solid / SWCA Acrylic fallback, DWMWCP_ROUND, border color
     │   ├── failsafe.rs                 # find_explorer_shell_tray_wnd, скрытие/восстановление Shell_TrayWnd + Secondary, broadcast_taskbar_created, SPI_SETWORKAREA allowlist, panic hook, Ctrl+C, emergency hotkey
     │   ├── window_util.rs              # DWMWA_EXTENDED_FRAME_BOUNDS / CLOAKED, IPropertyStore, SHLoadIndirectString, AUMID, git-bash.exe fallback
-    │   └── app_visibility.rs           # COM-подписка IAppVisibility / IAppVisibilityEvents (мгновенная детекция меню «Пуск» без поллинга)
+    │   ├── app_visibility.rs           # COM-подписка IAppVisibility / IAppVisibilityEvents (мгновенная детекция меню «Пуск» без поллинга)
+    │   └── autostart.rs                # Автозапуск Windows через HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AuraBar (без прав администратора)
     ├── render/
     │   ├── mod.rs                      # RenderContext (общие ID2D1Factory + IDWriteFactory + IWICImagingFactory)
     │   ├── surface.rs                  # SegmentSurface (ID2D1HwndRenderTarget, Premultiplied BGRA, рендер кнопок, recreate target)
@@ -138,9 +139,11 @@ AuraBar/
     │   ├── items.rs                    # Чистая DIP-раскладка ([ ^ ] [ Pinned_0..N ] [ Громкость ] ... [ Колокольчик ]) и hit-testing правого сегмента
     │   └── tooltip.rs                  # Тёмная Fluent-подсказка (Direct2D + DirectWrite + DWM Acrylic, NOACTIVATE/TRANSPARENT, защита от кликов/меню)
     ├── start_menu/
-    │   └── mod.rs                      # Заготовка Этапа 4 (двухколоночное меню «Пуск», .lnk/UWP, питание)
+    │   └── mod.rs                      # Заготовка Этапа 4A (двухколоночное меню «Пуск», .lnk/UWP, питание)
     └── settings_ui/
-        └── mod.rs                      # Заготовка Этапа 4 (нативное окно настроек и автозапуск)
+        ├── mod.rs                      # Нативное single-instance Fluent-окно настроек (Win32 + D2D/DWrite, live-применение, полная выгрузка при закрытии)
+        ├── controls.rs                 # Модель 5 разделов, контролы, пресеты цветов, мутации AuraConfig и 2-шаговый сброс
+        └── layout.rs                   # Чистая DIP-раскладка, hit-testing, скролл, слайдеры и центрирование на мониторе
 ```
 
 ---
@@ -227,4 +230,7 @@ stateDiagram-v2
 - **Этап Б (Нативный трей Б.1 + Б.2) — завершён:**
   - *Этап Б.1:* нативный user-space прокси `Shell_TrayWnd` (`TrayIconHost`, `WM_COPYDATA`, `SHELLTRAYDATA`, `NIM_GETRECT`, UIPI whitelist, `PostMessageW`, возврат иконок в `explorer.exe`), корректная позиция `Win+Space` в `uiAccess` (`sync_proxy_bounds`), Fluent-меню переключения раскладки через COM TSF (`ITfInputProcessorProfileMgr`), точечный allowlist временного `SPI_SETWORKAREA` (`QHSafeTray.exe`) и автоподъём `Search` (`Win+S`).
   - *Этап Б.2:* удаление legacy UIA-движка (`src/tray/overflow.rs`), выделение минимального изолированного `src/tray/uia_fallback.rs`, удаление устаревшего `ActiveShellOverlay::TrayOverflow`, оптимизация coalescing окклюзии (`active_overlay_affected_by_events`), актуализация документации (`AGENTS.md`, `CHANGELOG.md`, `README.md`, `docs/ARCHITECTURE.md`) и `.gitattributes`; 149/149 unit-тестов, release `--features uiaccess` = `2.19 МиБ`.
-- **Этап 4 (Меню «Пуск», окно настроек и автозапуск) — следующий:** двухколоночное меню «Пуск» (`.lnk` + UWP, поиск, правая колонка, питание), легковесное окно настроек (выгрузка UI-ресурсов при закрытии) и автозапуск через `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+- **Этап 4B (Окно настроек, автозапуск, установщик и тихий релиз) — завершён:**
+  - *Этап 4B.1:* тихая release-сборка (`windows_subsystem = "windows"` с `AttachConsole` для CLI-флагов), файловое логирование `%APPDATA%\AuraBar\aurabar.log` с ротацией `2 MiB`, автозапуск через `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AuraBar` (`src/win32/autostart.rs`, CLI `--autostart <status|on|off>`), поддержка `-Autostart` в `scripts/install-uiaccess.ps1` и задел `[start_menu]` в `config.toml`.
+  - *Этап 4B.2:* нативное single-instance Fluent-окно настроек `AuraBarSettingsWindow` (`src/settings_ui/{mod,controls,layout}.rs`, Win32 + Direct2D + DirectWrite + `DWMWA_USE_IMMERSIVE_DARK_MODE`) с 5 разделами («Панель задач», «Автоскрытие», «Системный трей», «Меню Пуск», «Система»), live-применением (`WM_APP_SETTINGS_APPLIED`, дебаунс записи слайдеров и подавление ложного self-reload), активным пунктом «Настройки AuraBar» в меню ПКМ, переключением автозапуска, двухшаговым сбросом и полной выгрузкой Direct2D/DirectWrite-ресурсов в `WM_NCDESTROY`.
+- **Этап 4A (Фирменное меню «Пуск») — следующий:** двухколоночное меню «Пуск» (`.lnk` + UWP, поиск, правая колонка, действия питания).
