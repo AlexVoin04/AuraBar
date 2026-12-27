@@ -54,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::render::icons::{hicon_to_bgra_premultiplied_scaled, IconImage};
 use crate::render::RenderContext;
 use crate::taskbar::jumplist::read_exe_version_strings;
-use crate::tray::overflow::{
+use crate::tray::pinned::{
     is_system_duplicate_reg_entry, matches_overflow_ignore, read_notify_icon_settings_registry,
     NotifyIconRegEntry,
 };

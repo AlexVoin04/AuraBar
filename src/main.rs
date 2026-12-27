@@ -13,7 +13,6 @@ use aurabar::render::RenderContext;
 use aurabar::taskbar::layout::compute_monitor_layout;
 use aurabar::taskbar::stage1_desired_widths;
 use aurabar::tray::host::dump_tray_host_report;
-use aurabar::tray::overflow::{dump_tray_uia_report, dump_tray_uia_report_open};
 use aurabar::win32::dpi::init_dpi_awareness;
 use aurabar::win32::failsafe::{
     install_console_ctrl_handler, install_panic_hook, restore_native_taskbar_force,
@@ -28,8 +27,6 @@ struct CliArgs {
     restore: bool,
     check_env: bool,
     dump_tray_host: bool,
-    dump_tray_uia: bool,
-    dump_tray_uia_open: bool,
     no_hide_native: bool,
     config_path: Option<PathBuf>,
 }
@@ -40,8 +37,6 @@ fn parse_args() -> Result<CliArgs, String> {
         restore: false,
         check_env: false,
         dump_tray_host: false,
-        dump_tray_uia: false,
-        dump_tray_uia_open: false,
         no_hide_native: false,
         config_path: None,
     };
@@ -53,8 +48,6 @@ fn parse_args() -> Result<CliArgs, String> {
             "--restore" => parsed.restore = true,
             "--check-env" => parsed.check_env = true,
             "--dump-tray-host" => parsed.dump_tray_host = true,
-            "--dump-tray-uia" => parsed.dump_tray_uia = true,
-            "--dump-tray-uia-open" => parsed.dump_tray_uia_open = true,
             "--no-hide-native" => parsed.no_hide_native = true,
             "--config" => {
                 let Some(path) = iter.next() else {
@@ -80,8 +73,6 @@ USAGE:
 OPTIONS:
   --check-env           Run read-only environment check (DPI, monitors, config, Direct2D/DirectWrite)
   --dump-tray-host      Spawn temporary TrayIconHost, broadcast TaskbarCreated once, dump icons, restore Explorer
-  --dump-tray-uia       Read-only diagnostic dump of Shell_TrayWnd, overflow windows, and UIA tray tree
-  --dump-tray-uia-open  Invoke chevron for 150ms, dump open overflow UIA tree, and close it back
   --restore             Force-restore the native Windows taskbar (Shell_TrayWnd / Secondary) and exit
   --no-hide-native      Run AuraBar without hiding the native Windows taskbar (dev mode)
   --config <PATH>       Use a custom config.toml path instead of %APPDATA%\\AuraBar\\config.toml
@@ -116,18 +107,6 @@ fn run_dump_tray_host() -> Result<(), Box<dyn std::error::Error>> {
     init_dpi_awareness();
     let _com = ComGuard::init_sta()?;
     let report = dump_tray_host_report();
-    print!("{report}");
-    Ok(())
-}
-
-fn run_dump_tray_uia(open_overflow: bool) -> Result<(), Box<dyn std::error::Error>> {
-    init_dpi_awareness();
-    let _com = ComGuard::init_sta()?;
-    let report = if open_overflow {
-        dump_tray_uia_report_open()
-    } else {
-        dump_tray_uia_report()
-    };
     print!("{report}");
     Ok(())
 }
@@ -178,11 +157,10 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
     println!("  UIAccess: {}", uiaccess_status_text(uiaccess));
     println!("  Config path   : {}", cfg_path.display());
     println!(
-        "  Backdrop      : {:?} (preset {:?}, left_segment={}, tray_backend={:?}, tray_secondary={})",
+        "  Backdrop      : {:?} (preset {:?}, left_segment={}, tray_backend=Host, tray_secondary={})",
         config.appearance.backdrop,
         config.taskbar.size_preset,
         config.taskbar.enable_left_segment,
-        config.tray.backend,
         config.tray.show_on_secondary_monitors
     );
     println!("  Direct2D      : ID2D1Factory OK");
@@ -283,12 +261,7 @@ fn init_tracing() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args().map_err(|msg| format!("{msg}\nRun with --help for usage."))?;
-    if args.help
-        || args.check_env
-        || args.dump_tray_host
-        || args.dump_tray_uia
-        || args.dump_tray_uia_open
-    {
+    if args.help || args.check_env || args.dump_tray_host {
         attach_parent_console_if_needed();
     }
     if args.help {
@@ -298,10 +271,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     if args.dump_tray_host {
         return run_dump_tray_host();
-    }
-
-    if args.dump_tray_uia || args.dump_tray_uia_open {
-        return run_dump_tray_uia(args.dump_tray_uia_open);
     }
 
     init_tracing();

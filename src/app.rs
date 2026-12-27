@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Once;
+use std::time::Instant;
 
 use tracing::{debug, error, info, warn};
 use windows::core::{w, Result, PCWSTR};
@@ -28,10 +29,10 @@ use crate::taskbar::{
     show_fluent_popup_menu, show_overflow_grid_popup, OverflowGridAction, PendingPopup,
     TaskbarManager, TIMER_CLOCK, TIMER_KEYBOARD_LAYOUT_POLL, TIMER_LAYOUT_SWITCH_VERIFY,
     TIMER_OCCLUSION_DEBOUNCE, TIMER_OVERFLOW_DONOR_CLEANUP, TIMER_OVERFLOW_MENU_GUARD,
-    TIMER_OVERFLOW_RMB_STAGE, TIMER_OVERFLOW_VERIFY, TIMER_OVERFLOW_WAKE_GUARD,
-    TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_PINNED_MENU_WATCHDOG, TIMER_PINNED_TRAY_DEBOUNCE,
-    TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_HOST_REBROADCAST, TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN,
-    TIMER_TRAY_TOOLTIP, TRAY_HOST_REBROADCAST_DELAY_MS, TRAY_HOST_SUPPLEMENTAL_SCAN_DELAY_MS,
+    TIMER_OVERFLOW_RMB_STAGE, TIMER_OVERFLOW_VERIFY, TIMER_OVERLAY_REPOSITION_VERIFY,
+    TIMER_PINNED_MENU_WATCHDOG, TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_HOST_REBROADCAST,
+    TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN, TIMER_TRAY_TOOLTIP, TRAY_HOST_REBROADCAST_DELAY_MS,
+    TRAY_HOST_SUPPLEMENTAL_SCAN_DELAY_MS,
 };
 use crate::tray::host::TrayClickKind;
 use crate::win32::app_visibility::AppVisibilityMonitor;
@@ -45,14 +46,46 @@ use crate::win32::failsafe::{
     verify_and_reapply_work_areas, EMERGENCY_HOTKEY_ID,
 };
 use crate::win32::{
-    TRAY_EVENT_PINNED_CHANGED, WM_APP_CONFIG_RELOADED, WM_APP_DPI_CHANGED, WM_APP_EMERGENCY_EXIT,
+    WM_APP_CONFIG_RELOADED, WM_APP_DPI_CHANGED, WM_APP_EMERGENCY_EXIT,
     WM_APP_LAUNCHER_VISIBILITY, WM_APP_PINNED_MENU_EVENT, WM_APP_SEGMENT_EVENT, WM_APP_TRAY_EVENT,
     WM_APP_TRAY_HOST_INIT, WM_APP_TRIGGER_EVENT, WM_APP_WIN_EVENT, WM_APP_WORK_AREA_VERIFY,
 };
 
 const COORDINATOR_CLASS_NAME: PCWSTR = w!("AuraBarCoordinatorWindow");
+const OCCLUSION_BURST_COALESCE_MS: u32 = 16;
 const OCCLUSION_DEBOUNCE_MS: u32 = 40;
 const POST_MINIMIZE_OCCLUSION_DELAY_MS: u32 = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WinEventOcclusionSchedule {
+    Immediate,
+    CoalesceShort { delay_ms: u32 },
+    DebounceLocation { delay_ms: u32 },
+}
+
+fn decide_win_event_occlusion_schedule(
+    location_only: bool,
+    critical_or_active_overlay: bool,
+    elapsed_since_last_sync_ms: Option<u64>,
+) -> WinEventOcclusionSchedule {
+    if critical_or_active_overlay {
+        return WinEventOcclusionSchedule::Immediate;
+    }
+    if location_only {
+        return WinEventOcclusionSchedule::DebounceLocation {
+            delay_ms: OCCLUSION_DEBOUNCE_MS,
+        };
+    }
+    if let Some(elapsed_ms) = elapsed_since_last_sync_ms {
+        if elapsed_ms < OCCLUSION_BURST_COALESCE_MS as u64 {
+            let remaining = (OCCLUSION_BURST_COALESCE_MS as u64 - elapsed_ms).max(1) as u32;
+            return WinEventOcclusionSchedule::CoalesceShort {
+                delay_ms: remaining,
+            };
+        }
+    }
+    WinEventOcclusionSchedule::Immediate
+}
 const TIMER_WORK_AREA_REAPPLY: usize = 911;
 const TIMER_WORK_AREA_VERIFY: usize = 913;
 const WORK_AREA_REAPPLY_DEBOUNCE_MS: u32 = 250;
@@ -99,6 +132,9 @@ struct CoordinatorState {
     window_tracker: WindowTracker,
     app_visibility: Option<AppVisibilityMonitor>,
     occlusion_debounce_armed: bool,
+    occlusion_coalesce_short_armed: bool,
+    pending_post_event_verify: bool,
+    last_sync_occlusion_eval: Option<Instant>,
     work_area_reapply_armed: bool,
     work_area_verify_armed: bool,
     work_area_verify_reason: &'static str,
@@ -167,6 +203,9 @@ impl AppCoordinator {
             window_tracker,
             app_visibility,
             occlusion_debounce_armed: false,
+            occlusion_coalesce_short_armed: false,
+            pending_post_event_verify: false,
+            last_sync_occlusion_eval: None,
             work_area_reapply_armed: false,
             work_area_verify_armed: arm_startup_work_area_verify,
             work_area_verify_reason: "startup_verify",
@@ -232,11 +271,9 @@ impl Drop for AppCoordinator {
             let _ = KillTimer(Some(self.hwnd), TIMER_LAYOUT_SWITCH_VERIFY);
             let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_TOOLTIP);
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_VERIFY);
-            let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_WAKE_GUARD);
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_RMB_STAGE);
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_DONOR_CLEANUP);
             let _ = KillTimer(Some(self.hwnd), TIMER_OVERFLOW_MENU_GUARD);
-            let _ = KillTimer(Some(self.hwnd), TIMER_PINNED_TRAY_DEBOUNCE);
             let _ = KillTimer(Some(self.hwnd), TIMER_PINNED_MENU_WATCHDOG);
             let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_HOST_REBROADCAST);
             let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN);
@@ -275,6 +312,8 @@ fn rebuild_for_display_or_power(hwnd: HWND, state: &mut CoordinatorState, rehide
             let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION_DEBOUNCE);
         }
         state.occlusion_debounce_armed = false;
+        state.occlusion_coalesce_short_armed = false;
+        state.pending_post_event_verify = false;
     }
     state.window_tracker.rescan_all();
     if let Err(err) = state.taskbar_manager.rebuild_for_monitors() {
@@ -317,88 +356,91 @@ unsafe fn present_popup_outside_borrow(
         PendingPopup::Menu(m) | PendingPopup::LanguageMenu(m) | PendingPopup::OverflowList(m) => {
             show_fluent_popup_menu(m)
         }
-        PendingPopup::OverflowGrid(g) => show_overflow_grid_popup(g, |action| {
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                match action {
-                    OverflowGridAction::LeftClick {
-                        index,
-                        cursor_x,
-                        cursor_y,
-                        tile_rect,
-                    } => {
-                        let st = &mut *state;
-                        st.taskbar_manager.dispatch_host_overflow_click(
+        PendingPopup::OverflowGrid(g) => {
+            show_overflow_grid_popup(g, |action| {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    match action {
+                        OverflowGridAction::LeftClick {
                             index,
-                            TrayClickKind::Left,
                             cursor_x,
                             cursor_y,
                             tile_rect,
-                            st.window_tracker.windows(),
-                        );
-                    }
-                    OverflowGridAction::DoubleLeftClick {
-                        index,
-                        cursor_x,
-                        cursor_y,
-                        tile_rect,
-                    } => {
-                        let st = &mut *state;
-                        st.taskbar_manager.dispatch_host_overflow_click(
+                        } => {
+                            let st = &mut *state;
+                            st.taskbar_manager.dispatch_host_overflow_click(
+                                index,
+                                TrayClickKind::Left,
+                                cursor_x,
+                                cursor_y,
+                                tile_rect,
+                                st.window_tracker.windows(),
+                            );
+                        }
+                        OverflowGridAction::DoubleLeftClick {
                             index,
-                            TrayClickKind::DoubleLeft,
                             cursor_x,
                             cursor_y,
                             tile_rect,
-                            st.window_tracker.windows(),
-                        );
-                    }
-                    OverflowGridAction::MiddleClick {
-                        index,
-                        cursor_x,
-                        cursor_y,
-                        tile_rect,
-                    } => {
-                        let st = &mut *state;
-                        st.taskbar_manager.dispatch_host_overflow_click(
+                        } => {
+                            let st = &mut *state;
+                            st.taskbar_manager.dispatch_host_overflow_click(
+                                index,
+                                TrayClickKind::DoubleLeft,
+                                cursor_x,
+                                cursor_y,
+                                tile_rect,
+                                st.window_tracker.windows(),
+                            );
+                        }
+                        OverflowGridAction::MiddleClick {
                             index,
-                            TrayClickKind::Middle,
                             cursor_x,
                             cursor_y,
                             tile_rect,
-                            st.window_tracker.windows(),
-                        );
-                    }
-                    OverflowGridAction::RightClick {
-                        index,
-                        cursor_x,
-                        cursor_y,
-                        tile_rect,
-                    } => {
-                        let st = &mut *state;
-                        st.taskbar_manager.begin_overflow_right_click(
+                        } => {
+                            let st = &mut *state;
+                            st.taskbar_manager.dispatch_host_overflow_click(
+                                index,
+                                TrayClickKind::Middle,
+                                cursor_x,
+                                cursor_y,
+                                tile_rect,
+                                st.window_tracker.windows(),
+                            );
+                        }
+                        OverflowGridAction::RightClick {
                             index,
                             cursor_x,
                             cursor_y,
-                            Some(tile_rect),
-                            st.window_tracker.windows(),
-                        );
-                    }
-                    OverflowGridAction::AbortPendingRmb => {
-                        state.taskbar_manager.finish_overflow_donor_cleanup();
-                    }
-                    OverflowGridAction::ContextMenuModeChanged { active } => {
-                        state
-                            .taskbar_manager
-                            .set_overflow_context_menu_active(active);
-                    }
-                    OverflowGridAction::ExternalMenuStarted(signal) => {
-                        state
-                            .taskbar_manager
-                            .on_overflow_external_menu_started(signal);
+                            tile_rect,
+                        } => {
+                            let st = &mut *state;
+                            st.taskbar_manager.begin_overflow_right_click(
+                                index,
+                                cursor_x,
+                                cursor_y,
+                                Some(tile_rect),
+                                st.window_tracker.windows(),
+                            );
+                        }
+                        OverflowGridAction::AbortPendingRmb => {
+                            state.taskbar_manager.finish_overflow_donor_cleanup();
+                        }
+                        OverflowGridAction::ContextMenuModeChanged { active } => {
+                            state
+                                .taskbar_manager
+                                .set_overflow_context_menu_active(active);
+                        }
+                        OverflowGridAction::ExternalMenuStarted(signal) => {
+                            state
+                                .taskbar_manager
+                                .on_overflow_external_menu_started(signal);
+                        }
                     }
                 }
-            }
-        }),
+            });
+            None
+        }
     };
     let mut should_exit = false;
     if let Ok(mut state) = cell.try_borrow_mut() {
@@ -412,7 +454,6 @@ unsafe fn present_popup_outside_borrow(
             state
                 .taskbar_manager
                 .set_fallback_overflow_active(hmon, false);
-            state.taskbar_manager.schedule_pinned_tray_resync();
         }
         state.taskbar_manager.reset_after_popup_or_menu_close();
         state.taskbar_manager.set_monitor_lock(hmon, false);
@@ -579,17 +620,16 @@ unsafe extern "system" fn coordinator_wnd_proc(
             LRESULT(1)
         }
         WM_APP_CONFIG_RELOADED => {
-            let rebroadcast_msg = if let Some(cell) = ptr.as_ref() {
+            if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     match AuraConfig::load_or_create(&state.config_path) {
                         Ok(new_cfg) => {
                             info!(path = %state.config_path.display(), "Hot-reloaded AuraBar config");
                             let st = &mut *state;
-                            let msg = st
-                                .taskbar_manager
+                            st.taskbar_manager
                                 .apply_config(new_cfg, st.window_tracker.windows());
                             st.taskbar_manager.evaluate_occlusions();
-                            msg
+                            st.last_sync_occlusion_eval = Some(Instant::now());
                         }
                         Err(err) => {
                             warn!(
@@ -597,23 +637,9 @@ unsafe extern "system" fn coordinator_wnd_proc(
                                 error = %err,
                                 "Ignoring invalid config reload; keeping previous valid settings"
                             );
-                            None
                         }
                     }
-                } else {
-                    None
                 }
-            } else {
-                None
-            };
-            if let Some(msg) = rebroadcast_msg {
-                broadcast_taskbar_created(msg);
-                let _ = SetTimer(
-                    Some(hwnd),
-                    TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN,
-                    TRAY_HOST_SUPPLEMENTAL_SCAN_DELAY_MS,
-                    None,
-                );
             }
             LRESULT(0)
         }
@@ -654,9 +680,6 @@ unsafe extern "system" fn coordinator_wnd_proc(
             LRESULT(0)
         }
         WM_APP_TRAY_EVENT => {
-            if wparam.0 == TRAY_EVENT_PINNED_CHANGED {
-                WindowTracker::clear_pinned_tray_event_posted();
-            }
             if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     let st = &mut *state;
@@ -798,44 +821,76 @@ unsafe extern "system" fn coordinator_wnd_proc(
                             state.occlusion_debounce_armed = true;
                         }
                     } else if delta.needs_occlusion_check {
-                        if delta.location_only {
-                            if !state.occlusion_debounce_armed {
-                                let _ = SetTimer(
-                                    Some(hwnd),
-                                    TIMER_OCCLUSION_DEBOUNCE,
-                                    OCCLUSION_DEBOUNCE_MS,
-                                    None,
-                                );
-                                state.occlusion_debounce_armed = true;
+                        let critical_or_active_overlay = delta.critical_overlay_event
+                            || state
+                                .taskbar_manager
+                                .active_overlay_affected_by_events(&events, delta.foreground_changed);
+                        let needs_post_verify = delta.minimize_changed
+                            || delta.foreground_changed
+                            || delta.cloak_changed
+                            || delta.show_or_hide_changed
+                            || delta.foreground_overlay.is_some();
+                        let elapsed_ms = state
+                            .last_sync_occlusion_eval
+                            .map(|t| t.elapsed().as_millis() as u64);
+                        match decide_win_event_occlusion_schedule(
+                            delta.location_only,
+                            critical_or_active_overlay,
+                            elapsed_ms,
+                        ) {
+                            WinEventOcclusionSchedule::Immediate => {
+                                if state.occlusion_debounce_armed {
+                                    let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION_DEBOUNCE);
+                                    state.occlusion_debounce_armed = false;
+                                    state.occlusion_coalesce_short_armed = false;
+                                }
+                                state.taskbar_manager.evaluate_occlusions();
+                                state.last_sync_occlusion_eval = Some(Instant::now());
+                                if delta.foreground_changed {
+                                    state.taskbar_manager.on_foreground_changed();
+                                }
+                                if needs_post_verify || state.pending_post_event_verify {
+                                    state.pending_post_event_verify = false;
+                                    let _ = SetTimer(
+                                        Some(hwnd),
+                                        TIMER_OCCLUSION_DEBOUNCE,
+                                        POST_MINIMIZE_OCCLUSION_DELAY_MS,
+                                        None,
+                                    );
+                                    state.occlusion_debounce_armed = true;
+                                }
                             }
-                            if delta.foreground_changed {
-                                state.taskbar_manager.on_foreground_changed();
+                            WinEventOcclusionSchedule::CoalesceShort { delay_ms } => {
+                                if needs_post_verify {
+                                    state.pending_post_event_verify = true;
+                                }
+                                if !state.occlusion_coalesce_short_armed {
+                                    let _ = SetTimer(
+                                        Some(hwnd),
+                                        TIMER_OCCLUSION_DEBOUNCE,
+                                        delay_ms,
+                                        None,
+                                    );
+                                    state.occlusion_debounce_armed = true;
+                                    state.occlusion_coalesce_short_armed = true;
+                                }
+                                if delta.foreground_changed {
+                                    state.taskbar_manager.on_foreground_changed();
+                                }
                             }
-                        } else {
-                            if state.occlusion_debounce_armed {
-                                let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION_DEBOUNCE);
-                                state.occlusion_debounce_armed = false;
-                            }
-                            state.taskbar_manager.evaluate_occlusions();
-                            if delta.foreground_changed {
-                                state.taskbar_manager.on_foreground_changed();
-                            }
-                            // Re-check shortly after minimize/restore/foreground/cloak/show/hide
-                            // because Windows may fire the WinEvent before updating IsIconic,
-                            // foreground, or frame bounds.
-                            if delta.minimize_changed
-                                || delta.foreground_changed
-                                || delta.cloak_changed
-                                || delta.show_or_hide_changed
-                                || delta.foreground_overlay.is_some()
-                            {
-                                let _ = SetTimer(
-                                    Some(hwnd),
-                                    TIMER_OCCLUSION_DEBOUNCE,
-                                    POST_MINIMIZE_OCCLUSION_DELAY_MS,
-                                    None,
-                                );
-                                state.occlusion_debounce_armed = true;
+                            WinEventOcclusionSchedule::DebounceLocation { delay_ms } => {
+                                if !state.occlusion_debounce_armed {
+                                    let _ = SetTimer(
+                                        Some(hwnd),
+                                        TIMER_OCCLUSION_DEBOUNCE,
+                                        delay_ms,
+                                        None,
+                                    );
+                                    state.occlusion_debounce_armed = true;
+                                }
+                                if delta.foreground_changed {
+                                    state.taskbar_manager.on_foreground_changed();
+                                }
                             }
                         }
                     } else if delta.foreground_changed {
@@ -920,6 +975,7 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         if timer_id == TIMER_OCCLUSION_DEBOUNCE {
                             let _ = KillTimer(Some(hwnd), TIMER_OCCLUSION_DEBOUNCE);
                             state.occlusion_debounce_armed = false;
+                            state.occlusion_coalesce_short_armed = false;
                             if state.taskbar_manager.is_overflow_donor_probe_active() {
                                 let _ = SetTimer(
                                     Some(hwnd),
@@ -939,10 +995,21 @@ unsafe extern "system" fn coordinator_wnd_proc(
                                         .sync_launcher_visibility_from_query(Some(cached));
                                 }
                                 state.taskbar_manager.evaluate_occlusions();
+                                state.last_sync_occlusion_eval = Some(Instant::now());
                                 if state.taskbar_manager.take_refresh_layout_on_debounce() {
                                     let st = &mut *state;
                                     st.taskbar_manager
                                         .handle_input_lang_change(st.window_tracker.windows());
+                                }
+                                if state.pending_post_event_verify {
+                                    state.pending_post_event_verify = false;
+                                    let _ = SetTimer(
+                                        Some(hwnd),
+                                        TIMER_OCCLUSION_DEBOUNCE,
+                                        POST_MINIMIZE_OCCLUSION_DELAY_MS,
+                                        None,
+                                    );
+                                    state.occlusion_debounce_armed = true;
                                 }
                             }
                             None
@@ -1021,5 +1088,44 @@ unsafe extern "system" fn coordinator_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win_event_occlusion_burst_coalescing_rules() {
+        // Leading edge always evaluates immediately.
+        assert_eq!(
+            decide_win_event_occlusion_schedule(false, false, None),
+            WinEventOcclusionSchedule::Immediate
+        );
+        // Critical shell overlay / active overlay events always bypass coalescing.
+        assert_eq!(
+            decide_win_event_occlusion_schedule(false, true, Some(2)),
+            WinEventOcclusionSchedule::Immediate
+        );
+        assert_eq!(
+            decide_win_event_occlusion_schedule(true, true, Some(0)),
+            WinEventOcclusionSchedule::Immediate
+        );
+        // Non-critical burst events inside 16ms coalesce for the remaining window.
+        assert_eq!(
+            decide_win_event_occlusion_schedule(false, false, Some(4)),
+            WinEventOcclusionSchedule::CoalesceShort { delay_ms: 12 }
+        );
+        assert_eq!(
+            decide_win_event_occlusion_schedule(false, false, Some(16)),
+            WinEventOcclusionSchedule::Immediate
+        );
+        // Location-only changes keep the 40ms debounce.
+        assert_eq!(
+            decide_win_event_occlusion_schedule(true, false, Some(500)),
+            WinEventOcclusionSchedule::DebounceLocation {
+                delay_ms: OCCLUSION_DEBOUNCE_MS
+            }
+        );
     }
 }

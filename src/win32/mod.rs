@@ -103,9 +103,6 @@ pub const TRAY_EVENT_AUDIO_DEVICE_CHANGED: usize = 2;
 /// `WM_APP_TRAY_EVENT` payload: network connectivity changed via `INetworkListManagerEvents`.
 pub const TRAY_EVENT_NETWORK_CHANGED: usize = 3;
 
-/// `WM_APP_TRAY_EVENT` payload: pinned tray icons in `Shell_TrayWnd` (UIA backend) changed.
-pub const TRAY_EVENT_PINNED_CHANGED: usize = 4;
-
 /// `WM_APP_TRAY_EVENT` payload: native `TrayIconHost` received `WM_COPYDATA` icon updates.
 pub const TRAY_EVENT_HOST_CHANGED: usize = 5;
 
