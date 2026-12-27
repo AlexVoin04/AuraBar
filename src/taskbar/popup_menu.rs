@@ -75,7 +75,7 @@ const TEXT_RIGHT_PAD_DIP: f32 = 12.0;
 const SCROLLBAR_GUTTER_DIP: f32 = 6.0;
 const MIN_MENU_WIDTH_DIP: f32 = 224.0;
 const MIN_HEADER_MENU_WIDTH_DIP: f32 = 264.0;
-const MAX_MENU_WIDTH_DIP: f32 = 296.0;
+const MAX_MENU_WIDTH_DIP: f32 = 332.0;
 const POPUP_GAP_ABOVE_SEGMENT_DIP: f32 = 6.0;
 const POPUP_MONITOR_MARGIN_DIP: f32 = 8.0;
 const SCROLL_STEP_DIP: f32 = ITEM_HEIGHT_DIP * 1.5;
@@ -99,6 +99,7 @@ pub enum PopupMenuCommand {
     CloseWindows(Vec<isize>),
     ToggleMute,
     OpenSettingsUri(String),
+    SelectKeyboardLayout { hkl_raw: isize, target_hwnd_raw: isize },
     InvokeOverflowIcon { index: usize, right_click: bool },
     OpenSettings,
     ExitAuraBar,
@@ -118,6 +119,7 @@ pub enum MenuGlyph {
     Mixer,
     Network,
     Clock,
+    Check,
 }
 
 #[derive(Clone)]
@@ -1589,6 +1591,22 @@ unsafe fn draw_menu_glyph(
             rt.DrawEllipse(&dial, fg, 1.25, None);
             rt.DrawLine(pt2!(cx, cy), pt2!(cx, cy - s * 0.20), accent, 1.35, None);
             rt.DrawLine(pt2!(cx, cy), pt2!(cx + s * 0.16, cy + s * 0.06), fg, 1.35, None);
+        }
+        MenuGlyph::Check => {
+            rt.DrawLine(
+                pt2!(rect.left + s * 0.18, cy + s * 0.02),
+                pt2!(cx - s * 0.06, rect.bottom - s * 0.24),
+                accent,
+                1.6,
+                None,
+            );
+            rt.DrawLine(
+                pt2!(cx - s * 0.06, rect.bottom - s * 0.24),
+                pt2!(rect.right - s * 0.16, rect.top + s * 0.24),
+                accent,
+                1.6,
+                None,
+            );
         }
     }
 }

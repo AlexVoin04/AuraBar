@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::mem::size_of;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
@@ -106,6 +106,7 @@ const TRAY_NOTIFY_FALLBACK_WIDTH_PX: i32 = 300;
 static REGISTER_PROXY_CLASS: Once = Once::new();
 static REGISTER_TRAY_NOTIFY_CLASS: Once = Once::new();
 static EXPLORER_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static FORWARD_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -1529,19 +1530,59 @@ fn forward_to_explorer_tray(proxy_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     unsafe { SendMessageW(target, msg, Some(wparam), Some(lparam)) }
 }
 
+/// Routing classification for messages arriving at `TrayIconHost`'s `Shell_TrayWnd` proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostMessageAction {
+    /// Handled natively by `TrayIconHost` (`WM_COPYDATA` `dwData == 1 | 3`, `WM_CLOSE`, `WM_NCDESTROY`, own `TaskbarCreated`).
+    Host,
+    /// Transparently forwarded to `explorer.exe`'s real `Shell_TrayWnd` under `ForwardDepthGuard`.
+    ForwardToExplorer,
+    /// Passed to `DefWindowProcW`.
+    DefWindowProc,
+}
+
+/// Pure classifier for `host_wnd_proc` message forwarding ranges:
+/// - `WM_COPYDATA` with `dwData == 1` (`COPYDATA_TRAY_NOTIFY`) or `3` (`COPYDATA_TRAY_POSITION`) → `Host`
+/// - `WM_COPYDATA` with any other `dwData` (e.g. `SHAppBarMessage` `0`, `2`) → `ForwardToExplorer`
+/// - `WM_APPCOMMAND`, `WM_COMMAND`, `WM_USER..=0x7FFF`, and `0x8000..=0xFFFF` excluding `taskbar_created_msg` → `ForwardToExplorer`
+/// - `taskbar_created_msg`, `WM_CLOSE`, `WM_NCDESTROY` → `Host`
+/// - Everything else → `DefWindowProc`
+pub fn classify_host_window_message(
+    msg: u32,
+    copydata_dw_data: Option<usize>,
+    taskbar_created_msg: u32,
+) -> HostMessageAction {
+    if taskbar_created_msg != 0 && msg == taskbar_created_msg {
+        return HostMessageAction::Host;
+    }
+    match msg {
+        WM_COPYDATA => match copydata_dw_data {
+            Some(COPYDATA_TRAY_NOTIFY | COPYDATA_TRAY_POSITION) => HostMessageAction::Host,
+            Some(_) => HostMessageAction::ForwardToExplorer,
+            None => HostMessageAction::Host,
+        },
+        WM_APPCOMMAND | WM_COMMAND => HostMessageAction::ForwardToExplorer,
+        WM_USER..=0x7FFF => HostMessageAction::ForwardToExplorer,
+        0x8000..=0xFFFF => HostMessageAction::ForwardToExplorer,
+        WM_CLOSE | WM_NCDESTROY => HostMessageAction::Host,
+        _ => HostMessageAction::DefWindowProc,
+    }
+}
+
 unsafe extern "system" fn host_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
-        WM_COPYDATA => {
-            if lparam.0 == 0 {
-                return LRESULT(0);
-            }
-            let cds = &*(lparam.0 as *const COPYDATASTRUCT);
-            match cds.dwData {
+    let taskbar_created_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+    if msg == WM_COPYDATA {
+        if lparam.0 == 0 {
+            return LRESULT(0);
+        }
+        let cds = &*(lparam.0 as *const COPYDATASTRUCT);
+        match classify_host_window_message(msg, Some(cds.dwData), taskbar_created_msg) {
+            HostMessageAction::Host => match cds.dwData {
                 COPYDATA_TRAY_NOTIFY => {
                     let cb = cds.cbData as usize;
                     if cds.lpData.is_null() || cb == 0 || cb > MAX_COPYDATA_BYTES {
@@ -1575,7 +1616,7 @@ unsafe extern "system" fn host_wnd_proc(
                             );
                         }
                     }
-                    result
+                    return result;
                 }
                 COPYDATA_TRAY_POSITION => {
                     let cb = cds.cbData as usize;
@@ -1598,7 +1639,7 @@ unsafe extern "system" fn host_wnd_proc(
                         .as_ref()
                         .and_then(|cell| cell.try_borrow().ok())
                         .and_then(|st| st.resolve_position_rect(&pos, cursor_pt));
-                    if let Some((rect, matched_source)) = resolved {
+                    return if let Some((rect, matched_source)) = resolved {
                         let res = encode_tray_icon_position_result(rect, pos.subcmd);
                         debug!(
                             cb_data = cb,
@@ -1614,26 +1655,39 @@ unsafe extern "system" fn host_wnd_proc(
                         res
                     } else {
                         forward_to_explorer_tray(hwnd, WM_COPYDATA, wparam, lparam)
-                    }
+                    };
                 }
-                _ => forward_to_explorer_tray(hwnd, WM_COPYDATA, wparam, lparam),
+                _ => return LRESULT(0),
+            },
+            HostMessageAction::ForwardToExplorer => {
+                return forward_to_explorer_tray(hwnd, WM_COPYDATA, wparam, lparam);
+            }
+            HostMessageAction::DefWindowProc => {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
         }
-        WM_APPCOMMAND | WM_COMMAND => forward_to_explorer_tray(hwnd, msg, wparam, lparam),
-        WM_USER..=0x7FFF => forward_to_explorer_tray(hwnd, msg, wparam, lparam),
-        WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
-            LRESULT(0)
+    }
+
+    match classify_host_window_message(msg, None, taskbar_created_msg) {
+        HostMessageAction::ForwardToExplorer => {
+            forward_to_explorer_tray(hwnd, msg, wparam, lparam)
         }
-        WM_NCDESTROY => {
-            let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0)
-                as *const RefCell<HostInnerState>;
-            if !raw.is_null() {
-                drop(Rc::from_raw(raw));
+        HostMessageAction::Host => match msg {
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
             }
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            WM_NCDESTROY => {
+                let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0)
+                    as *const RefCell<HostInnerState>;
+                if !raw.is_null() {
+                    drop(Rc::from_raw(raw));
+                }
+                LRESULT(0)
+            }
+            _ => LRESULT(0),
+        },
+        HostMessageAction::DefWindowProc => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
@@ -1760,6 +1814,7 @@ impl TrayIconHost {
         }
 
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        TASKBAR_CREATED_MSG.store(taskbar_created_msg, Ordering::Relaxed);
 
         // UIPI whitelist (mandatory for uiAccess="true" / ZBID_UIACCESS builds).
         allow_uipi_message(proxy_hwnd, WM_COPYDATA, "WM_COPYDATA");
@@ -3060,5 +3115,70 @@ mod tests {
             compute_proxy_and_tray_notify_rects(narrow, 432, None);
         assert_eq!(narrow_proxy, RectPx::new(0, 432, 240, 480));
         assert_eq!(narrow_notify, RectPx::new(0, 0, 240, 48));
+    }
+
+    #[test]
+    fn host_wnd_proc_message_forwarding_classification_covers_user_app_and_registered_ranges() {
+        let taskbar_created = 0xC123;
+
+        // WM_COPYDATA dwData == 1 (TrayNotify) and dwData == 3 (TrayPosition) are handled by host.
+        assert_eq!(
+            classify_host_window_message(WM_COPYDATA, Some(COPYDATA_TRAY_NOTIFY), taskbar_created),
+            HostMessageAction::Host
+        );
+        assert_eq!(
+            classify_host_window_message(
+                WM_COPYDATA,
+                Some(COPYDATA_TRAY_POSITION),
+                taskbar_created
+            ),
+            HostMessageAction::Host
+        );
+        // Other WM_COPYDATA (e.g., SHAppBarMessage dwData == 0, 2) forward to explorer.exe.
+        assert_eq!(
+            classify_host_window_message(WM_COPYDATA, Some(COPYDATA_APPBAR), taskbar_created),
+            HostMessageAction::ForwardToExplorer
+        );
+        assert_eq!(
+            classify_host_window_message(WM_COPYDATA, Some(2), taskbar_created),
+            HostMessageAction::ForwardToExplorer
+        );
+
+        // WM_USER..=0x7FFF and 0x8000..=0xFFFF (WM_APP + RegisterWindowMessageW) forward to explorer.
+        for msg in [WM_USER, WM_TOUCHPAD_GESTURE, 0x7FFF, 0x8000, 0xBFFF, 0xC000, 0xC124, 0xFFFF] {
+            assert_eq!(
+                classify_host_window_message(msg, None, taskbar_created),
+                HostMessageAction::ForwardToExplorer,
+                "expected msg 0x{msg:X} to forward to explorer"
+            );
+        }
+        assert_eq!(
+            classify_host_window_message(WM_APPCOMMAND, None, taskbar_created),
+            HostMessageAction::ForwardToExplorer
+        );
+        assert_eq!(
+            classify_host_window_message(WM_COMMAND, None, taskbar_created),
+            HostMessageAction::ForwardToExplorer
+        );
+
+        // Own TaskbarCreated, WM_CLOSE, and WM_NCDESTROY stay on TrayIconHost (never forwarded).
+        assert_eq!(
+            classify_host_window_message(taskbar_created, None, taskbar_created),
+            HostMessageAction::Host
+        );
+        assert_eq!(
+            classify_host_window_message(WM_CLOSE, None, taskbar_created),
+            HostMessageAction::Host
+        );
+        assert_eq!(
+            classify_host_window_message(WM_NCDESTROY, None, taskbar_created),
+            HostMessageAction::Host
+        );
+
+        // Standard window lifecycle/painting messages go to DefWindowProcW.
+        assert_eq!(
+            classify_host_window_message(0x0001, None, taskbar_created),
+            HostMessageAction::DefWindowProc
+        );
     }
 }

@@ -12,6 +12,7 @@ pub use crate::tray::overflow_popup::{
 
 pub enum PendingPopup {
     Menu(PendingPopupMenu),
+    LanguageMenu(PendingPopupMenu),
     OverflowList(PendingPopupMenu),
     OverflowGrid(PendingOverflowGrid),
 }
@@ -19,13 +20,17 @@ pub enum PendingPopup {
 impl PendingPopup {
     pub fn hmonitor_raw(&self) -> isize {
         match self {
-            Self::Menu(m) | Self::OverflowList(m) => m.hmonitor_raw,
+            Self::Menu(m) | Self::LanguageMenu(m) | Self::OverflowList(m) => m.hmonitor_raw,
             Self::OverflowGrid(g) => g.hmonitor_raw,
         }
     }
 
     pub fn is_overflow(&self) -> bool {
         matches!(self, Self::OverflowList(_) | Self::OverflowGrid(_))
+    }
+
+    pub fn is_language_menu(&self) -> bool {
+        matches!(self, Self::LanguageMenu(_))
     }
 }
 
@@ -83,7 +88,9 @@ use crate::tray::host::{
 };
 use crate::tray::items::{build_right_items, TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
 use crate::tray::layout_lang::{
-    fallback_switch_with_win_space, request_layout_switch, KeyboardLayoutState,
+    capture_layout_target_hwnd_raw, enumerate_keyboard_layouts, fallback_switch_with_win_space,
+    keyboard_layout_state_from_hkl, query_keyboard_layout, request_layout_switch,
+    switch_to_keyboard_layout, KeyboardLayoutState,
 };
 use crate::tray::overflow::{
     cleanup_overflow_donors_after_rmb, compute_repositioned_popup_top, compute_tray_menu_floor_y,
@@ -203,7 +210,7 @@ pub const PENDING_OVERLAY_TARGET_TTL_MS: u64 = 1000;
 pub const OVERLAY_REPOSITION_VERIFY_DELAY_MS: u32 = 50;
 
 const KEYBOARD_LAYOUT_POLL_MS: u32 = 300;
-const LAYOUT_SWITCH_VERIFY_MS: u32 = 90;
+const LAYOUT_SWITCH_VERIFY_MS: u32 = 80;
 const TRAY_TOOLTIP_DELAY_MS: u32 = 450;
 const OVERFLOW_POPULATE_RETRY_DELAY_MS: u32 = 50;
 const OVERFLOW_POPULATE_MAX_RETRIES: u8 = 4;
@@ -575,6 +582,35 @@ pub fn decide_system_button_action(
             open_target: open_target.to_system_button().unwrap_or(target),
         },
     }
+}
+
+/// Pure toggle / light-dismiss predicate for clicking the `РУС`/`ENG` language button.
+/// Returns `true` when the language menu was open at mouse-down or just dismissed on the same
+/// monitor within `grace`, so the click keeps the menu closed instead of immediately reopening it.
+pub fn should_suppress_language_menu_open(
+    was_open_on_press: bool,
+    last_closed: Option<(isize, Instant)>,
+    hmonitor_raw: isize,
+    now: Instant,
+    grace: Duration,
+) -> bool {
+    if was_open_on_press {
+        return true;
+    }
+    if let Some((closed_hmon, closed_at)) = last_closed {
+        if closed_hmon == hmonitor_raw && now.saturating_duration_since(closed_at) <= grace {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutVerifyMode {
+    /// Cyclic MMB switch: fall back to `Win+Space` if HKL did not change from `before_hkl`.
+    CyclicFallback { before_hkl: isize },
+    /// Explicit Fluent language-menu switch or post-`Win+Space` close: re-read actual HKL and sync UI.
+    ResyncOnly { target_hwnd_raw: isize },
 }
 
 /// Pure guard deciding whether keyboard layout indicator updates (`EVENT_SYSTEM_FOREGROUND`
@@ -1245,7 +1281,9 @@ pub struct TaskbarManager {
     pending_overlay_switch: Option<(OverlayTriggerKind, isize)>,
     pending_overlay_target: Option<PendingOverlayTarget>,
     extra_locked_hmonitor_raw: Option<isize>,
-    pending_layout_verify_hkl: Option<isize>,
+    pending_layout_verify: Option<LayoutVerifyMode>,
+    last_language_menu_closed: Option<(isize, Instant)>,
+    language_menu_was_open_on_press: bool,
     tooltip_hover: TooltipHoverState<(isize, TrayItemKind)>,
     refresh_layout_on_next_debounce: bool,
     pending_overflow: Option<PendingOverflowState>,
@@ -1294,7 +1332,9 @@ impl TaskbarManager {
             pending_overlay_switch: None,
             pending_overlay_target: None,
             extra_locked_hmonitor_raw: None,
-            pending_layout_verify_hkl: None,
+            pending_layout_verify: None,
+            last_language_menu_closed: None,
+            language_menu_was_open_on_press: false,
             tooltip_hover: TooltipHoverState::new(),
             refresh_layout_on_next_debounce: false,
             pending_overflow: None,
@@ -2592,7 +2632,9 @@ impl TaskbarManager {
             }
         }
         self.layout_poll_active = false;
-        self.pending_layout_verify_hkl = None;
+        self.pending_layout_verify = None;
+        self.last_language_menu_closed = None;
+        self.language_menu_was_open_on_press = false;
         self.pending_overflow = None;
         self.rmb_fsm = RmbDispatchFsm::new();
         self.rmb_started_at = None;
@@ -4042,6 +4084,24 @@ impl TaskbarManager {
         self.tray.overflow.clear_fallback_entries();
     }
 
+    pub fn mark_language_menu_closed(&mut self, hmonitor_raw: isize) {
+        self.last_language_menu_closed = Some((hmonitor_raw, Instant::now()));
+    }
+
+    fn arm_layout_switch_verify(&mut self, mode: LayoutVerifyMode) {
+        self.pending_layout_verify = Some(mode);
+        if !self.coordinator_hwnd.is_invalid() {
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.coordinator_hwnd),
+                    TIMER_LAYOUT_SWITCH_VERIFY,
+                    LAYOUT_SWITCH_VERIFY_MS,
+                    None,
+                );
+            }
+        }
+    }
+
     pub fn handle_tray_event(&mut self, event_code: usize, windows: &[TrackedWindow]) {
         if event_code == TRAY_EVENT_HOST_CHANGED {
             self.sync_host_tray_icons(windows);
@@ -4485,10 +4545,13 @@ impl TaskbarManager {
             if exited_input_switcher {
                 debug!(
                     ?hmonitor,
-                    "InputSwitcher overlay closed — refreshing keyboard layout immediately"
+                    "InputSwitcher overlay closed — refreshing keyboard layout immediately and arming 80ms verify timer"
                 );
                 self.refresh_keyboard_layout_immediately();
                 self.refresh_layout_on_next_debounce = true;
+                self.arm_layout_switch_verify(LayoutVerifyMode::ResyncOnly {
+                    target_hwnd_raw: 0,
+                });
             }
             if matches!(prev_overlay, ActiveShellOverlay::TrayOverflow { .. })
                 && !matches!(eval.active_overlay, ActiveShellOverlay::TrayOverflow { .. })
@@ -5179,15 +5242,37 @@ impl TaskbarManager {
                     let _ = KillTimer(Some(coord), TIMER_LAYOUT_SWITCH_VERIFY);
                 }
             }
-            if let Some(before_hkl) = self.pending_layout_verify_hkl.take() {
-                let changed = self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw);
-                if self.tray.layout_lang.hkl_raw == before_hkl {
-                    fallback_switch_with_win_space();
-                    let _ = self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw);
-                    self.push_tray_snapshot_and_relayout_if_needed(windows);
-                } else if changed {
-                    self.push_tray_snapshot_and_relayout_if_needed(windows);
+            match self.pending_layout_verify.take() {
+                Some(LayoutVerifyMode::CyclicFallback { before_hkl }) => {
+                    let changed = self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw);
+                    if self.tray.layout_lang.hkl_raw == before_hkl {
+                        fallback_switch_with_win_space();
+                        let _ = self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw);
+                        self.push_tray_snapshot_and_relayout_if_needed(windows);
+                    } else if changed {
+                        self.push_tray_snapshot_and_relayout_if_needed(windows);
+                    }
                 }
+                Some(LayoutVerifyMode::ResyncOnly { target_hwnd_raw }) => {
+                    if !self.is_keyboard_layout_frozen() {
+                        let query_hwnd = if target_hwnd_raw != 0 {
+                            target_hwnd_raw
+                        } else {
+                            self.last_fg_hwnd_raw
+                        };
+                        if self.tray.refresh_keyboard_layout(query_hwnd) {
+                            self.push_tray_snapshot_and_relayout_if_needed(windows);
+                            for tb in &self.monitors {
+                                if tb.is_right_segment_visible() {
+                                    if let Some(right) = &tb.right {
+                                        right.paint_now();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {}
             }
             return (true, None);
         }
@@ -5772,14 +5857,16 @@ impl TaskbarManager {
                         }),
                     SegmentKind::Left => None,
                 };
-                let is_chevron_down = kind == SegmentKind::Right
-                    && self
-                        .monitors
+                let right_down_kind = if kind == SegmentKind::Right {
+                    self.monitors
                         .iter()
                         .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
                         .and_then(|tb| tb.right_items.get(item_index))
-                        .is_some_and(|item| item.kind == TrayItemKind::Chevron);
-                if is_chevron_down {
+                        .map(|item| item.kind)
+                } else {
+                    None
+                };
+                if right_down_kind == Some(TrayItemKind::Chevron) {
                     let snap = resolve_overlay_on_press(
                         self.active_overlay,
                         self.last_closed_overlay,
@@ -5791,6 +5878,17 @@ impl TaskbarManager {
                     self.overlay_on_press = None;
                 } else {
                     self.overflow_was_open_on_press = false;
+                }
+                if right_down_kind == Some(TrayItemKind::KeyboardLayout) {
+                    self.language_menu_was_open_on_press = should_suppress_language_menu_open(
+                        is_popup_menu_open(),
+                        self.last_language_menu_closed,
+                        hmonitor_raw,
+                        Instant::now(),
+                        Duration::from_millis(OVERLAY_LIGHT_DISMISS_GRACE_MS),
+                    );
+                } else {
+                    self.language_menu_was_open_on_press = false;
                 }
                 if let Some(trig) = trigger {
                     self.evaluate_occlusions();
@@ -6019,22 +6117,68 @@ impl TaskbarManager {
                         TrayItemKind::KeyboardLayout => {
                             self.clear_pending_overlay_target();
                             self.overlay_on_press = None;
-                            if let Some(before_hkl) = request_layout_switch(self.last_fg_hwnd_raw) {
-                                self.pending_layout_verify_hkl = Some(before_hkl);
-                                if !coord.is_invalid() {
-                                    unsafe {
-                                        let _ = SetTimer(
-                                            Some(coord),
-                                            TIMER_LAYOUT_SWITCH_VERIFY,
-                                            LAYOUT_SWITCH_VERIFY_MS,
-                                            None,
-                                        );
-                                    }
-                                }
-                            } else {
-                                let _ = self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw);
+                            let was_open_on_press =
+                                std::mem::take(&mut self.language_menu_was_open_on_press);
+                            if should_suppress_language_menu_open(
+                                was_open_on_press,
+                                self.last_language_menu_closed,
+                                hmonitor_raw,
+                                Instant::now(),
+                                Duration::from_millis(OVERLAY_LIGHT_DISMISS_GRACE_MS),
+                            ) {
+                                self.last_language_menu_closed = None;
+                                return None;
+                            }
+                            self.last_language_menu_closed = None;
+                            let Some(anchor) = anchor_opt else {
+                                return None;
+                            };
+                            let target_hwnd_raw =
+                                capture_layout_target_hwnd_raw(self.last_fg_hwnd_raw);
+                            let current_state = query_keyboard_layout(target_hwnd_raw);
+                            if current_state != self.tray.layout_lang {
+                                self.tray.layout_lang = current_state.clone();
                                 self.push_tray_snapshot();
                             }
+                            let layouts = enumerate_keyboard_layouts(current_state.hkl_raw);
+                            let mut rows = Vec::with_capacity(layouts.len() + 3);
+                            rows.push(MenuRow::Header("Раскладка клавиатуры".to_string()));
+                            for entry in layouts {
+                                rows.push(MenuRow::Item {
+                                    label: entry.menu_label(),
+                                    icon: if entry.is_active {
+                                        MenuRowIcon::Glyph(MenuGlyph::Check)
+                                    } else {
+                                        MenuRowIcon::None
+                                    },
+                                    command: PopupMenuCommand::SelectKeyboardLayout {
+                                        hkl_raw: entry.hkl_raw,
+                                        target_hwnd_raw,
+                                    },
+                                    checked: entry.is_active,
+                                    enabled: true,
+                                });
+                            }
+                            rows.push(MenuRow::Separator);
+                            rows.push(MenuRow::Item {
+                                label: "Дополнительные параметры клавиатуры".to_string(),
+                                icon: MenuRowIcon::Glyph(MenuGlyph::Settings),
+                                command: PopupMenuCommand::OpenSettingsUri(
+                                    "ms-settings:typing".to_string(),
+                                ),
+                                checked: false,
+                                enabled: true,
+                            });
+                            return Some(PendingPopup::LanguageMenu(PendingPopupMenu {
+                                hmonitor_raw,
+                                monitor_bounds: anchor.monitor_bounds,
+                                dpi: anchor.dpi,
+                                anchor_center_x: anchor.anchor_center_x,
+                                anchor_top_y: anchor.anchor_top_y,
+                                appearance: self.config.appearance.clone(),
+                                render_ctx: Rc::clone(&self.render_ctx),
+                                rows,
+                            }));
                         }
                     }
                     return None;
@@ -6198,6 +6342,15 @@ impl TaskbarManager {
                     }
                     if tray_kind == Some(TrayItemKind::Volume) && self.tray.volume.toggle_mute() {
                         self.push_tray_snapshot();
+                    } else if tray_kind == Some(TrayItemKind::KeyboardLayout) {
+                        if let Some(before_hkl) = request_layout_switch(self.last_fg_hwnd_raw) {
+                            self.arm_layout_switch_verify(LayoutVerifyMode::CyclicFallback {
+                                before_hkl,
+                            });
+                        } else {
+                            let _ = self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw);
+                            self.push_tray_snapshot();
+                        }
                     }
                     return None;
                 }
@@ -6373,6 +6526,28 @@ impl TaskbarManager {
                                 checked: false,
                                 enabled: true,
                             });
+                        }
+                        Some(TrayItemKind::KeyboardLayout) => {
+                            rows.push(MenuRow::Item {
+                                label: "Языковые параметры".to_string(),
+                                icon: MenuRowIcon::Glyph(MenuGlyph::Settings),
+                                command: PopupMenuCommand::OpenSettingsUri(
+                                    "ms-settings:regionlanguage".to_string(),
+                                ),
+                                checked: false,
+                                enabled: true,
+                            });
+                            rows.push(MenuRow::Item {
+                                label: "Дополнительные параметры клавиатуры".to_string(),
+                                icon: MenuRowIcon::Glyph(MenuGlyph::Settings),
+                                command: PopupMenuCommand::OpenSettingsUri(
+                                    "ms-settings:typing".to_string(),
+                                ),
+                                checked: false,
+                                enabled: true,
+                            });
+                            rows.push(MenuRow::Separator);
+                            push_standard_taskbar_menu_rows(&mut rows);
                         }
                         _ => {
                             push_standard_taskbar_menu_rows(&mut rows);
@@ -6650,6 +6825,34 @@ impl TaskbarManager {
             }
             PopupMenuCommand::OpenSettingsUri(uri) => {
                 launch_command(&uri);
+                false
+            }
+            PopupMenuCommand::SelectKeyboardLayout {
+                hkl_raw,
+                target_hwnd_raw,
+            } => {
+                let target_hwnd = if target_hwnd_raw != 0 {
+                    Some(HWND(target_hwnd_raw as *mut _))
+                } else {
+                    None
+                };
+                let _switched = switch_to_keyboard_layout(target_hwnd, hkl_raw);
+                if target_hwnd_raw != 0 {
+                    self.last_fg_hwnd_raw = target_hwnd_raw;
+                }
+                let optimistic = keyboard_layout_state_from_hkl(hkl_raw);
+                if self.tray.layout_lang != optimistic {
+                    self.tray.layout_lang = optimistic;
+                    self.push_tray_snapshot_and_relayout_if_needed(windows);
+                    for tb in &self.monitors {
+                        if tb.is_right_segment_visible() {
+                            if let Some(right) = &tb.right {
+                                right.paint_now();
+                            }
+                        }
+                    }
+                }
+                self.arm_layout_switch_verify(LayoutVerifyMode::ResyncOnly { target_hwnd_raw });
                 false
             }
             PopupMenuCommand::InvokeOverflowIcon { index, right_click } => {
@@ -7318,5 +7521,52 @@ mod tests {
             decide_overlay_overlap_action(sw, None, bar_top_px),
             OverlayOverlapAction::None
         );
+    }
+
+    #[test]
+    fn language_button_toggle_and_light_dismiss_suppresses_reopen_within_grace() {
+        let t0 = Instant::now();
+        let grace = Duration::from_millis(OVERLAY_LIGHT_DISMISS_GRACE_MS);
+
+        // Fresh click with no open or recently closed menu opens the Fluent language menu.
+        assert!(!should_suppress_language_menu_open(false, None, 10, t0, grace));
+
+        // Clicking the button while the menu was open at mouse-down toggles it closed (no reopen).
+        assert!(should_suppress_language_menu_open(true, None, 10, t0, grace));
+
+        // Clicking again within the 250ms light-dismiss grace on the same monitor suppresses reopen.
+        let closed_same = Some((10, t0));
+        assert!(should_suppress_language_menu_open(
+            false,
+            closed_same,
+            10,
+            t0 + Duration::from_millis(120),
+            grace
+        ));
+        assert!(should_suppress_language_menu_open(
+            false,
+            closed_same,
+            10,
+            t0 + grace,
+            grace
+        ));
+
+        // Clicking on a different monitor opens immediately without being blocked.
+        assert!(!should_suppress_language_menu_open(
+            false,
+            closed_same,
+            20,
+            t0 + Duration::from_millis(50),
+            grace
+        ));
+
+        // Clicking after the grace window expires opens the language menu normally.
+        assert!(!should_suppress_language_menu_open(
+            false,
+            closed_same,
+            10,
+            t0 + grace + Duration::from_millis(1),
+            grace
+        ));
     }
 }

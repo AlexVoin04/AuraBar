@@ -311,9 +311,12 @@ unsafe fn present_popup_outside_borrow(
 ) -> bool {
     let hmon = popup.hmonitor_raw();
     let is_overflow = popup.is_overflow();
+    let is_language_menu = popup.is_language_menu();
     // RefCell borrow is strictly dropped across the popup's modal loop.
     let chosen = match &popup {
-        PendingPopup::Menu(m) | PendingPopup::OverflowList(m) => show_fluent_popup_menu(m),
+        PendingPopup::Menu(m) | PendingPopup::LanguageMenu(m) | PendingPopup::OverflowList(m) => {
+            show_fluent_popup_menu(m)
+        }
         PendingPopup::OverflowGrid(g) => show_overflow_grid_popup(g, |action| {
             if let Ok(mut state) = cell.try_borrow_mut() {
                 match action {
@@ -423,6 +426,8 @@ unsafe fn present_popup_outside_borrow(
             );
         } else if is_overflow {
             state.taskbar_manager.mark_fallback_overflow_closed(hmon);
+        } else if is_language_menu {
+            state.taskbar_manager.mark_language_menu_closed(hmon);
         }
     }
     if should_exit {
