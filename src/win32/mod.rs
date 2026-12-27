@@ -1,4 +1,5 @@
 pub mod app_visibility;
+pub mod autostart;
 pub mod dpi;
 pub mod dwm;
 pub mod failsafe;
