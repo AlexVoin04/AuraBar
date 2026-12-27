@@ -334,6 +334,14 @@ impl Default for ShynessConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum TrayBackend {
+    #[default]
+    Host,
+    Uia,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum OverflowStyle {
     #[default]
     Grid,
@@ -368,6 +376,8 @@ fn default_max_pinned_icons() -> usize {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrayConfig {
+    #[serde(default, alias = "tray_backend")]
+    pub backend: TrayBackend,
     pub show_on_secondary_monitors: bool,
     pub show_chevron: bool,
     #[serde(default = "default_show_pinned_icons")]
@@ -399,6 +409,7 @@ pub struct TrayConfig {
 impl Default for TrayConfig {
     fn default() -> Self {
         Self {
+            backend: TrayBackend::Host,
             show_on_secondary_monitors: true,
             show_chevron: true,
             show_pinned_icons: default_show_pinned_icons(),
@@ -709,6 +720,27 @@ enabled = true
             .expect("parse max_pinned_icons = 0");
         assert!(zero_max.tray.show_pinned_icons);
         assert_eq!(zero_max.tray.max_pinned_icons, 0);
+    }
+
+    #[test]
+    fn tray_backend_defaults_to_host_and_supports_uia_fallback() {
+        assert_eq!(TrayConfig::default().backend, TrayBackend::Host);
+
+        let legacy = AuraConfig::load_from_str("[tray]\nshow_chevron = true\n")
+            .expect("parse legacy config without backend");
+        assert_eq!(legacy.tray.backend, TrayBackend::Host);
+
+        let host = AuraConfig::load_from_str("[tray]\nbackend = \"host\"\n")
+            .expect("parse backend = host");
+        assert_eq!(host.tray.backend, TrayBackend::Host);
+
+        let uia = AuraConfig::load_from_str("[tray]\nbackend = \"uia\"\n")
+            .expect("parse backend = uia");
+        assert_eq!(uia.tray.backend, TrayBackend::Uia);
+
+        let alias_uia = AuraConfig::load_from_str("[tray]\ntray_backend = \"uia\"\n")
+            .expect("parse tray_backend alias");
+        assert_eq!(alias_uia.tray.backend, TrayBackend::Uia);
     }
 
     #[test]

@@ -570,14 +570,24 @@ pub fn decode_image_bytes_to_bgra(wic: &IWICImagingFactory, bytes: &[u8]) -> Opt
     decode_stream_bytes_with_wic(wic, &bmp)
 }
 
-/// Converts any `HICON` to a premultiplied 32bpp BGRA pixel buffer using WIC.
-pub(crate) fn hicon_to_bgra_premultiplied(wic: &IWICImagingFactory, hicon: HICON) -> Option<IconImage> {
+/// Converts any `HICON` to a premultiplied 32bpp BGRA pixel buffer using WIC, optionally
+/// downscaling oversized icons so neither dimension exceeds `max_dim`.
+pub(crate) fn hicon_to_bgra_premultiplied_scaled(
+    wic: &IWICImagingFactory,
+    hicon: HICON,
+    max_dim: Option<u32>,
+) -> Option<IconImage> {
     if hicon.is_invalid() {
         return None;
     }
     let bitmap = unsafe { wic.CreateBitmapFromHICON(hicon).ok()? };
     let source = bitmap.cast::<IWICBitmapSource>().ok()?;
-    wic_source_to_bgra_premultiplied(wic, &source, None)
+    wic_source_to_bgra_premultiplied(wic, &source, max_dim)
+}
+
+/// Converts any `HICON` to a premultiplied 32bpp BGRA pixel buffer using WIC.
+pub(crate) fn hicon_to_bgra_premultiplied(wic: &IWICImagingFactory, hicon: HICON) -> Option<IconImage> {
+    hicon_to_bgra_premultiplied_scaled(wic, hicon, None)
 }
 
 struct OwnedDc(HDC);

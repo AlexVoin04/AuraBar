@@ -25,15 +25,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
+    DestroyWindow, EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW,
     GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, PostThreadMessageW,
     SendNotifyMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
-    SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_MOUSEMOVE,
-    WM_QUIT, WM_SETTINGCHANGE, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
+    SystemParametersInfoW, GWL_EXSTYLE, HWND_BROADCAST, HWND_MESSAGE, HWND_TOPMOST,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SPIF_SENDCHANGE, SPI_SETWORKAREA,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_MOUSEMOVE, WM_QUIT, WM_SETTINGCHANGE, WS_EX_LAYERED,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
 };
 
 use crate::win32::monitor::RectPx;
@@ -476,6 +477,11 @@ impl SavedWorkAreaTable {
 static SAVED_TASKBARS: SavedTaskbarTable = SavedTaskbarTable::new();
 static SAVED_WORK_AREAS: SavedWorkAreaTable = SavedWorkAreaTable::new();
 static PRIMARY_TASKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
+static PROXY_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static PROXY_TRAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static PROXY_TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static SELF_TASKBAR_CREATED_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SELF_TASKBAR_CREATED_UNTIL_TICK: AtomicU64 = AtomicU64::new(0);
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static RELEASE_WORK_AREA: AtomicBool = AtomicBool::new(false);
 static APPLYING_WORK_AREA: AtomicBool = AtomicBool::new(false);
@@ -485,6 +491,7 @@ static TEMP_TRAY_MENU_WORK_AREA_RESTORE_LEFT: AtomicI32 = AtomicI32::new(0);
 static TEMP_TRAY_MENU_WORK_AREA_RESTORE_TOP: AtomicI32 = AtomicI32::new(0);
 static TEMP_TRAY_MENU_WORK_AREA_RESTORE_RIGHT: AtomicI32 = AtomicI32::new(0);
 static TEMP_TRAY_MENU_WORK_AREA_RESTORE_BOTTOM: AtomicI32 = AtomicI32::new(0);
+static TEMP_TRAY_MENU_WORK_AREA_TEMP_BOTTOM: AtomicI32 = AtomicI32::new(0);
 static LAST_WORK_AREA_APPLY_TICK: AtomicU64 = AtomicU64::new(0);
 static WORK_AREA_BURST_WINDOW_START: AtomicU64 = AtomicU64::new(0);
 static WORK_AREA_BURST_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
@@ -928,6 +935,47 @@ pub fn should_allow_full_work_area_reapply(
     release_active && !temp_tray_menu_active
 }
 
+/// Returns `true` only for self-protected tray apps that ignore `NIM_GETRECT` and hard-anchor
+/// their custom context menu to `rcWork.bottom` (currently `QHSafeTray.exe` / 360 Total Security).
+pub fn requires_temporary_work_area_for_tray_menu(exe_path: Option<&str>) -> bool {
+    let Some(raw) = exe_path else {
+        return false;
+    };
+    let trimmed = raw.trim().trim_matches('"');
+    let file_name = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed);
+    file_name.eq_ignore_ascii_case("qhsafetray.exe")
+}
+
+/// Pure helper checking whether a maximized (`IsZoomed`) window appears to have shrunk to
+/// `temp_work_bottom` (±4px) during a temporary `SPI_SETWORKAREA` reservation and returning its
+/// restored full-monitor target `RECT`.
+pub fn should_restore_shrunk_maximized_window(
+    win_rect: RectPx,
+    extended_frame_rect: Option<RectPx>,
+    monitor_rect: RectPx,
+    temp_work_bottom: i32,
+) -> Option<RectPx> {
+    const SHRINK_TOL_PX: i32 = 4;
+    if monitor_rect.width() <= 0
+        || monitor_rect.height() <= 0
+        || temp_work_bottom >= monitor_rect.bottom.saturating_sub(SHRINK_TOL_PX)
+    {
+        return None;
+    }
+    let ext = extended_frame_rect
+        .filter(|r| r.width() > 0 && r.height() > 0)
+        .unwrap_or(win_rect);
+    let matches_temp_bottom = (ext.bottom - temp_work_bottom).abs() <= SHRINK_TOL_PX
+        || (win_rect.bottom - temp_work_bottom).abs() <= SHRINK_TOL_PX;
+    if !matches_temp_bottom {
+        return None;
+    }
+    compute_maximized_window_target_rect(monitor_rect, win_rect, extended_frame_rect)
+}
+
 /// Pure helper computing the temporary monitor `rcWork` with `bottom = menu_floor_y` (clamped
 /// inside `monitor_rect`) used briefly while opening a tray context menu so apps that dock their
 /// popup to `rcWork.bottom` (such as `360 Total Security` / `QHSafeTray.exe`) appear cleanly above
@@ -1049,27 +1097,183 @@ pub fn primary_taskbar_hwnd_raw() -> isize {
     PRIMARY_TASKBAR_HWND.load(Ordering::SeqCst)
 }
 
+/// Finds the real `explorer.exe` primary taskbar window (`Shell_TrayWnd`),
+/// strictly excluding any `Shell_TrayWnd` window owned by AuraBar's own PID.
+pub fn find_explorer_shell_tray_wnd() -> Option<HWND> {
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let mut prev: Option<HWND> = None;
+    for _ in 0..32 {
+        let hwnd = match unsafe { FindWindowExW(None, prev, w!("Shell_TrayWnd"), PCWSTR::null()) } {
+            Ok(h) if !h.is_invalid() => h,
+            _ => break,
+        };
+        prev = Some(hwnd);
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != 0 && pid != self_pid {
+            return Some(hwnd);
+        }
+    }
+    None
+}
+
+/// Registers AuraBar's proxy `Shell_TrayWnd` window for lock-free failsafe teardown.
+pub fn register_proxy_tray_hwnd(hwnd: HWND, taskbar_created_msg: u32) {
+    PROXY_TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    PROXY_TRAY_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+    PROXY_TASKBAR_CREATED_MSG.store(taskbar_created_msg, Ordering::SeqCst);
+}
+
+/// Unregisters AuraBar's proxy `Shell_TrayWnd` window once it has been destroyed normally.
+pub fn unregister_proxy_tray_hwnd() {
+    PROXY_TRAY_HWND.store(0, Ordering::SeqCst);
+    PROXY_TRAY_THREAD_ID.store(0, Ordering::SeqCst);
+}
+
+/// Returns `true` while AuraBar itself is broadcasting `TaskbarCreated` (or within the
+/// short 250ms echo window right after), preventing self-restart feedback loops.
+pub fn is_self_taskbar_created_broadcast() -> bool {
+    if SELF_TASKBAR_CREATED_ACTIVE.load(Ordering::SeqCst) {
+        return true;
+    }
+    let until = SELF_TASKBAR_CREATED_UNTIL_TICK.load(Ordering::SeqCst);
+    until != 0 && unsafe { GetTickCount64() } <= until
+}
+
+struct SelfTaskbarCreatedGuard;
+
+impl Drop for SelfTaskbarCreatedGuard {
+    fn drop(&mut self) {
+        let until = unsafe { GetTickCount64() }.saturating_add(250);
+        SELF_TASKBAR_CREATED_UNTIL_TICK.store(until, Ordering::SeqCst);
+        SELF_TASKBAR_CREATED_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+struct BroadcastTaskbarCreatedCtx {
+    self_pid: u32,
+    msg: u32,
+    top_level_notified: usize,
+}
+
+unsafe extern "system" fn broadcast_taskbar_created_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut BroadcastTaskbarCreatedCtx);
+    let mut pid = 0u32;
+    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid != 0 && pid != ctx.self_pid {
+        let _ = SendNotifyMessageW(hwnd, ctx.msg, WPARAM(0), LPARAM(0));
+        ctx.top_level_notified += 1;
+    }
+    BOOL(1)
+}
+
+/// Sends `TaskbarCreated` once to `HWND_BROADCAST`, every foreign top-level window via
+/// `EnumWindows` (reaches High-integrity processes like `nvcontainer.exe` in `uiAccess` builds),
+/// and every foreign message-only window (`HWND_MESSAGE` children), returning the number of
+/// message-only windows notified.
+pub fn broadcast_taskbar_created(taskbar_created_msg: u32) -> usize {
+    if taskbar_created_msg == 0 {
+        return 0;
+    }
+    SELF_TASKBAR_CREATED_ACTIVE.store(true, Ordering::SeqCst);
+    let _guard = SelfTaskbarCreatedGuard;
+
+    let self_pid = unsafe { GetCurrentProcessId() };
+    unsafe {
+        let _ = SendNotifyMessageW(HWND_BROADCAST, taskbar_created_msg, WPARAM(0), LPARAM(0));
+    }
+
+    let mut top_ctx = BroadcastTaskbarCreatedCtx {
+        self_pid,
+        msg: taskbar_created_msg,
+        top_level_notified: 0,
+    };
+    let top_ptr = (&mut top_ctx as *mut BroadcastTaskbarCreatedCtx) as isize;
+    unsafe {
+        let _ = EnumWindows(Some(broadcast_taskbar_created_enum_proc), LPARAM(top_ptr));
+    }
+
+    let mut notified = 0usize;
+    let mut prev: Option<HWND> = None;
+    for _ in 0..65_536 {
+        let hwnd = match unsafe {
+            FindWindowExW(Some(HWND_MESSAGE), prev, PCWSTR::null(), PCWSTR::null())
+        } {
+            Ok(h) if !h.is_invalid() => h,
+            _ => break,
+        };
+        prev = Some(hwnd);
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != 0 && pid != self_pid {
+            let _ = unsafe {
+                SendNotifyMessageW(hwnd, taskbar_created_msg, WPARAM(0), LPARAM(0))
+            };
+            notified += 1;
+        }
+    }
+    debug!(
+        top_level_notified = top_ctx.top_level_notified,
+        hwnd_message_notified = notified,
+        "Broadcast TaskbarCreated to top-level and HWND_MESSAGE windows"
+    );
+    notified
+}
+
+/// Destroys the registered proxy `Shell_TrayWnd` window (thread-safely) and returns `true`
+/// if one was registered. Safe to call from `Drop`, panic hooks, and console ctrl handlers.
+pub fn destroy_proxy_tray_hwnd_if_registered() -> bool {
+    let raw = PROXY_TRAY_HWND.swap(0, Ordering::SeqCst);
+    let owner_tid = PROXY_TRAY_THREAD_ID.swap(0, Ordering::SeqCst);
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut _);
+    if !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        let cur_tid = unsafe { GetCurrentThreadId() };
+        if owner_tid != 0 && cur_tid == owner_tid {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        } else {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    true
+}
+
 /// Allocation-free collection of `Shell_TrayWnd` (`is_primary = true`) and all
-/// `Shell_SecondaryTrayWnd` (`is_primary = false`) handles.
+/// `Shell_SecondaryTrayWnd` (`is_primary = false`) handles belonging to `explorer.exe`.
 fn collect_native_taskbars() -> ([(HWND, bool); MAX_TASKBAR_WINDOWS], usize) {
     let mut handles = [(HWND::default(), false); MAX_TASKBAR_WINDOWS];
     let mut count = 0usize;
+    let self_pid = unsafe { GetCurrentProcessId() };
+
+    if let Some(primary) = find_explorer_shell_tray_wnd() {
+        if count < MAX_TASKBAR_WINDOWS {
+            handles[count] = (primary, true);
+            count += 1;
+        }
+    }
 
     unsafe {
-        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
-            if !primary.is_invalid() && count < MAX_TASKBAR_WINDOWS {
-                handles[count] = (primary, true);
-                count += 1;
-            }
-        }
-
         let mut prev: Option<HWND> = None;
         while count < MAX_TASKBAR_WINDOWS {
             match FindWindowExW(None, prev, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) {
                 Ok(hwnd) if !hwnd.is_invalid() => {
-                    handles[count] = (hwnd, false);
-                    count += 1;
                     prev = Some(hwnd);
+                    let mut pid = 0u32;
+                    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid != 0 && pid != self_pid {
+                        handles[count] = (hwnd, false);
+                        count += 1;
+                    }
                 }
                 _ => break,
             }
@@ -1104,11 +1308,7 @@ fn collect_overflow_donor_windows() -> ([HWND; MAX_OVERFLOW_DONOR_WINDOWS], usiz
 }
 
 fn primary_taskbar_hwnd() -> Option<HWND> {
-    unsafe {
-        FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
-            .ok()
-            .filter(|h| !h.is_invalid())
-    }
+    find_explorer_shell_tray_wnd()
 }
 
 struct WorkAreaApplyGuard;
@@ -1317,6 +1517,7 @@ fn clear_temporary_tray_menu_work_area_state() {
     TEMP_TRAY_MENU_WORK_AREA_RESTORE_TOP.store(0, Ordering::SeqCst);
     TEMP_TRAY_MENU_WORK_AREA_RESTORE_RIGHT.store(0, Ordering::SeqCst);
     TEMP_TRAY_MENU_WORK_AREA_RESTORE_BOTTOM.store(0, Ordering::SeqCst);
+    TEMP_TRAY_MENU_WORK_AREA_TEMP_BOTTOM.store(0, Ordering::SeqCst);
 }
 
 /// Temporarily reserves the bottom of `hmonitor`'s `rcWork` down to `menu_floor_y` using
@@ -1382,6 +1583,7 @@ pub fn begin_temporary_tray_menu_work_area(hmonitor: HMONITOR, menu_floor_y: i32
     TEMP_TRAY_MENU_WORK_AREA_RESTORE_TOP.store(restore_rect.top, Ordering::SeqCst);
     TEMP_TRAY_MENU_WORK_AREA_RESTORE_RIGHT.store(restore_rect.right, Ordering::SeqCst);
     TEMP_TRAY_MENU_WORK_AREA_RESTORE_BOTTOM.store(restore_rect.bottom, Ordering::SeqCst);
+    TEMP_TRAY_MENU_WORK_AREA_TEMP_BOTTOM.store(temp_work.bottom, Ordering::SeqCst);
     TEMP_TRAY_MENU_WORK_AREA_ACTIVE.store(true, Ordering::SeqCst);
 
     // Strictly fWinIni = 0 (NO SPIF_SENDCHANGE): maximized windows stay still while the app reads
@@ -1425,6 +1627,7 @@ pub fn end_temporary_tray_menu_work_area() -> bool {
         TEMP_TRAY_MENU_WORK_AREA_RESTORE_RIGHT.swap(0, Ordering::SeqCst),
         TEMP_TRAY_MENU_WORK_AREA_RESTORE_BOTTOM.swap(0, Ordering::SeqCst),
     );
+    let temp_bottom = TEMP_TRAY_MENU_WORK_AREA_TEMP_BOTTOM.swap(0, Ordering::SeqCst);
 
     let release_active = is_work_area_release_active();
     let mut target_restore = saved_restore;
@@ -1449,9 +1652,19 @@ pub fn end_temporary_tray_menu_work_area() -> bool {
         false
     };
 
+    let restored_windows =
+        if ok && release_active && hmon_raw != 0 && temp_bottom != 0 && temp_bottom < target_restore.bottom
+        {
+            restore_shrunk_maximized_windows_on_monitor(hmon_raw, target_restore, temp_bottom)
+        } else {
+            0
+        };
+
     debug!(
         hmonitor = format_args!("0x{hmon_raw:X}"),
         restored_work = ?target_restore,
+        temp_bottom,
+        restored_windows,
         ok,
         release_active,
         "Ended temporary tray menu rcWork via SPI_SETWORKAREA (fWinIni=0)"
@@ -1593,6 +1806,136 @@ unsafe extern "system" fn refresh_maximized_windows_enum_proc(hwnd: HWND, lparam
     }
 
     BOOL(1)
+}
+
+struct ShrunkMaximizedRestoreCtx {
+    self_pid: u32,
+    explorer_pid: u32,
+    target_hmon_raw: isize,
+    mon_rect: RectPx,
+    temp_bottom: i32,
+    restored: usize,
+}
+
+unsafe extern "system" fn restore_shrunk_maximized_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut ShrunkMaximizedRestoreCtx);
+    if !IsWindowVisible(hwnd).as_bool()
+        || !IsZoomed(hwnd).as_bool()
+        || IsIconic(hwnd).as_bool()
+    {
+        return BOOL(1);
+    }
+
+    let mut pid = 0u32;
+    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == ctx.self_pid {
+        return BOOL(1);
+    }
+
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        (&mut cloaked as *mut u32).cast::<c_void>(),
+        size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return BOOL(1);
+    }
+
+    let mut cls_buf = [0u16; 64];
+    let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+    if cls_len > 0 && is_shell_excluded_from_maximize_refresh_utf16(&cls_buf[..cls_len]) {
+        return BOOL(1);
+    }
+
+    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if hmon.0 as isize != ctx.target_hmon_raw {
+        return BOOL(1);
+    }
+
+    let mut win_r = RECT::default();
+    if GetWindowRect(hwnd, &mut win_r).is_err() {
+        return BOOL(1);
+    }
+    let win_rect = RectPx::from(win_r);
+
+    let mut ext_r = RECT::default();
+    let ext_rect = if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        (&mut ext_r as *mut RECT).cast::<c_void>(),
+        size_of::<RECT>() as u32,
+    )
+    .is_ok()
+    {
+        Some(RectPx::from(ext_r))
+    } else {
+        None
+    };
+
+    if let Some(target) = should_restore_shrunk_maximized_window(
+        win_rect,
+        ext_rect,
+        ctx.mon_rect,
+        ctx.temp_bottom,
+    ) {
+        if ctx.explorer_pid != 0 && pid != 0 && pid != ctx.explorer_pid {
+            let _ = SendNotifyMessageW(
+                hwnd,
+                WM_SETTINGCHANGE,
+                WPARAM(SPI_SETWORKAREA.0 as usize),
+                LPARAM(0),
+            );
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            target.left,
+            target.top,
+            target.width(),
+            target.height(),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+        ctx.restored += 1;
+    }
+
+    BOOL(1)
+}
+
+/// Allocation-free safety net restoring any visible `IsZoomed` window on `hmon_raw` that shrank
+/// to `temp_bottom` (±4px) during a temporary `SPI_SETWORKAREA` reservation back to full `mon_rect`.
+fn restore_shrunk_maximized_windows_on_monitor(
+    hmon_raw: isize,
+    mon_rect: RectPx,
+    temp_bottom: i32,
+) -> usize {
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let explorer_pid = primary_taskbar_hwnd()
+        .map(|tray| {
+            let mut pid = 0u32;
+            unsafe {
+                let _ = GetWindowThreadProcessId(tray, Some(&mut pid));
+            }
+            pid
+        })
+        .unwrap_or(0);
+
+    let mut ctx = ShrunkMaximizedRestoreCtx {
+        self_pid,
+        explorer_pid,
+        target_hmon_raw: hmon_raw,
+        mon_rect,
+        temp_bottom,
+        restored: 0,
+    };
+    let ptr = (&mut ctx as *mut ShrunkMaximizedRestoreCtx) as isize;
+    unsafe {
+        let _ = EnumWindows(Some(restore_shrunk_maximized_enum_proc), LPARAM(ptr));
+    }
+    ctx.restored
 }
 
 /// Flicker-free expansion of already-maximized (`IsZoomed`) windows whose visible frame is still
@@ -2106,6 +2449,16 @@ pub fn handle_native_taskbar_win_event(hwnd: HWND) -> bool {
         return false;
     }
     let hwnd_raw = hwnd.0 as isize;
+    if hwnd_raw == PROXY_TRAY_HWND.load(Ordering::SeqCst) {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        return false;
+    }
     let is_primary = if hwnd_raw == PRIMARY_TASKBAR_HWND.load(Ordering::SeqCst) {
         true
     } else if SAVED_TASKBARS.contains(hwnd_raw) {
@@ -3055,6 +3408,7 @@ fn restore_native_taskbars_inner(
 /// Idempotent, allocation-free emergency restoration safe to invoke from panic hooks,
 /// console signal handlers, `WM_QUERYENDSESSION`, `WM_ENDSESSION`, and `Drop`.
 pub fn restore_native_taskbar_emergency() {
+    let had_proxy = destroy_proxy_tray_hwnd_if_registered();
     NATIVE_TRAY_PROBE_DEPTH.store(0, Ordering::SeqCst);
     SHELL_TRAY_HIT_TEST_ACTIVE.store(false, Ordering::SeqCst);
     restore_and_hide_overflow_donor(None, true);
@@ -3079,6 +3433,10 @@ pub fn restore_native_taskbar_emergency() {
                 SHELL_TRAY_ORIG_HAS_RECT.store(false, Ordering::SeqCst);
             }
         }
+    }
+    if had_proxy {
+        let msg = PROXY_TASKBAR_CREATED_MSG.load(Ordering::SeqCst);
+        let _ = broadcast_taskbar_created(msg);
     }
 }
 
@@ -3143,7 +3501,12 @@ impl Drop for NativeTaskbarGuard {
             restore_native_taskbar_emergency();
             info!("Restored native Windows taskbars on exit");
         } else {
+            let had_proxy = destroy_proxy_tray_hwnd_if_registered();
             let _ = end_temporary_tray_menu_work_area();
+            if had_proxy {
+                let msg = PROXY_TASKBAR_CREATED_MSG.load(Ordering::SeqCst);
+                let _ = broadcast_taskbar_created(msg);
+            }
         }
     }
 }
@@ -3742,5 +4105,83 @@ mod tests {
         assert_eq!(report, WorkAreaVerifyReport::default());
         clear_temporary_tray_menu_work_area_state();
         assert!(!NativeTaskbarGuard::is_temporary_tray_menu_work_area_active());
+    }
+
+    #[test]
+    fn temporary_work_area_allowlist_and_shrunk_maximized_window_restore() {
+        assert!(requires_temporary_work_area_for_tray_menu(Some(
+            r"C:\Program Files (x86)\360\Total Security\safemon\QHSafeTray.exe"
+        )));
+        assert!(requires_temporary_work_area_for_tray_menu(Some(
+            "c:/apps/qhsafetray.EXE"
+        )));
+        assert!(!requires_temporary_work_area_for_tray_menu(Some(
+            r"C:\Users\a\AppData\Local\Microsoft\OneDrive\OneDrive.exe"
+        )));
+        assert!(!requires_temporary_work_area_for_tray_menu(Some(
+            r"C:\Apps\Antigravity.exe"
+        )));
+        assert!(!requires_temporary_work_area_for_tray_menu(Some(
+            r"C:\Program Files\AmneziaVPN\AmneziaVPN.exe"
+        )));
+        assert!(!requires_temporary_work_area_for_tray_menu(Some(
+            r"C:\Windows\System32\SecurityHealthSystray.exe"
+        )));
+        assert!(!requires_temporary_work_area_for_tray_menu(None));
+
+        let monitor = RectPx::new(0, 0, 1920, 1080);
+
+        // Borderless maximized window (VS Code / Electron) shrunk to 1022px -> restore to 1080px.
+        assert_eq!(
+            should_restore_shrunk_maximized_window(
+                RectPx::new(0, 0, 1920, 1022),
+                Some(RectPx::new(0, 0, 1920, 1022)),
+                monitor,
+                1022
+            ),
+            Some(RectPx::new(0, 0, 1920, 1080))
+        );
+
+        // Standard Win32 window with 8px DWM shadow overhang (visible bottom 1022, outer bottom 1030).
+        assert_eq!(
+            should_restore_shrunk_maximized_window(
+                RectPx::new(-8, -8, 1928, 1030),
+                Some(RectPx::new(0, 0, 1920, 1022)),
+                monitor,
+                1022
+            ),
+            Some(RectPx::new(-8, -8, 1928, 1088))
+        );
+
+        // Within ±4px tolerance (1024 vs temp_work_bottom=1022) -> restore.
+        assert_eq!(
+            should_restore_shrunk_maximized_window(
+                RectPx::new(0, 0, 1920, 1024),
+                None,
+                monitor,
+                1022
+            ),
+            Some(RectPx::new(0, 0, 1920, 1080))
+        );
+
+        // Already full height or unrelated height -> None.
+        assert_eq!(
+            should_restore_shrunk_maximized_window(
+                RectPx::new(0, 0, 1920, 1080),
+                Some(RectPx::new(0, 0, 1920, 1080)),
+                monitor,
+                1022
+            ),
+            None
+        );
+        assert_eq!(
+            should_restore_shrunk_maximized_window(
+                RectPx::new(0, 0, 1920, 900),
+                None,
+                monitor,
+                1022
+            ),
+            None
+        );
     }
 }

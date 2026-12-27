@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::rc::Rc;
 use std::sync::Once;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
 use windows::core::{w, PCWSTR};
@@ -43,15 +43,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetMessageExtraInfo, GetMessageW, GetWindowLongPtrW, GetWindowRect,
     IsWindow, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
     RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    CHILDID_SELF, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    CHILDID_SELF, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND,
     EVENT_SYSTEM_MENUPOPUPSTART, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, HWND_NOTOPMOST,
     HWND_TOPMOST, IDC_ARROW, MSG, OBJID_WINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_TIMER, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN,
+    WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
 use crate::config::{AppearanceConfig, BackdropMode, ColorRgba};
@@ -101,6 +102,9 @@ pub const RBUTTON_RELEASE_POLL_MS: u32 = 15;
 pub const RBUTTON_RELEASE_TIMEOUT_MS: u64 = 1500;
 const SYNTHETIC_ESCAPE_IGNORE_MS: u64 = 150;
 pub const AWAITING_MENU_TIMEOUT_MS: u64 = 1200;
+/// Grace period after `ResumeGridOpen` ignoring late `WA_INACTIVE` messages caused by
+/// closing a context menu right before `SetForegroundWindow(grid_hwnd)` completes.
+pub const RESUME_GRID_IGNORE_INACTIVE_MS: u64 = 220;
 const MENU_OPEN_MIN_GRACE_MS: u64 = 200;
 const WM_APP_CTX_MENU_EVENT: u32 = WM_APP + 20;
 const WM_APP_OVERFLOW_GRID_UPDATE: u32 = WM_APP + 21;
@@ -110,10 +114,29 @@ const MAX_CTX_MENU_EVENTS: usize = 128;
 /// Live actions emitted by the open overflow grid popup without closing its modal loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverflowGridAction {
+    LeftClick {
+        index: usize,
+        cursor_x: i32,
+        cursor_y: i32,
+        tile_rect: RectPx,
+    },
+    DoubleLeftClick {
+        index: usize,
+        cursor_x: i32,
+        cursor_y: i32,
+        tile_rect: RectPx,
+    },
+    MiddleClick {
+        index: usize,
+        cursor_x: i32,
+        cursor_y: i32,
+        tile_rect: RectPx,
+    },
     RightClick {
         index: usize,
         cursor_x: i32,
         cursor_y: i32,
+        tile_rect: RectPx,
     },
     AbortPendingRmb,
     ContextMenuModeChanged {
@@ -130,12 +153,11 @@ pub enum MenuEndDecision {
     /// `cursor_in_menu`). NEVER send `VK_ESCAPE`; keep grid open and wait for physical RMB
     /// release before immediately dispatching RMB for the newly right-clicked tile.
     KeepGridAndSwitchTile,
-    /// Case B (`cursor_in_grid && !rbutton_physically_down && !cursor_in_menu`) or Case A on
-    /// empty grid area: keep grid open, exit `context_menu_active`, clear `WS_EX_TRANSPARENT`,
-    /// restore `HWND_TOPMOST`/focus, and refresh hover tile immediately.
+    /// Case B (`cursor_in_grid && !rbutton_physically_down`) or Case A on empty grid area:
+    /// keep grid open, exit `context_menu_active`, clear `WS_EX_TRANSPARENT`, restore
+    /// `HWND_TOPMOST`/focus, arm the `220ms` `WA_INACTIVE` grace window, and refresh hover tile.
     KeepGridOpen,
-    /// Case B LMB on overlapping menu item (`cursor_in_menu && !rbutton_physically_down`),
-    /// Case C (`!cursor_in_grid`), or `escape_or_enter_pressed`: close grid and unlock monitor.
+    /// Case C (`!cursor_in_grid`) or `escape_or_enter_pressed`: close grid and unlock monitor.
     CloseGrid,
 }
 
@@ -143,7 +165,7 @@ pub enum MenuEndDecision {
 pub fn decide_menu_end_action(
     cursor_in_grid: bool,
     cursor_on_tile: bool,
-    cursor_in_menu: bool,
+    _cursor_in_menu: bool,
     escape_or_enter_pressed: bool,
     rbutton_physically_down: bool,
 ) -> MenuEndDecision {
@@ -158,12 +180,17 @@ pub fn decide_menu_end_action(
             MenuEndDecision::KeepGridOpen
         };
     }
-    // Case B: cursor inside AuraBar's grid without RMB held.
-    if cursor_in_menu {
-        MenuEndDecision::CloseGrid
-    } else {
-        MenuEndDecision::KeepGridOpen
-    }
+    // Case B: cursor inside AuraBar's grid (on tile OR empty padding, regardless of overlapping
+    // menu bounds) -> always keep the grid open.
+    MenuEndDecision::KeepGridOpen
+}
+
+/// Pure guard returning `true` while a late `WA_INACTIVE` after `ResumeGridOpen` must be ignored.
+pub fn is_within_resume_inactive_grace(
+    now: Instant,
+    ignore_inactive_until: Option<Instant>,
+) -> bool {
+    ignore_inactive_until.is_some_and(|until| now < until)
 }
 
 /// Pure guard ensuring AuraBar only sends a synthetic `VK_ESCAPE` when the current foreground
@@ -841,7 +868,7 @@ impl OverflowContextMenuFsm {
                         || now_ms.saturating_sub(entered_at_ms) >= MENU_OPEN_MIN_GRACE_MS
                     {
                         return self.finish_menu_action(
-                            is_our_grid && cursor_in_grid,
+                            cursor_in_grid,
                             cursor_on_tile,
                             hit_tile_idx,
                             cursor_in_menu,
@@ -1299,6 +1326,7 @@ pub struct PendingOverflowGrid {
     pub anchor_top_y: i32,
     pub icon_size_dip: f32,
     pub tile_size_dip: f32,
+    pub host_mode: bool,
     pub appearance: AppearanceConfig,
     pub render_ctx: Rc<RenderContext>,
     pub items: Vec<OverflowGridItem>,
@@ -1476,7 +1504,7 @@ fn ensure_overflow_popup_class_registered() {
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(overflow_popup_wnd_proc),
             hInstance: hinstance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -1538,6 +1566,7 @@ struct OverflowPopupState {
     height_px: u32,
     icon_size_dip: f32,
     tile_size_dip: f32,
+    host_mode: bool,
     appearance: AppearanceConfig,
     render_ctx: Rc<RenderContext>,
     items: Vec<OverflowGridItem>,
@@ -1553,6 +1582,7 @@ struct OverflowPopupState {
     ctx_menu_switch_armed: bool,
     ctx_menu_rbutton_poll_armed: bool,
     ignore_synthetic_escape_until_ms: u64,
+    ignore_inactive_until: Option<Instant>,
     pending_switch_rmb: Option<(usize, usize, i32, i32)>,
     pre_grid_fg_raw: isize,
     pre_inject_fg_raw: isize,
@@ -1646,6 +1676,32 @@ impl OverflowPopupState {
             px_to_dip(sy - b.top, scale),
         );
         (true, tile)
+    }
+
+    fn tile_screen_rect(&self, tile_idx: usize) -> RectPx {
+        let win = read_rect_if_nonempty(self.hwnd).unwrap_or_default();
+        let Some(&[l, t, r, b]) = self.layout.tile_rects_dip.get(tile_idx) else {
+            return win;
+        };
+        let scale = dpi_to_scale(self.dpi);
+        RectPx::new(
+            win.left + dip_to_px(l, scale),
+            win.top + dip_to_px(t, scale),
+            win.left + dip_to_px(r, scale),
+            win.top + dip_to_px(b, scale),
+        )
+    }
+
+    fn screen_point_for_client(&self, cx: i32, cy: i32) -> (i32, i32) {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt).is_ok() } {
+            return (pt.x, pt.y);
+        }
+        if let Some(win) = read_rect_if_nonempty(self.hwnd) {
+            (win.left + cx, win.top + cy)
+        } else {
+            (cx, cy)
+        }
     }
 
     fn cancel_tooltip(&mut self) {
@@ -2075,11 +2131,9 @@ unsafe fn apply_deferred_grid_effects(
     for effect in effects {
         match effect {
             DeferredGridEffect::EnterContextMenu => {
-                debug!(
-                    hwnd = format_args!("0x{:X}", hwnd.0 as isize),
-                    "Entering overflow grid context_menu_active mode (visible, WS_EX_TRANSPARENT + HWND_NOTOPMOST for Phases 1-2)"
-                );
+                let mut host_mode = false;
                 if let Ok(mut st) = cell.try_borrow_mut() {
+                    host_mode = st.host_mode;
                     st.cancel_tooltip();
                     st.stop_rbutton_release_poll();
                     st.rmb_injected = false;
@@ -2097,11 +2151,16 @@ unsafe fn apply_deferred_grid_effects(
                         st.ctx_menu_watchdog_armed = true;
                     }
                 }
+                debug!(
+                    hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+                    host_mode,
+                    "Entering overflow grid context_menu_active mode"
+                );
                 reset_escape_and_enter_latches();
-                // Keep the AuraBar grid VISIBLE (never SW_HIDE!) behind the context menu:
-                // temporarily add WS_EX_TRANSPARENT for Phases 1-2 and drop to HWND_NOTOPMOST
-                // so the donor and any WS_EX_TOPMOST context menu sit above it (even under uiAccess).
-                apply_grid_click_through_and_zorder(hwnd, true, false);
+                // Keep the AuraBar grid VISIBLE (never SW_HIDE!) behind the context menu.
+                // In native host mode, NEVER enable WS_EX_TRANSPARENT (direct PostMessageW needs
+                // no hit-test passthrough). Only legacy UIA fallback uses WS_EX_TRANSPARENT.
+                apply_grid_click_through_and_zorder(hwnd, !host_mode, false);
                 emit_grid_action(OverflowGridAction::ContextMenuModeChanged { active: true });
             }
             DeferredGridEffect::BeginWaitRbuttonRelease { tile_idx } => {
@@ -2163,13 +2222,17 @@ unsafe fn apply_deferred_grid_effects(
             DeferredGridEffect::ResumeGridOpen => {
                 debug!(
                     hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+                    grace_ms = RESUME_GRID_IGNORE_INACTIVE_MS,
                     "Exiting context_menu_active mode -> resuming open grid"
                 );
+                let grace_deadline =
+                    Instant::now() + Duration::from_millis(RESUME_GRID_IGNORE_INACTIVE_MS);
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.stop_context_menu_tracking();
                     st.rmb_injected = false;
                     st.pre_inject_fg_raw = 0;
                     st.ready_for_deactivate = false;
+                    st.ignore_inactive_until = Some(grace_deadline);
                 }
                 emit_grid_action(OverflowGridAction::ContextMenuModeChanged { active: false });
                 if !IsWindowVisible(hwnd).as_bool() {
@@ -2178,6 +2241,8 @@ unsafe fn apply_deferred_grid_effects(
                 // Immediately clear WS_EX_TRANSPARENT, restore HWND_TOPMOST, and refresh hover tile.
                 apply_grid_click_through_and_zorder(hwnd, false, true);
                 force_foreground_window(hwnd);
+                let post_focus_deadline =
+                    Instant::now() + Duration::from_millis(RESUME_GRID_IGNORE_INACTIVE_MS);
                 let mut repaint = false;
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.cancel_tooltip();
@@ -2190,6 +2255,7 @@ unsafe fn apply_deferred_grid_effects(
                     let _ = TrackMouseEvent(&mut tme);
                     st.mouse_tracking = false;
                     repaint = st.refresh_hover_from_cursor();
+                    st.ignore_inactive_until = Some(post_focus_deadline);
                     st.ready_for_deactivate = true;
                 }
                 if repaint {
@@ -2450,6 +2516,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                     if let ContextMenuAction::CompleteMenuSwitch { tile_idx } = act {
                         if let Some(item) = st.items.get(tile_idx) {
                             let item_index = item.index;
+                            let tile_rect = st.tile_screen_rect(tile_idx);
                             st.selected_idx = Some(tile_idx);
                             repaint = true;
                             effects.push(DeferredGridEffect::EnterContextMenu);
@@ -2458,6 +2525,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                                     index: item_index,
                                     cursor_x: pt.x,
                                     cursor_y: pt.y,
+                                    tile_rect,
                                 },
                             ));
                         } else {
@@ -2494,12 +2562,14 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                         if let Some((saved_tile, item_index, cx, cy)) = st.pending_switch_rmb.take()
                         {
                             if saved_tile == tile_idx {
+                                let tile_rect = st.tile_screen_rect(saved_tile);
                                 effects.push(DeferredGridEffect::EnterContextMenu);
                                 effects.push(DeferredGridEffect::Notify(
                                     OverflowGridAction::RightClick {
                                         index: item_index,
                                         cursor_x: cx,
                                         cursor_y: cy,
+                                        tile_rect,
                                     },
                                 ));
                             }
@@ -2907,6 +2977,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
             let (cx, cy) = client_coords_from_lparam(lparam);
             let ptr =
                 GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverflowPopupState>;
+            let mut deferred_click: Option<OverflowGridAction> = None;
             let repaint = if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.cancel_tooltip();
@@ -2920,11 +2991,24 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                     if let (Some(p), Some(h)) = (prev_pressed, hit) {
                         if p == h {
                             if let Some(item) = st.items.get(h) {
-                                st.chosen = Some(PopupMenuCommand::InvokeOverflowIcon {
-                                    index: item.index,
-                                    right_click: false,
-                                });
-                                st.done = true;
+                                if st.host_mode {
+                                    let item_index = item.index;
+                                    let (sx, sy) = st.screen_point_for_client(cx, cy);
+                                    let tile_rect = st.tile_screen_rect(h);
+                                    st.ignore_inactive_until = None;
+                                    deferred_click = Some(OverflowGridAction::LeftClick {
+                                        index: item_index,
+                                        cursor_x: sx,
+                                        cursor_y: sy,
+                                        tile_rect,
+                                    });
+                                } else {
+                                    st.chosen = Some(PopupMenuCommand::InvokeOverflowIcon {
+                                        index: item.index,
+                                        right_click: false,
+                                    });
+                                    st.done = true;
+                                }
                             }
                         }
                     }
@@ -2938,8 +3022,138 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
             if GetCapture() == hwnd {
                 let _ = ReleaseCapture();
             }
+            if let Some(action) = deferred_click {
+                emit_grid_action(action);
+            }
             if repaint {
                 let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            if is_synthetic_mouse_message() {
+                return LRESULT(0);
+            }
+            let (cx, cy) = client_coords_from_lparam(lparam);
+            let ptr =
+                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverflowPopupState>;
+            let mut effects = Vec::new();
+            let mut deferred_dbl: Option<OverflowGridAction> = None;
+            let (captured, repaint) = if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.cancel_tooltip();
+                    let scale = dpi_to_scale(st.dpi);
+                    let hit = hit_test_overflow_grid_tile(
+                        &st.layout,
+                        px_to_dip(cx, scale),
+                        px_to_dip(cy, scale),
+                    );
+                    if st.host_mode {
+                        if let Some(h) = hit {
+                            if let Some(item_index) = st.items.get(h).map(|item| item.index) {
+                                let (sx, sy) = st.screen_point_for_client(cx, cy);
+                                let tile_rect = st.tile_screen_rect(h);
+                                st.pressed_idx = None;
+                                st.selected_idx = Some(h);
+                                st.done = true;
+                                deferred_dbl = Some(OverflowGridAction::DoubleLeftClick {
+                                    index: item_index,
+                                    cursor_x: sx,
+                                    cursor_y: sy,
+                                    tile_rect,
+                                });
+                            }
+                            (false, true)
+                        } else {
+                            if st.context_menu_fsm.is_active() {
+                                let act = st
+                                    .context_menu_fsm
+                                    .handle_event(ContextMenuEvent::EmptyGridAreaLeftClick);
+                                push_fsm_action(&mut effects, act);
+                            }
+                            let changed = st.pressed_idx.take().is_some()
+                                || st.selected_idx.take().is_some();
+                            (false, changed)
+                        }
+                    } else {
+                        if let Some(tile_idx) = hit {
+                            if st.context_menu_fsm.is_active() {
+                                let now_ms = st.now_ms();
+                                let act = st.context_menu_fsm.handle_event(
+                                    ContextMenuEvent::GridTileMouseDown {
+                                        tile_idx,
+                                        is_right_button: false,
+                                        now_ms,
+                                    },
+                                );
+                                push_fsm_action(&mut effects, act);
+                            }
+                        } else if st.context_menu_fsm.is_active() {
+                            let act = st
+                                .context_menu_fsm
+                                .handle_event(ContextMenuEvent::EmptyGridAreaLeftClick);
+                            push_fsm_action(&mut effects, act);
+                        }
+                        let changed = hit != st.pressed_idx || hit != st.selected_idx;
+                        st.pressed_idx = hit;
+                        st.selected_idx = hit;
+                        (hit.is_some(), changed)
+                    }
+                } else {
+                    (false, false)
+                }
+            } else {
+                (false, false)
+            };
+            if let Some(cell) = ptr.as_ref() {
+                if !effects.is_empty() {
+                    apply_deferred_grid_effects(hwnd, cell, effects);
+                }
+            }
+            if let Some(action) = deferred_dbl {
+                emit_grid_action(action);
+            }
+            if captured {
+                let _ = SetCapture(hwnd);
+            }
+            if repaint {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            if is_synthetic_mouse_message() {
+                return LRESULT(0);
+            }
+            let (cx, cy) = client_coords_from_lparam(lparam);
+            let ptr =
+                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverflowPopupState>;
+            let deferred_mid: Option<OverflowGridAction> = ptr
+                .as_ref()
+                .and_then(|cell| cell.try_borrow_mut().ok())
+                .and_then(|mut st| {
+                    st.cancel_tooltip();
+                    if !st.host_mode {
+                        return None;
+                    }
+                    let scale = dpi_to_scale(st.dpi);
+                    let hit = hit_test_overflow_grid_tile(
+                        &st.layout,
+                        px_to_dip(cx, scale),
+                        px_to_dip(cy, scale),
+                    )?;
+                    let item = st.items.get(hit)?;
+                    let (sx, sy) = st.screen_point_for_client(cx, cy);
+                    let tile_rect = st.tile_screen_rect(hit);
+                    Some(OverflowGridAction::MiddleClick {
+                        index: item.index,
+                        cursor_x: sx,
+                        cursor_y: sy,
+                        tile_rect,
+                    })
+                });
+            if let Some(action) = deferred_mid {
+                emit_grid_action(action);
             }
             LRESULT(0)
         }
@@ -3012,6 +3226,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                         if let ContextMenuAction::CompleteMenuSwitch { tile_idx } = act {
                             if let Some(item) = st.items.get(tile_idx) {
                                 let item_index = item.index;
+                                let tile_rect = st.tile_screen_rect(tile_idx);
                                 st.selected_idx = Some(tile_idx);
                                 effects.push(DeferredGridEffect::EnterContextMenu);
                                 effects.push(DeferredGridEffect::Notify(
@@ -3019,6 +3234,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                                         index: item_index,
                                         cursor_x: cursor.x,
                                         cursor_y: cursor.y,
+                                        tile_rect,
                                     },
                                 ));
                             } else {
@@ -3045,6 +3261,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                         if let Some(h) = target_tile {
                             if let Some(item) = st.items.get(h) {
                                 let item_index = item.index;
+                                let tile_rect = st.tile_screen_rect(h);
                                 st.selected_idx = Some(h);
                                 let act = st.context_menu_fsm.handle_event(
                                     ContextMenuEvent::RightClickTile {
@@ -3061,6 +3278,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                                                 index: item_index,
                                                 cursor_x: cursor.x,
                                                 cursor_y: cursor.y,
+                                                tile_rect,
                                             },
                                         ));
                                     }
@@ -3212,6 +3430,15 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                                     .context_menu_fsm
                                     .handle_event(ContextMenuEvent::WindowDeactivated);
                                 debug!("Ignored WA_INACTIVE while context_menu_active == true");
+                            } else if is_within_resume_inactive_grace(
+                                Instant::now(),
+                                st.ignore_inactive_until,
+                            ) {
+                                debug!(
+                                    hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+                                    grace_ms = RESUME_GRID_IGNORE_INACTIVE_MS,
+                                    "Ignored late WA_INACTIVE within ResumeGridOpen grace window"
+                                );
                             } else {
                                 let act = st
                                     .context_menu_fsm
@@ -3317,6 +3544,7 @@ where
     let state = Box::new(RefCell::new(OverflowPopupState {
         hwnd,
         our_pid: unsafe { GetCurrentProcessId() },
+        host_mode: grid.host_mode,
         monitor_bounds: grid.monitor_bounds,
         anchor_center_x: grid.anchor_center_x,
         anchor_top_y: grid.anchor_top_y,
@@ -3340,6 +3568,7 @@ where
         ctx_menu_switch_armed: false,
         ctx_menu_rbutton_poll_armed: false,
         ignore_synthetic_escape_until_ms: 0,
+        ignore_inactive_until: None,
         pending_switch_rmb: None,
         pre_grid_fg_raw,
         pre_inject_fg_raw: 0,
@@ -3648,7 +3877,7 @@ mod tests {
         );
         assert!(!fsm.is_active());
 
-        // LMB on menu item overlapping the grid (cursor_in_menu == true, RMB not down) closes grid.
+        // LMB inside grid (even if old menu overlapped the grid) keeps grid open with ResumeGridOpen.
         assert_eq!(
             fsm.handle_event(ContextMenuEvent::RightClickTile {
                 tile_idx: 0,
@@ -3674,8 +3903,9 @@ mod tests {
                 rbutton_physically_down: false,
                 now_ms: 400,
             }),
-            ContextMenuAction::CloseGrid
+            ContextMenuAction::ResumeGridOpen
         );
+        assert!(!fsm.is_active());
 
         // Esc closes grid even if cursor is inside grid.
         assert_eq!(
@@ -3991,14 +4221,15 @@ mod tests {
             decide_menu_end_action(true, false, false, false, false),
             MenuEndDecision::KeepGridOpen
         );
-        // Case B2: LMB on menu item overlapping grid -> CloseGrid (user selected a menu action).
+        // Case B2: cursor_in_grid == true (tile OR empty padding) ALWAYS keeps grid open
+        // even when cursor_in_menu == true, preventing accidental close on RMB+LMB sequences.
         assert_eq!(
             decide_menu_end_action(true, true, true, false, false),
-            MenuEndDecision::CloseGrid
+            MenuEndDecision::KeepGridOpen
         );
         assert_eq!(
             decide_menu_end_action(true, false, true, false, false),
-            MenuEndDecision::CloseGrid
+            MenuEndDecision::KeepGridOpen
         );
         // Case C: Click outside grid or Esc/Enter -> CloseGrid.
         assert_eq!(
@@ -4221,5 +4452,22 @@ mod tests {
             ContextMenuAction::CloseGrid
         );
         assert!(!fsm.is_active());
+    }
+
+    #[test]
+    fn resume_grid_inactive_grace_period_matches_220ms() {
+        assert_eq!(RESUME_GRID_IGNORE_INACTIVE_MS, 220);
+        let t0 = Instant::now();
+        let until = Some(t0 + Duration::from_millis(RESUME_GRID_IGNORE_INACTIVE_MS));
+        assert!(is_within_resume_inactive_grace(t0, until));
+        assert!(is_within_resume_inactive_grace(
+            t0 + Duration::from_millis(219),
+            until
+        ));
+        assert!(!is_within_resume_inactive_grace(
+            t0 + Duration::from_millis(220),
+            until
+        ));
+        assert!(!is_within_resume_inactive_grace(t0, None));
     }
 }

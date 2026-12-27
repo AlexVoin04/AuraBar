@@ -20,13 +20,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetMessageExtraInfo,
     GetWindowLongPtrW, IsWindow, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
     GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::config::{AppearanceConfig, SizePreset};
@@ -35,7 +35,7 @@ use crate::render::surface::SegmentSurface;
 use crate::render::RenderContext;
 use crate::taskbar::items::{hit_test_center_item, CenterItemLayout, SystemButtonKind};
 use crate::taskbar::layout::SegmentKind;
-use crate::tray::items::{hit_test_tray_item, TrayItemLayout, TrayVisualSnapshot};
+use crate::tray::items::{hit_test_tray_item, TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
 use crate::win32::dpi::{dpi_to_scale, px_to_dip};
 use crate::win32::dwm::apply_segment_backdrop;
 use crate::win32::monitor::RectPx;
@@ -77,10 +77,19 @@ pub enum SegmentUiEvent {
         screen_x: i32,
         screen_y: i32,
     },
+    LeftDoubleClick {
+        hmonitor_raw: isize,
+        kind: SegmentKind,
+        item_index: usize,
+        screen_x: i32,
+        screen_y: i32,
+    },
     MiddleClick {
         hmonitor_raw: isize,
         kind: SegmentKind,
         item_index: usize,
+        screen_x: i32,
+        screen_y: i32,
     },
     RightClick {
         hmonitor_raw: isize,
@@ -126,7 +135,7 @@ fn ensure_segment_class_registered() {
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(segment_wnd_proc),
             hInstance: hinstance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -1138,8 +1147,68 @@ unsafe extern "system" fn segment_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_LBUTTONDBLCLK => {
+            if unsafe { GetMessageExtraInfo().0 as usize } == AURABAR_SYNTHETIC_INPUT_TAG {
+                return LRESULT(0);
+            }
+            let (cx, cy) = client_coords_from_lparam(lparam);
+            let (sx, sy) = to_screen_point(hwnd, cx, cy);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            let mut captured = false;
+            let mut repaint = false;
+            let mut emit_event: Option<(HWND, SegmentUiEvent)> = None;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    if matches!(st.kind, SegmentKind::Center | SegmentKind::Right) {
+                        let hit = hit_test_segment_item(&st, cx, cy);
+                        let is_pinned_tray = st.kind == SegmentKind::Right
+                            && hit
+                                .and_then(|i| st.right_items.get(i))
+                                .is_some_and(|it| matches!(it.kind, TrayItemKind::PinnedIcon(_)));
+                        if is_pinned_tray {
+                            let idx = hit.expect("checked Some");
+                            repaint = st.pressed_idx.take().is_some();
+                            emit_event = Some((
+                                st.coordinator_hwnd,
+                                SegmentUiEvent::LeftDoubleClick {
+                                    hmonitor_raw: st.hmonitor_raw,
+                                    kind: st.kind,
+                                    item_index: idx,
+                                    screen_x: sx,
+                                    screen_y: sy,
+                                },
+                            ));
+                        } else {
+                            // Treat rapid clicks on non-pinned items identically to WM_LBUTTONDOWN.
+                            repaint = hit != st.pressed_idx;
+                            st.pressed_idx = hit;
+                            captured = hit.is_some();
+                            emit_event = Some((
+                                st.coordinator_hwnd,
+                                SegmentUiEvent::LeftButtonDown {
+                                    hmonitor_raw: st.hmonitor_raw,
+                                    kind: st.kind,
+                                    item_index: hit,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            if captured {
+                let _ = SetCapture(hwnd);
+            }
+            if repaint {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            if let Some((coord, ev)) = emit_event {
+                push_segment_event(coord, ev);
+            }
+            LRESULT(0)
+        }
         WM_MBUTTONUP => {
             let (cx, cy) = client_coords_from_lparam(lparam);
+            let (sx, sy) = to_screen_point(hwnd, cx, cy);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
             let click = ptr.as_ref().and_then(|cell| {
                 let st = cell.try_borrow().ok()?;
@@ -1153,6 +1222,8 @@ unsafe extern "system" fn segment_wnd_proc(
                         hmonitor_raw: st.hmonitor_raw,
                         kind: st.kind,
                         item_index: hit,
+                        screen_x: sx,
+                        screen_y: sy,
                     },
                 ))
             });
