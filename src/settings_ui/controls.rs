@@ -95,7 +95,7 @@ pub enum SettingId {
     PrimaryShowLabels,
     SecondaryCombineMode,
     SecondaryShowLabels,
-    SecondaryMonitorFilter,
+    MonitorWindowFilter,
     JumpListMaxItems,
 
     // Section 2: Shyness
@@ -257,7 +257,7 @@ const SIZE_PRESET_LABELS: &[&str] = &["S", "M", "L"];
 const BACKDROP_LABELS: &[&str] = &["Acrylic", "SWCA", "Mica", "Solid"];
 const CORNER_PRESET_LABELS: &[&str] = &["0 px", "4 px", "8 px"];
 const COMBINE_LABELS: &[&str] = &["Никогда", "Авто", "Всегда"];
-const MONITOR_FILTER_LABELS: &[&str] = &["Этот экран", "Все экраны"];
+const MONITOR_FILTER_LABELS: &[&str] = &["На этом", "На всех"];
 const OVERFLOW_STYLE_LABELS: &[&str] = &["Сетка", "Список"];
 const POWER_ACTIONS: [PowerAction; 6] = [
     PowerAction::Shutdown,
@@ -603,9 +603,9 @@ fn build_taskbar_section(config: &AuraConfig) -> Vec<ContentItem> {
             },
         },
         ContentItem::SettingCard {
-            id: SettingId::SecondaryMonitorFilter,
-            title: "Окна на доп. мониторах".to_string(),
-            subtitle: Some("Какие окна отображаются на дополнительных экранах".to_string()),
+            id: SettingId::MonitorWindowFilter,
+            title: "Окна на мониторах".to_string(),
+            subtitle: Some("Показывать на каждом экране только его окна или все".to_string()),
             badge: None,
             enabled: true,
             control: ControlKind::Segmented {
@@ -1201,7 +1201,7 @@ pub fn apply_segment_select(config: &mut AuraConfig, id: SettingId, index: usize
         SettingId::SecondaryCombineMode => {
             config.taskbar.secondary_combine_mode = index_to_combine(index);
         }
-        SettingId::SecondaryMonitorFilter => {
+        SettingId::MonitorWindowFilter => {
             config.taskbar.secondary_monitor_filter = index_to_monitor_filter(index);
         }
         SettingId::TrayPadding => {

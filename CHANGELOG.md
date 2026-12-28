@@ -4,6 +4,11 @@
 
 ---
 
+## Этап 4B.3 — Полноэкранная защита, динамический `rcWork`, скругления и окна на мониторах
+
+- **Полноэкранные игры и динамическая рабочая область (`src/shyness/occlusion.rs`, `src/win32/failsafe.rs`, `src/taskbar/mod.rs`):** автоматическое скрытие `SegmentWindow` и `EdgeTriggerWindow` на полноэкранных мониторах без вызовов `HWND_TOPMOST`/`SPI_SETWORKAREA`; при выключенном автоскрытии (`shyness.enabled = false`) `rcWork.bottom` динамически резервируется выше панели с мягкой подгонкой `IsZoomed`-окон.
+- **Скругления сегментов и настройка мониторов (`src/win32/dwm.rs`, `src/render/surface.rs`, `src/taskbar/items.rs`, `src/settings_ui/`):** нативные пресеты `0/4/8 px` для blur-фонов и попиксельно-сглаженный `UpdateLayeredWindow` (`0..=24 px` до капсулы) для `Solid`; добавлена симметричная настройка «Окна на мониторах» (`На этом` / `На всех`) с live-применением на всех мониторах.
+
 ## Этап 4B — Нативное окно настроек, автозапуск и тихий релиз (4B.1 + 4B.2)
 
 - **Нативное Fluent-окно настроек (`src/settings_ui/{mod,controls,layout}.rs`):** реализовано single-instance окно `AuraBarSettingsWindow` (Win32 + Direct2D + DirectWrite + тёмная строка заголовка Win11, Per-Monitor DPI v2, центрирование на целевом мониторе с поддержкой отрицательных координат `DISPLAY2`) без `WS_EX_TOPMOST`, с 5 разделами («Панель задач», «Автоскрытие», «Системный трей», «Меню Пуск», «Система»), живым применением (`WM_APP_SETTINGS_APPLIED`, дебаунс записи на диск при перетаскивании слайдеров, подавление ложного reload от `ConfigWatcher`), двухшаговым сбросом настроек и полной выгрузкой Direct2D/DirectWrite-ресурсов при закрытии (`WM_NCDESTROY`).

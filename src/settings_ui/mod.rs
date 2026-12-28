@@ -2535,7 +2535,7 @@ mod tests {
         assert!(apply_segment_select(&mut cfg, SettingId::PrimaryCombineMode, 2));
         assert_eq!(cfg.taskbar.primary_combine_mode, CombineMode::Always);
 
-        assert!(apply_segment_select(&mut cfg, SettingId::SecondaryMonitorFilter, 1));
+        assert!(apply_segment_select(&mut cfg, SettingId::MonitorWindowFilter, 1));
         assert_eq!(cfg.taskbar.secondary_monitor_filter, MonitorWindowFilter::AllMonitors);
 
         assert!(apply_slider_value(&mut cfg, SettingId::JumpListMaxItems, 20.0));
@@ -2876,5 +2876,117 @@ mod tests {
                 ctrl_left
             );
         }
+    }
+
+    #[test]
+    fn monitor_window_filter_control_mutates_config_validates_and_fits_layout() {
+        let mut cfg = AuraConfig::default();
+        let sys = sample_sys();
+        assert_eq!(
+            cfg.taskbar.secondary_monitor_filter,
+            MonitorWindowFilter::ThisMonitor
+        );
+
+        // Verify card copy, segmented options, hit-testing, and 16 DIP text-to-control gap.
+        let items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, false);
+        let lay = compute_settings_layout(
+            SETTINGS_CLIENT_WIDTH_DIP,
+            SETTINGS_CLIENT_HEIGHT_DIP,
+            &items,
+        );
+
+        let placed = lay
+            .placed_items
+            .iter()
+            .find(|p| {
+                matches!(
+                    items.get(p.index),
+                    Some(ContentItem::SettingCard {
+                        id: SettingId::MonitorWindowFilter,
+                        ..
+                    })
+                )
+            })
+            .expect("MonitorWindowFilter card must exist in Taskbar section");
+
+        match items.get(placed.index) {
+            Some(ContentItem::SettingCard {
+                title,
+                subtitle,
+                enabled,
+                control: ControlKind::Segmented { options, selected },
+                ..
+            }) => {
+                assert_eq!(title, "Окна на мониторах");
+                assert_eq!(
+                    subtitle.as_deref(),
+                    Some("Показывать на каждом экране только его окна или все")
+                );
+                assert!(*enabled);
+                assert_eq!(*options, &["На этом", "На всех"]);
+                assert_eq!(*selected, 0);
+            }
+            other => panic!("unexpected MonitorWindowFilter item: {other:?}"),
+        }
+
+        let scroll = clamp_scroll_offset(
+            (placed.rect.top - 16.0).max(0.0),
+            lay.content_height_dip,
+            lay.viewport_height_dip(),
+        );
+        let dy = lay.viewport_rect.top - scroll;
+
+        match &placed.control_layout {
+            Some(ControlLayout::Segmented { frame, segments }) => {
+                assert_eq!(segments.len(), 2);
+                assert!(
+                    frame.left - placed.text_rect.right >= layout::CARD_TEXT_CONTROL_GAP_DIP - 1e-4,
+                    "expected >= 16 DIP gap between subtitle and segmented control"
+                );
+                assert!(
+                    segments[0].width() >= 72.0 && segments[1].width() >= 72.0,
+                    "each segmented option must comfortably fit compact Russian labels without clipping"
+                );
+                for idx in 0..2 {
+                    let s = segments[idx].offset_y(dy);
+                    assert_eq!(
+                        lay.hit_test(
+                            &items,
+                            scroll,
+                            (s.left + s.right) * 0.5,
+                            (s.top + s.bottom) * 0.5,
+                        ),
+                        Some(HitTarget::SegmentOption {
+                            id: SettingId::MonitorWindowFilter,
+                            index: idx,
+                        })
+                    );
+                }
+            }
+            other => panic!("expected Segmented control layout, got {other:?}"),
+        }
+
+        // Toggle ThisMonitor -> AllMonitors -> ThisMonitor and verify validation + TOML roundtrip.
+        assert!(apply_segment_select(&mut cfg, SettingId::MonitorWindowFilter, 1));
+        assert_eq!(
+            cfg.taskbar.secondary_monitor_filter,
+            MonitorWindowFilter::AllMonitors
+        );
+        let mut validated = cfg.clone();
+        validated.validate();
+        assert_eq!(cfg, validated);
+
+        // Selecting already-active option returns false (no-op).
+        assert!(!apply_segment_select(&mut cfg, SettingId::MonitorWindowFilter, 1));
+
+        // Switch back to ThisMonitor.
+        assert!(apply_segment_select(&mut cfg, SettingId::MonitorWindowFilter, 0));
+        assert_eq!(
+            cfg.taskbar.secondary_monitor_filter,
+            MonitorWindowFilter::ThisMonitor
+        );
+        let mut validated_back = cfg.clone();
+        validated_back.validate();
+        assert_eq!(cfg, validated_back);
     }
 }

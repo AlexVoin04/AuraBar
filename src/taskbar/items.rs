@@ -146,20 +146,20 @@ fn filter_windows_for_monitor<'a>(
     windows: &'a [TrackedWindow],
     all_monitor_handles: &[isize],
 ) -> Vec<&'a TrackedWindow> {
-    windows
-        .iter()
-        .filter(|w| {
-            if monitor.is_primary {
-                w.monitor_raw == monitor.hmonitor_raw
-                    || !all_monitor_handles.contains(&w.monitor_raw)
-            } else {
-                match config.secondary_monitor_filter {
-                    MonitorWindowFilter::ThisMonitor => w.monitor_raw == monitor.hmonitor_raw,
-                    MonitorWindowFilter::AllMonitors => true,
+    match config.secondary_monitor_filter {
+        MonitorWindowFilter::AllMonitors => windows.iter().collect(),
+        MonitorWindowFilter::ThisMonitor => windows
+            .iter()
+            .filter(|w| {
+                if monitor.is_primary {
+                    w.monitor_raw == monitor.hmonitor_raw
+                        || !all_monitor_handles.contains(&w.monitor_raw)
+                } else {
+                    w.monitor_raw == monitor.hmonitor_raw
                 }
-            }
-        })
-        .collect()
+            })
+            .collect(),
+    }
 }
 
 fn build_app_slots(
@@ -938,5 +938,145 @@ mod tests {
             eval_states(ActiveShellOverlay::Start { hmonitor_raw: 999 }),
             [false, false, false]
         );
+    }
+
+    #[test]
+    fn multi_monitor_filter_applies_symmetrically_without_pin_duplicates() {
+        let mon_a = make_monitor(1, RectPx::new(0, 0, 1920, 1080), 96, true);
+        let mon_b = make_monitor(2, RectPx::new(-1920, 0, 0, 1080), 96, false);
+        let all_mons = [mon_a.hmonitor_raw, mon_b.hmonitor_raw];
+
+        // One pinned app (`code.exe`) opened ONLY on secondary monitor `mon_b` (and active there),
+        // plus distinct windows on `mon_a` and `mon_b`.
+        let mut win_a1 = make_win(101, "chrome", "Primary Chrome 1", mon_a.hmonitor_raw, 1);
+        win_a1.is_active = false;
+        let mut win_a2 = make_win(102, "chrome", "Primary Chrome 2", mon_a.hmonitor_raw, 2);
+        win_a2.is_active = false;
+        let mut win_b_pinned = make_win(201, "code", "AuraBar Workspace", mon_b.hmonitor_raw, 3);
+        win_b_pinned.is_active = true;
+        let mut win_b_other = make_win(202, "notepad", "Notes", mon_b.hmonitor_raw, 4);
+        win_b_other.is_active = false;
+        let wins = vec![win_a1, win_a2, win_b_pinned, win_b_other];
+
+        let mut cfg = TaskbarConfig {
+            pinned_apps: vec!["C:\\Apps\\code.exe".to_string()],
+            primary_combine_mode: CombineMode::Always,
+            primary_show_labels: true,
+            secondary_combine_mode: CombineMode::Never,
+            secondary_show_labels: false,
+            secondary_monitor_filter: MonitorWindowFilter::ThisMonitor,
+            ..TaskbarConfig::default()
+        };
+
+        // 1. ThisMonitor: mon_a sees only mon_a windows (+ unlaunched PinnedApp for `code`),
+        //    mon_b sees only mon_b windows (with `code` merged in place).
+        let plan_a_this = build_center_items(&mon_a, &cfg, &wins, &all_mons, 140.0, 210.0);
+        let plan_b_this = build_center_items(&mon_b, &cfg, &wins, &all_mons, 140.0, 210.0);
+
+        let app_a_this = &plan_a_this.items[3..];
+        assert_eq!(app_a_this.len(), 2); // PinnedApp(code) + AppGroup(chrome x2)
+        assert!(matches!(
+            app_a_this[0].kind,
+            CenterItemKind::PinnedApp { .. }
+        ));
+        assert!(matches!(
+            &app_a_this[1].kind,
+            CenterItemKind::AppGroup { windows, is_active: false, .. } if windows.len() == 2
+        ));
+
+        let app_b_this = &plan_b_this.items[3..];
+        assert_eq!(app_b_this.len(), 2); // Window(code, pinned, active) + Window(notepad)
+        assert!(matches!(
+            app_b_this[0].kind,
+            CenterItemKind::Window {
+                hwnd_raw: 201,
+                is_pinned: true,
+                is_active: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            app_b_this[1].kind,
+            CenterItemKind::Window {
+                hwnd_raw: 202,
+                is_pinned: false,
+                is_active: false,
+                ..
+            }
+        ));
+
+        // 2. AllMonitors: BOTH mon_a (primary) and mon_b (secondary) show windows from BOTH
+        //    monitors, merge the pinned app without duplication, preserve each monitor's own
+        //    combine/label settings, and highlight the active window on both monitors.
+        cfg.secondary_monitor_filter = MonitorWindowFilter::AllMonitors;
+        let plan_a_all = build_center_items(&mon_a, &cfg, &wins, &all_mons, 140.0, 210.0);
+        let plan_b_all = build_center_items(&mon_b, &cfg, &wins, &all_mons, 140.0, 210.0);
+
+        // Primary (`mon_a`): CombineMode::Always + labels -> code (merged pinned Window),
+        // chrome (AppGroup of 2), notepad (Window).
+        let app_a_all = &plan_a_all.items[3..];
+        assert_eq!(app_a_all.len(), 3);
+        assert!(
+            !app_a_all
+                .iter()
+                .any(|it| matches!(it.kind, CenterItemKind::PinnedApp { .. })),
+            "pinned app opened on mon_b must merge on mon_a without duplication"
+        );
+        assert!(matches!(
+            app_a_all[0].kind,
+            CenterItemKind::Window {
+                hwnd_raw: 201,
+                is_pinned: true,
+                is_active: true,
+                ..
+            }
+        ));
+        assert!(is_center_item_active(&app_a_all[0], None));
+        assert!(app_a_all[0].show_label);
+        assert!(matches!(
+            &app_a_all[1].kind,
+            CenterItemKind::AppGroup { windows, .. } if windows.len() == 2
+        ));
+        assert!(matches!(
+            app_a_all[2].kind,
+            CenterItemKind::Window { hwnd_raw: 202, .. }
+        ));
+
+        // Secondary (`mon_b`): CombineMode::Never + no labels -> code (merged pinned Window),
+        // chrome 1, chrome 2, notepad (4 individual Window items, no duplicates).
+        let app_b_all = &plan_b_all.items[3..];
+        assert_eq!(app_b_all.len(), 4);
+        assert!(
+            !app_b_all
+                .iter()
+                .any(|it| matches!(it.kind, CenterItemKind::PinnedApp { .. })),
+            "pinned app must not duplicate on mon_b"
+        );
+        assert!(app_b_all.iter().all(|it| !it.show_label));
+        assert!(matches!(
+            app_b_all[0].kind,
+            CenterItemKind::Window {
+                hwnd_raw: 201,
+                is_pinned: true,
+                is_active: true,
+                ..
+            }
+        ));
+        assert!(is_center_item_active(&app_b_all[0], None));
+        let b_hwnds: Vec<isize> = app_b_all
+            .iter()
+            .filter_map(|it| match it.kind {
+                CenterItemKind::Window { hwnd_raw, .. } => Some(hwnd_raw),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(b_hwnds, vec![201, 101, 102, 202]);
+
+        // Dynamic center width never overlaps right segment on either monitor (including negative-X DISPLAY2).
+        for (mon, plan) in [(&mon_a, &plan_a_all), (&mon_b, &plan_b_all)] {
+            let layout = compute_monitor_layout(mon, &cfg, 140.0, plan.desired_center_dip, 210.0);
+            let right = layout.right.expect("right segment should exist");
+            assert!(!layout.center.intersects(&right));
+        }
     }
 }
