@@ -43,9 +43,11 @@
   2. Целевой fallback-клик для иконок из `supplemental_uia_icons` или иконок хоста с `callback_message == 0` (`SecurityHealthSystray.exe`).
 - Запрещено возвращать legacy primary UIA-движок, `PrintWindow`-захват или циклы `wait_sta_ms`.
 
-### Временный `SPI_SETWORKAREA` (`src/win32/failsafe.rs`, `src/taskbar/mod.rs`)
-- Применять **только** по allowlist `requires_temporary_work_area_for_tray_menu` (`QHSafeTray.exe` / `360 Total Security`) с восстановлением сжавшихся `IsZoomed`-окон (`should_restore_shrunk_maximized_window`).
-- Никогда не включать для обычных приложений вроде `OneDrive` — иначе Chromium / VS Code сжимаются до `1022px`.
+### Рабочая область (`rcWork`) и временный `SPI_SETWORKAREA` (`src/win32/failsafe.rs`, `src/taskbar/mod.rs`)
+- **Динамический `target_work_area`:** при `shyness.enabled == false` (и отсутствии `fullscreen_active`) `rcWork.bottom` на каждом мониторе резервируется выше панели (`bar_top_px - 4 DIP`) строго через `SPI_SETWORKAREA(..., fWinIni = 0)` с мягкой подгонкой `IsZoomed`-окон (сохраняя DWM-рамку `DWMWA_EXTENDED_FRAME_BOUNDS`) и дебаунсом ~180 мс при перетаскивании слайдера `bottom_margin_dip`.
+- При `shyness.enabled == true` или `fullscreen_active` целевой `rcWork` равен `rcMonitor` (причём на полноэкранных мониторах `SPI_SETWORKAREA` строго пропускается); завершение временного `rcWork` для `QHSafeTray.exe` восстанавливает актуальный `target_work_area`, а не хардкод `rcMonitor`.
+- Временный `SPI_SETWORKAREA` применять **только** по allowlist `requires_temporary_work_area_for_tray_menu` (`QHSafeTray.exe` / `360 Total Security`) с восстановлением сжавшихся `IsZoomed`-окон (`should_restore_shrunk_maximized_window`).
+- Никогда не включать временный `SPI_SETWORKAREA` для обычных приложений вроде `OneDrive` — иначе Chromium / VS Code сжимаются до `1022px`.
 
 ### Z-order, `ZBID_UIACCESS` и системные оверлеи (`src/shyness/occlusion.rs`, `src/taskbar/mod.rs`)
 - Никогда не опускать левый и центральный сегменты в `HWND_NOTOPMOST` ради меню трея.

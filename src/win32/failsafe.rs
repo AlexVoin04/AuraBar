@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::Mutex;
 
 use tracing::{debug, info, warn};
 use windows::core::{w, BOOL, PCWSTR};
@@ -29,12 +31,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, PostThreadMessageW,
     SendNotifyMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, GWL_EXSTYLE, HWND_BROADCAST, HWND_MESSAGE, HWND_TOPMOST,
+    SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, HWND_BROADCAST, HWND_MESSAGE, HWND_TOPMOST,
     LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SPIF_SENDCHANGE, SPI_SETWORKAREA,
     SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_MOUSEMOVE, WM_QUIT, WM_SETTINGCHANGE, WS_EX_LAYERED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
+    WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_MOUSEMOVE, WM_QUIT, WM_SETTINGCHANGE, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 use crate::win32::monitor::RectPx;
@@ -476,6 +478,7 @@ impl SavedWorkAreaTable {
 
 static SAVED_TASKBARS: SavedTaskbarTable = SavedTaskbarTable::new();
 static SAVED_WORK_AREAS: SavedWorkAreaTable = SavedWorkAreaTable::new();
+static TARGET_WORK_AREAS: Mutex<Option<HashMap<isize, RectPx>>> = Mutex::new(None);
 static PRIMARY_TASKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
 static PROXY_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static PROXY_TRAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
@@ -735,10 +738,79 @@ pub fn compute_uncollapsed_tray_rect(tray_rect: RectPx, monitor_bounds: RectPx) 
     RectPx::new(left, top, left + w, top + h)
 }
 
-/// Pure predicate returning `true` when a monitor's work area (`work_rect`) is shrunk
-/// relative to its full monitor bounds (`mon_rect`) and needs `SPI_SETWORKAREA` expansion.
-pub fn monitor_work_area_needs_release(mon_rect: RectPx, work_rect: RectPx) -> bool {
-    mon_rect.width() > 0 && mon_rect.height() > 0 && work_rect != mon_rect
+/// Default vertical breathing gap in DIP placed between the top edge of AuraBar and
+/// `rcWork.bottom` when Intelli-Hide (`shyness.enabled`) is disabled.
+pub const WORK_AREA_BAR_GAP_DIP: f32 = 4.0;
+
+/// Pure calculation of the target work area (`rcWork`) for a monitor.
+///
+/// - When `fullscreen_active == true`, `shyness_enabled == true`, `!has_visible_bar`,
+///   or `bar_top_px.is_none()`, returns full `monitor_bounds`.
+/// - When `shyness_enabled == false` and a bar is visible (`bar_top_px == Some(top)`),
+///   reserves the bottom strip below `top - gap_px` (clamped to `[monitor_bounds.top + 200, monitor_bounds.bottom]`).
+pub fn compute_target_work_area(
+    monitor_bounds: RectPx,
+    has_visible_bar: bool,
+    shyness_enabled: bool,
+    fullscreen_active: bool,
+    bar_top_px: Option<i32>,
+    gap_px: i32,
+) -> RectPx {
+    if monitor_bounds.width() <= 0
+        || monitor_bounds.height() <= 0
+        || fullscreen_active
+        || shyness_enabled
+        || !has_visible_bar
+    {
+        return monitor_bounds;
+    }
+    let Some(top) = bar_top_px else {
+        return monitor_bounds;
+    };
+    let safe_gap = gap_px.max(0);
+    let min_bottom = monitor_bounds
+        .top
+        .saturating_add(200)
+        .min(monitor_bounds.bottom);
+    let bottom = top
+        .saturating_sub(safe_gap)
+        .clamp(min_bottom, monitor_bounds.bottom);
+    RectPx::new(
+        monitor_bounds.left,
+        monitor_bounds.top,
+        monitor_bounds.right,
+        bottom,
+    )
+}
+
+/// Pure resolver picking a monitor's configured target work area from `targets`, falling back to
+/// `mon_rect` when no entry exists or if the stored rect no longer matches `mon_rect` (for example
+/// across a display resolution switch).
+pub fn resolve_target_work_area(
+    targets: &HashMap<isize, RectPx>,
+    hmonitor_raw: isize,
+    mon_rect: RectPx,
+) -> RectPx {
+    if mon_rect.width() <= 0 || mon_rect.height() <= 0 {
+        return mon_rect;
+    }
+    if let Some(&target) = targets.get(&hmonitor_raw) {
+        if target.left == mon_rect.left
+            && target.top == mon_rect.top
+            && target.right == mon_rect.right
+            && target.bottom > mon_rect.top
+            && target.bottom <= mon_rect.bottom
+        {
+            return target;
+        }
+    }
+    mon_rect
+}
+
+/// Pure predicate returning `true` when a monitor's live work area (`work_rect`) differs from its
+/// desired target work area (`target_rect`) and needs `SPI_SETWORKAREA` reconciliation.
+pub fn monitor_work_area_needs_release(target_rect: RectPx, work_rect: RectPx) -> bool {
+    target_rect.width() > 0 && target_rect.height() > 0 && work_rect != target_rect
 }
 
 /// Decision returned by [`WorkAreaReapplyLimiter::evaluate_attempt`].
@@ -833,18 +905,19 @@ impl WorkAreaReapplyLimiter {
 
 /// Pure helper computing the flicker-free target window `RECT` for an already-maximized
 /// (`IsZoomed`) window whose visible frame (`extended_frame_rect`, or `win_rect` fallback)
-/// is still clipped to the old taskbar work area after `rcWork` expanded to `monitor_rect`.
+/// does not match `target_work_area` after `rcWork` expanded or shrank.
 ///
 /// Preserves the window's own invisible DWM resize-border overhang (`win_rect` vs `ext_rect`)
-/// so left/top/right edges never shift inward, and returns `None` if the window already covers
-/// `monitor_rect` or is too small to be a monitor-filling maximized window.
+/// so left/top/right edges never shift inward and the visible bottom lands pixel-for-pixel on
+/// `target_work_area.bottom`. Returns `None` if the window already matches `target_work_area`
+/// or is too small to be a monitor-filling maximized window.
 pub fn compute_maximized_window_target_rect(
-    monitor_rect: RectPx,
+    target_work_area: RectPx,
     win_rect: RectPx,
     extended_frame_rect: Option<RectPx>,
 ) -> Option<RectPx> {
-    if monitor_rect.width() <= 0
-        || monitor_rect.height() <= 0
+    if target_work_area.width() <= 0
+        || target_work_area.height() <= 0
         || win_rect.width() <= 0
         || win_rect.height() <= 0
     {
@@ -858,18 +931,18 @@ pub fn compute_maximized_window_target_rect(
         .filter(|r| r.width() > 0 && r.height() > 0)
         .unwrap_or(win_rect);
 
-    if !ext.intersects(&monitor_rect) {
+    if !ext.intersects(&target_work_area) {
         return None;
     }
-    if ext.width() < monitor_rect.width() / 2 || ext.height() < monitor_rect.height() / 2 {
+    if ext.width() < target_work_area.width() / 2 || ext.height() < target_work_area.height() / 2 {
         return None;
     }
 
-    let already_covers = ext.left <= monitor_rect.left + COVER_TOL
-        && ext.top <= monitor_rect.top + COVER_TOL
-        && ext.right >= monitor_rect.right - COVER_TOL
-        && ext.bottom >= monitor_rect.bottom - COVER_TOL;
-    if already_covers {
+    let already_matches = (ext.left - target_work_area.left).abs() <= COVER_TOL
+        && (ext.top - target_work_area.top).abs() <= COVER_TOL
+        && (ext.right - target_work_area.right).abs() <= COVER_TOL
+        && ext.bottom == target_work_area.bottom;
+    if already_matches {
         return None;
     }
 
@@ -882,17 +955,17 @@ pub fn compute_maximized_window_target_rect(
                 (win_rect.bottom - e.bottom).clamp(0, MAX_BORDER_INSET),
             )
         } else {
-            let l = (monitor_rect.left - win_rect.left).clamp(0, MAX_BORDER_INSET);
-            let t = (monitor_rect.top - win_rect.top).clamp(0, MAX_BORDER_INSET);
-            let r = (win_rect.right - monitor_rect.right).clamp(0, MAX_BORDER_INSET);
+            let l = (target_work_area.left - win_rect.left).clamp(0, MAX_BORDER_INSET);
+            let t = (target_work_area.top - win_rect.top).clamp(0, MAX_BORDER_INSET);
+            let r = (win_rect.right - target_work_area.right).clamp(0, MAX_BORDER_INSET);
             (l, t, r, t)
         };
 
     let target = RectPx::new(
-        monitor_rect.left - inset_left,
-        monitor_rect.top - inset_top,
-        monitor_rect.right + inset_right,
-        monitor_rect.bottom + inset_bottom,
+        target_work_area.left - inset_left,
+        target_work_area.top - inset_top,
+        target_work_area.right + inset_right,
+        target_work_area.bottom + inset_bottom,
     );
 
     if target == win_rect {
@@ -1006,6 +1079,52 @@ pub fn compute_temporary_tray_menu_work_area(
         return None;
     }
     Some(RectPx::new(base.left, base.top, base.right, clamped_bottom))
+}
+
+/// Pure helper selecting the `rcWork` to restore when ending a temporary tray menu reservation
+/// (`QHSafeTray.exe` / 360 Total Security): restores the monitor's current `target_work_area`
+/// (e.g. `1022` when `shyness.enabled == false`, or `rcMonitor` when `shyness.enabled == true`)
+/// instead of hardcoding `rcMonitor`.
+pub fn compute_temporary_tray_menu_restore_work_area(
+    release_active: bool,
+    target_work_area: Option<RectPx>,
+    live_monitor_rect: Option<RectPx>,
+    saved_restore_rect: RectPx,
+) -> RectPx {
+    if release_active {
+        if let Some(target) = target_work_area.filter(|r| r.width() > 0 && r.height() > 0) {
+            return target;
+        }
+        if let Some(live_mon) = live_monitor_rect.filter(|r| r.width() > 0 && r.height() > 0) {
+            return live_mon;
+        }
+    }
+    saved_restore_rect
+}
+
+/// Replaces the stored per-monitor target work areas (`HMONITOR -> RectPx`).
+pub fn set_target_work_areas(targets: HashMap<isize, RectPx>) {
+    if let Ok(mut guard) = TARGET_WORK_AREAS.lock() {
+        *guard = Some(targets);
+    }
+}
+
+/// Returns the active target work area for `hmonitor_raw` on a monitor whose full bounds are
+/// `mon_rect`, falling back to `mon_rect` when no valid entry is stored.
+pub fn target_work_area_for_monitor(hmonitor_raw: isize, mon_rect: RectPx) -> RectPx {
+    if let Ok(guard) = TARGET_WORK_AREAS.try_lock() {
+        if let Some(map) = guard.as_ref() {
+            return resolve_target_work_area(map, hmonitor_raw, mon_rect);
+        }
+    }
+    mon_rect
+}
+
+/// Non-blocking, panic/signal-safe clear of stored per-monitor target work areas.
+fn clear_target_work_areas_nonblocking() {
+    if let Ok(mut guard) = TARGET_WORK_AREAS.try_lock() {
+        *guard = None;
+    }
 }
 
 /// Returns `true` when AuraBar is actively suppressing native Windows taskbars.
@@ -1562,10 +1681,16 @@ pub fn begin_temporary_tray_menu_work_area(hmonitor: HMONITOR, menu_floor_y: i32
             TEMP_TRAY_MENU_WORK_AREA_RESTORE_BOTTOM.load(Ordering::SeqCst),
         )
     } else if is_work_area_release_active() {
-        mon_rect
+        target_work_area_for_monitor(hmon_raw, mon_rect)
     } else {
         cur_work
     };
+
+    // If the monitor's active target work area (e.g. shyness.enabled == false) already reserves
+    // space at or above `menu_floor_y`, no temporary `SPI_SETWORKAREA` shift is needed at all.
+    if !already_same_mon && is_work_area_release_active() && restore_rect.bottom <= menu_floor_y {
+        return false;
+    }
 
     let base_work = if already_same_mon { restore_rect } else { cur_work };
     let Some(temp_work) = compute_temporary_tray_menu_work_area(mon_rect, base_work, menu_floor_y)
@@ -1630,7 +1755,8 @@ pub fn end_temporary_tray_menu_work_area() -> bool {
     let temp_bottom = TEMP_TRAY_MENU_WORK_AREA_TEMP_BOTTOM.swap(0, Ordering::SeqCst);
 
     let release_active = is_work_area_release_active();
-    let mut target_restore = saved_restore;
+    let mut live_mon_opt = None;
+    let mut target_work_opt = None;
     if release_active && hmon_raw != 0 {
         let hmon = HMONITOR(hmon_raw as *mut _);
         let mut mi = MONITORINFO {
@@ -1640,10 +1766,17 @@ pub fn end_temporary_tray_menu_work_area() -> bool {
         if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
             let live_mon = RectPx::from(mi.rcMonitor);
             if live_mon.width() > 0 && live_mon.height() > 0 {
-                target_restore = live_mon;
+                live_mon_opt = Some(live_mon);
+                target_work_opt = Some(target_work_area_for_monitor(hmon_raw, live_mon));
             }
         }
     }
+    let target_restore = compute_temporary_tray_menu_restore_work_area(
+        release_active,
+        target_work_opt,
+        live_mon_opt,
+        saved_restore,
+    );
 
     let ok = if target_restore.width() > 0 && target_restore.height() > 0 {
         let _guard = WorkAreaApplyGuard::enter();
@@ -1677,12 +1810,13 @@ pub fn end_temporary_tray_menu_work_area() -> bool {
 }
 
 /// Returns `true` when at least one non-fullscreen connected monitor currently has
-/// `rcWork != rcMonitor`.
+/// `rcWork != target_work_area`.
 pub fn any_monitor_work_area_needs_release() -> bool {
     let (monitors, count) = collect_monitor_work_areas();
     monitors[..count].iter().any(|&(hmon, mon_rect, work_rect)| {
+        let target_work = target_work_area_for_monitor(hmon.0 as isize, mon_rect);
         !crate::shyness::occlusion::is_monitor_fullscreen_now(hmon)
-            && monitor_work_area_needs_release(mon_rect, work_rect)
+            && monitor_work_area_needs_release(target_work, work_rect)
     })
 }
 
@@ -1762,7 +1896,8 @@ unsafe extern "system" fn refresh_maximized_windows_enum_proc(hwnd: HWND, lparam
     }
     let mon_rect = RectPx::from(mi.rcMonitor);
     let work_rect = RectPx::from(mi.rcWork);
-    if work_rect != mon_rect {
+    let target_work = target_work_area_for_monitor(hmon.0 as isize, mon_rect);
+    if work_rect != target_work {
         return BOOL(1);
     }
 
@@ -1786,7 +1921,23 @@ unsafe extern "system" fn refresh_maximized_windows_enum_proc(hwnd: HWND, lparam
         None
     };
 
-    if let Some(target) = compute_maximized_window_target_rect(mon_rect, win_rect, ext_rect) {
+    // Never resize a borderless fullscreen window (no WS_CAPTION and no WS_THICKFRAME covering
+    // the full monitor) even if it happens to have WS_MAXIMIZE set on a background monitor.
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+    let has_thickframe = (style & WS_THICKFRAME.0) != 0;
+    let visible_rect = ext_rect
+        .filter(|r| r.width() > 0 && r.height() > 0)
+        .unwrap_or(win_rect);
+    let covers_full_monitor = visible_rect.left <= mon_rect.left
+        && visible_rect.top <= mon_rect.top
+        && visible_rect.right >= mon_rect.right
+        && visible_rect.bottom >= mon_rect.bottom;
+    if covers_full_monitor && !has_caption && !has_thickframe {
+        return BOOL(1);
+    }
+
+    if let Some(target) = compute_maximized_window_target_rect(target_work, win_rect, ext_rect) {
         // Notify non-Explorer apps asynchronously so Chromium/Electron `ScreenWin` refreshes
         // its cached display work area WITHOUT ever notifying `explorer.exe`.
         if ctx.explorer_pid != 0 && pid != 0 && pid != ctx.explorer_pid {
@@ -1976,16 +2127,17 @@ pub fn refresh_maximized_windows_for_full_work_area() -> usize {
     ctx.refreshed
 }
 
-/// Logs actual `GetMonitorInfoW().rcMonitor` and `rcWork` for every connected display and
-/// returns `(total_monitors, shrunk_non_fullscreen_monitors)`.
+/// Logs actual `GetMonitorInfoW().rcMonitor`, `rcWork`, and configured `targetWork` for every
+/// connected display and returns `(total_monitors, mismatched_non_fullscreen_monitors)`.
 fn log_current_monitor_work_areas(phase: &str, use_info_level: bool) -> (usize, usize) {
     let (monitors, count) = collect_monitor_work_areas();
-    let mut shrunk = 0usize;
+    let mut mismatched = 0usize;
     for &(hmon, mon_rect, work_rect) in &monitors[..count] {
         let fullscreen = crate::shyness::occlusion::is_monitor_fullscreen_now(hmon);
-        let needs_release = !fullscreen && monitor_work_area_needs_release(mon_rect, work_rect);
-        if needs_release {
-            shrunk += 1;
+        let target_work = target_work_area_for_monitor(hmon.0 as isize, mon_rect);
+        let needs_update = !fullscreen && monitor_work_area_needs_release(target_work, work_rect);
+        if needs_update {
+            mismatched += 1;
         }
         let device = monitor_device_name(hmon);
         if use_info_level {
@@ -1995,8 +2147,9 @@ fn log_current_monitor_work_areas(phase: &str, use_info_level: bool) -> (usize, 
                 hmonitor = format_args!("0x{:X}", hmon.0 as isize),
                 rcMonitor = ?mon_rect,
                 rcWork = ?work_rect,
+                targetWork = ?target_work,
                 fullscreen,
-                full = !needs_release,
+                matches_target = !needs_update,
                 "Monitor work area status"
             );
         } else {
@@ -2006,25 +2159,27 @@ fn log_current_monitor_work_areas(phase: &str, use_info_level: bool) -> (usize, 
                 hmonitor = format_args!("0x{:X}", hmon.0 as isize),
                 rcMonitor = ?mon_rect,
                 rcWork = ?work_rect,
+                targetWork = ?target_work,
                 fullscreen,
-                full = !needs_release,
+                matches_target = !needs_update,
                 "Monitor work area status"
             );
         }
     }
-    (count, shrunk)
+    (count, mismatched)
 }
 
-/// Saves each monitor's original `rcWork` once and expands its work area to full `rcMonitor`
-/// using `SystemParametersInfoW(SPI_SETWORKAREA, 0, &full_rect, 0)` (explicitly **without**
-/// `SPIF_SENDCHANGE`, so `explorer.exe` does not roll `rcWork.bottom` back to `1032` and
-/// `ABS_AUTOHIDE` is never enabled).
+/// Saves each monitor's original `rcWork` once and reconciles its work area to its configured
+/// `target_work_area` (full `rcMonitor` when `shyness.enabled == true`, or reserved above the bar
+/// when `shyness.enabled == false`) using `SystemParametersInfoW(SPI_SETWORKAREA, 0, &target, 0)`
+/// (explicitly **without** `SPIF_SENDCHANGE`, so `explorer.exe` does not roll `rcWork.bottom`
+/// back to `1032` and `ABS_AUTOHIDE` is never enabled).
 ///
 /// Strictly skips monitors with an active fullscreen game/application so Exclusive Fullscreen
 /// mode is never disrupted (including during `WM_DISPLAYCHANGE` resolution switches).
 ///
 /// Returns `(monitors_updated, rate_limited)`.
-fn apply_full_monitor_work_areas(respect_limiter: bool) -> (usize, bool) {
+fn apply_target_monitor_work_areas(respect_limiter: bool) -> (usize, bool) {
     if is_temporary_tray_menu_work_area_active() {
         return (0, false);
     }
@@ -2033,14 +2188,15 @@ fn apply_full_monitor_work_areas(respect_limiter: bool) -> (usize, bool) {
     };
 
     let (monitors, mon_count) = collect_monitor_work_areas();
-    let any_shrunk = monitors[..mon_count].iter().any(|&(hmon, mon_rect, cur_work)| {
+    let any_mismatched = monitors[..mon_count].iter().any(|&(hmon, mon_rect, cur_work)| {
+        let target_work = target_work_area_for_monitor(hmon.0 as isize, mon_rect);
         !crate::shyness::occlusion::is_monitor_fullscreen_now(hmon)
-            && monitor_work_area_needs_release(mon_rect, cur_work)
+            && monitor_work_area_needs_release(target_work, cur_work)
     });
 
     if respect_limiter {
         let now = unsafe { GetTickCount64() };
-        match try_acquire_work_area_reapply_slot(now, any_shrunk) {
+        match try_acquire_work_area_reapply_slot(now, any_mismatched) {
             WorkAreaReapplyDecision::Allow => {}
             WorkAreaReapplyDecision::Cooldown => return (0, false),
             WorkAreaReapplyDecision::RateLimited => {
@@ -2054,7 +2210,7 @@ fn apply_full_monitor_work_areas(respect_limiter: bool) -> (usize, bool) {
                 return (0, true);
             }
         }
-    } else if any_shrunk {
+    } else if any_mismatched {
         LAST_WORK_AREA_APPLY_TICK.store(unsafe { GetTickCount64() }, Ordering::SeqCst);
     }
 
@@ -2082,15 +2238,16 @@ fn apply_full_monitor_work_areas(respect_limiter: bool) -> (usize, bool) {
             orig_work_rect: orig_work,
         });
 
-        if monitor_work_area_needs_release(mon_rect, cur_work)
-            && set_monitor_work_area(mon_rect, false)
+        let target_work = target_work_area_for_monitor(hmon.0 as isize, mon_rect);
+        if monitor_work_area_needs_release(target_work, cur_work)
+            && set_monitor_work_area(target_work, false)
         {
             changed += 1;
             debug!(
                 hmonitor = format_args!("0x{:X}", hmon.0 as isize),
                 prev_work = ?cur_work,
-                new_work = ?mon_rect,
-                "Released monitor work area via SPI_SETWORKAREA (fWinIni=0)"
+                new_work = ?target_work,
+                "Updated monitor work area via SPI_SETWORKAREA (fWinIni=0)"
             );
         }
     }
@@ -2098,9 +2255,60 @@ fn apply_full_monitor_work_areas(respect_limiter: bool) -> (usize, bool) {
     (changed, false)
 }
 
-/// Checks actual `GetMonitorInfoW().rcWork` for all monitors, logs diagnostics, and re-applies
-/// `SPI_SETWORKAREA` with `fWinIni = 0` (guarded against infinite loops) if `explorer.exe`
-/// rolled any monitor back. Also refreshes already-maximized windows when work area expands.
+/// Updates the per-monitor target work areas and immediately reconciles all non-fullscreen
+/// monitors (`SPI_SETWORKAREA(..., fWinIni = 0)`) and already-maximized (`IsZoomed`) windows.
+pub fn sync_target_work_areas(targets: HashMap<isize, RectPx>, reason: &str) -> WorkAreaVerifyReport {
+    set_target_work_areas(targets);
+    if !should_allow_full_work_area_reapply(
+        is_work_area_release_active(),
+        is_temporary_tray_menu_work_area_active(),
+    ) {
+        return WorkAreaVerifyReport::default();
+    }
+
+    let (total_monitors, mismatched_before) = log_current_monitor_work_areas(reason, false);
+    if mismatched_before == 0 {
+        mark_work_area_verified_clean();
+        return WorkAreaVerifyReport {
+            total_monitors,
+            shrunk_before: 0,
+            updated: 0,
+            shrunk_after: 0,
+            refreshed_windows: 0,
+            rate_limited: false,
+        };
+    }
+
+    reset_work_area_reapply_limiter();
+    let (updated, rate_limited) = apply_target_monitor_work_areas(false);
+    let (_, mismatched_after) = if updated > 0 {
+        log_current_monitor_work_areas(reason, false)
+    } else {
+        (total_monitors, mismatched_before)
+    };
+    if mismatched_after == 0 {
+        mark_work_area_verified_clean();
+    }
+    let refreshed_windows = if updated > 0 {
+        refresh_maximized_windows_for_full_work_area()
+    } else {
+        0
+    };
+
+    WorkAreaVerifyReport {
+        total_monitors,
+        shrunk_before: mismatched_before,
+        updated,
+        shrunk_after: mismatched_after,
+        refreshed_windows,
+        rate_limited,
+    }
+}
+
+/// Checks actual `GetMonitorInfoW().rcWork` for all monitors against their configured
+/// `target_work_area`, logs diagnostics, and re-applies `SPI_SETWORKAREA` with `fWinIni = 0`
+/// (guarded against infinite loops) if `explorer.exe` rolled any monitor back. Also refreshes
+/// already-maximized windows when work area updates.
 pub fn verify_and_reapply_work_areas(reason: &str) -> WorkAreaVerifyReport {
     if !should_allow_full_work_area_reapply(
         is_work_area_release_active(),
@@ -2109,7 +2317,7 @@ pub fn verify_and_reapply_work_areas(reason: &str) -> WorkAreaVerifyReport {
         if is_temporary_tray_menu_work_area_active() {
             debug!(
                 reason,
-                "Suppressing full work area verify/reapply while temporary tray menu work area is active"
+                "Suppressing work area verify/reapply while temporary tray menu work area is active"
             );
         }
         return WorkAreaVerifyReport::default();
@@ -2133,7 +2341,7 @@ pub fn verify_and_reapply_work_areas(reason: &str) -> WorkAreaVerifyReport {
         let _ = log_current_monitor_work_areas(reason, true);
     }
 
-    let (updated, rate_limited) = apply_full_monitor_work_areas(true);
+    let (updated, rate_limited) = apply_target_monitor_work_areas(true);
     let (_, shrunk_after) = if updated > 0 {
         log_current_monitor_work_areas("post_reapply", true)
     } else {
@@ -2145,7 +2353,7 @@ pub fn verify_and_reapply_work_areas(reason: &str) -> WorkAreaVerifyReport {
             reason,
             updated,
             shrunk_after,
-            "SPI_SETWORKAREA(fWinIni=0) did not stick for all monitors — OS/Explorer kept rcWork shrunk"
+            "SPI_SETWORKAREA(fWinIni=0) did not stick for all monitors — OS/Explorer kept rcWork out of sync"
         );
     } else if shrunk_after == 0 {
         mark_work_area_verified_clean();
@@ -2537,17 +2745,17 @@ fn hide_native_taskbar(release_work_area: bool) {
         }
     }
 
-    // Release full-monitor work area via SPI_SETWORKAREA (fWinIni = 0, NO SPIF_SENDCHANGE)
+    // Reconcile per-monitor work areas via SPI_SETWORKAREA (fWinIni = 0, NO SPIF_SENDCHANGE)
     // instead of ABS_AUTOHIDE so Shell_TrayWnd stays in its docked rect, DesktopWindowContentBridge
     // stays vis=true, and explorer.exe is not provoked into resetting rcWork.bottom back to 1032.
     let (work_areas_released, refreshed_windows) = if release_work_area {
-        let (released, _) = apply_full_monitor_work_areas(false);
+        let (released, _) = apply_target_monitor_work_areas(false);
         let (_, shrunk_after) = log_current_monitor_work_areas("startup", true);
         if shrunk_after > 0 {
             warn!(
                 released,
                 shrunk_after,
-                "Startup SPI_SETWORKAREA(fWinIni=0) left shrunk monitor(s); deferred verify timer will re-check"
+                "Startup SPI_SETWORKAREA(fWinIni=0) left mismatched monitor(s); deferred verify timer will re-check"
             );
         }
         let refreshed = if released > 0 {
@@ -3222,7 +3430,7 @@ pub fn rehide_native_taskbar_if_active() {
     if RELEASE_WORK_AREA.load(Ordering::SeqCst) {
         clear_temporary_tray_menu_work_area_state();
         reset_work_area_reapply_limiter();
-        let (released, _) = apply_full_monitor_work_areas(false);
+        let (released, _) = apply_target_monitor_work_areas(false);
         let _ = log_current_monitor_work_areas("rehide", released > 0);
         if released > 0 {
             let _ = refresh_maximized_windows_for_full_work_area();
@@ -3346,6 +3554,7 @@ fn restore_native_taskbars_inner(
     }
     SAVED_TASKBARS.clear_all();
     PRIMARY_TASKBAR_HWND.store(0, Ordering::SeqCst);
+    clear_target_work_areas_nonblocking();
 
     if restore_work_area {
         restore_work_areas(recompute_work_area_if_unsaved, force_work_area_broadcast);
@@ -3441,6 +3650,17 @@ impl NativeTaskbarGuard {
 
     pub fn is_temporary_tray_menu_work_area_active() -> bool {
         is_temporary_tray_menu_work_area_active()
+    }
+
+    pub fn set_target_work_areas(targets: HashMap<isize, RectPx>) {
+        set_target_work_areas(targets);
+    }
+
+    pub fn sync_target_work_areas(
+        targets: HashMap<isize, RectPx>,
+        reason: &str,
+    ) -> WorkAreaVerifyReport {
+        sync_target_work_areas(targets, reason)
     }
 }
 
@@ -4131,6 +4351,173 @@ mod tests {
                 1022
             ),
             None
+        );
+    }
+
+    #[test]
+    fn compute_target_work_area_handles_shyness_margins_negative_display_and_fullscreen() {
+        let primary = RectPx::new(0, 0, 1920, 1080);
+        let display2 = RectPx::new(-1920, 0, 0, 1080);
+
+        // shyness = true -> full rcMonitor regardless of bar position.
+        assert_eq!(
+            compute_target_work_area(primary, true, true, false, Some(1026), 4),
+            primary
+        );
+
+        // shyness = false with bar_top_px = Some(1026) and gap = 4 -> bottom = 1022.
+        assert_eq!(
+            compute_target_work_area(primary, true, false, false, Some(1026), 4),
+            RectPx::new(0, 0, 1920, 1022)
+        );
+
+        // Increased bottom_margin_dip (bar_top_px = Some(990)) -> bottom = 986.
+        assert_eq!(
+            compute_target_work_area(primary, true, false, false, Some(990), 4),
+            RectPx::new(0, 0, 1920, 986)
+        );
+
+        // Negative-origin DISPLAY2 (-1920..0 x 0..1080) preserves negative X coordinates.
+        assert_eq!(
+            compute_target_work_area(display2, true, false, false, Some(1026), 4),
+            RectPx::new(-1920, 0, 0, 1022)
+        );
+
+        // Bar disabled on monitor (has_visible_bar = false) -> full rcMonitor.
+        assert_eq!(
+            compute_target_work_area(display2, false, false, false, Some(1026), 4),
+            display2
+        );
+
+        // bar_top_px = None -> full rcMonitor.
+        assert_eq!(
+            compute_target_work_area(primary, true, false, false, None, 4),
+            primary
+        );
+
+        // Active fullscreen game even when shyness = false -> full rcMonitor.
+        assert_eq!(
+            compute_target_work_area(primary, true, false, true, Some(1026), 4),
+            primary
+        );
+
+        // Clamping: bar_top_px too high clamps bottom to monitor.top + 200.
+        assert_eq!(
+            compute_target_work_area(primary, true, false, false, Some(120), 4),
+            RectPx::new(0, 0, 1920, 200)
+        );
+
+        // resolve_target_work_area falls back to live mon_rect if missing or resolution changed.
+        let mut map = HashMap::new();
+        map.insert(101, RectPx::new(0, 0, 1920, 1022));
+        assert_eq!(
+            resolve_target_work_area(&map, 101, primary),
+            RectPx::new(0, 0, 1920, 1022)
+        );
+        let primary_4k = RectPx::new(0, 0, 3840, 2160);
+        assert_eq!(resolve_target_work_area(&map, 101, primary_4k), primary_4k);
+        assert_eq!(resolve_target_work_area(&map, 202, display2), display2);
+    }
+
+    #[test]
+    fn maximized_window_resize_preserves_dwm_frame_overhang_when_shrinking_and_expanding() {
+        let full_1080 = RectPx::new(0, 0, 1920, 1080);
+        let work_1022 = RectPx::new(0, 0, 1920, 1022);
+        let work_986 = RectPx::new(0, 0, 1920, 986);
+
+        // Standard Win32/Chromium maximized window with 8px invisible DWM border shrinking 1080 -> 1022.
+        let win_1080 = RectPx::new(-8, -8, 1928, 1088);
+        let ext_1080 = RectPx::new(0, 0, 1920, 1080);
+        let target_1022 = compute_maximized_window_target_rect(work_1022, win_1080, Some(ext_1080))
+            .expect("should shrink maximized window to 1022");
+        assert_eq!(target_1022, RectPx::new(-8, -8, 1928, 1030));
+        // Visible bottom (outer bottom - 8px bottom overhang) lands pixel-for-pixel at 1022.
+        assert_eq!(target_1022.bottom - 8, work_1022.bottom);
+
+        // Already matching 1022 -> None (no redundant SetWindowPos).
+        assert_eq!(
+            compute_maximized_window_target_rect(
+                work_1022,
+                target_1022,
+                Some(RectPx::new(0, 0, 1920, 1022))
+            ),
+            None
+        );
+
+        // Raising bottom_margin_dip shrinks further 1022 -> 986 with 7px side/bottom shadow.
+        let win_7px = RectPx::new(-7, 0, 1927, 1029);
+        let ext_7px = RectPx::new(0, 0, 1920, 1022);
+        let target_986 = compute_maximized_window_target_rect(work_986, win_7px, Some(ext_7px))
+            .expect("should shrink window with 7px DWM shadow to 986");
+        assert_eq!(target_986, RectPx::new(-7, 0, 1927, 993));
+        assert_eq!(target_986.bottom - 7, work_986.bottom);
+
+        // Re-enabling shyness expands 986 -> 1080 preserving exact 7px DWM overhang.
+        let target_1080 = compute_maximized_window_target_rect(
+            full_1080,
+            target_986,
+            Some(RectPx::new(0, 0, 1920, 986)),
+        )
+        .expect("should expand window back to 1080");
+        assert_eq!(target_1080, RectPx::new(-7, 0, 1927, 1087));
+        assert_eq!(target_1080.bottom - 7, full_1080.bottom);
+
+        // Negative-origin DISPLAY2 shrinking 1080 -> 1022 with 8px DWM overhang.
+        let d2_work = RectPx::new(-1920, 0, 0, 1022);
+        let d2_win = RectPx::new(-1928, -8, 8, 1088);
+        let d2_ext = RectPx::new(-1920, 0, 0, 1080);
+        let d2_target = compute_maximized_window_target_rect(d2_work, d2_win, Some(d2_ext))
+            .expect("should shrink maximized window on negative-X DISPLAY2");
+        assert_eq!(d2_target, RectPx::new(-1928, -8, 8, 1030));
+        assert_eq!(d2_target.bottom - 8, d2_work.bottom);
+    }
+
+    #[test]
+    fn qhsafe_temporary_work_area_restores_target_work_area_and_skips_when_already_reserved() {
+        let mon = RectPx::new(0, 0, 1920, 1080);
+        let target_1022 = RectPx::new(0, 0, 1920, 1022);
+
+        // When shyness = false (target_work_area.bottom == 1022) and QHSafeTray menu_floor_y is
+        // 1022 or 1024, no temporary SPI_SETWORKAREA shift is needed at all.
+        assert_eq!(
+            compute_temporary_tray_menu_work_area(mon, target_1022, 1022),
+            None
+        );
+        assert_eq!(
+            compute_temporary_tray_menu_work_area(mon, target_1022, 1024),
+            None
+        );
+
+        // If QHSafeTray requires an even higher menu floor (e.g. 980 < 1022), ending the temporary
+        // work area restores `target_1022` — NOT hardcoded `rcMonitor` (1080).
+        let temp_980 = compute_temporary_tray_menu_work_area(mon, target_1022, 980)
+            .expect("temporary shift needed when menu_floor_y < target.bottom");
+        assert_eq!(temp_980, RectPx::new(0, 0, 1920, 980));
+        assert_eq!(
+            compute_temporary_tray_menu_restore_work_area(
+                true,
+                Some(target_1022),
+                Some(mon),
+                target_1022,
+            ),
+            target_1022
+        );
+
+        // Shrunk maximized window restores back to `target_1022` (not 1080).
+        assert_eq!(
+            should_restore_shrunk_maximized_window(
+                RectPx::new(-8, -8, 1928, 988),
+                Some(RectPx::new(0, 0, 1920, 980)),
+                target_1022,
+                980,
+            ),
+            Some(RectPx::new(-8, -8, 1928, 1030))
+        );
+
+        // When shyness = true (target == rcMonitor), restores full rcMonitor.
+        assert_eq!(
+            compute_temporary_tray_menu_restore_work_area(true, Some(mon), Some(mon), mon),
+            mon
         );
     }
 }

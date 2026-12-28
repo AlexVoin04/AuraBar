@@ -102,6 +102,9 @@ static REGISTER_SETTINGS_CLASS: Once = Once::new();
 pub struct PendingSettingsUpdate {
     pub config: AuraConfig,
     pub should_save: bool,
+    /// `true` while the user is actively dragging a slider thumb; `AppCoordinator` updates
+    /// AuraBar's visuals smoothly while debouncing `SPI_SETWORKAREA` and `IsZoomed` window resize.
+    pub is_slider_drag: bool,
 }
 
 thread_local! {
@@ -129,13 +132,19 @@ pub fn take_pending_settings_update() -> Option<PendingSettingsUpdate> {
     PENDING_SETTINGS_UPDATE.with(|slot| slot.borrow_mut().take())
 }
 
-fn enqueue_settings_update(coordinator_hwnd: HWND, config: AuraConfig, should_save: bool) {
+fn enqueue_settings_update(
+    coordinator_hwnd: HWND,
+    config: AuraConfig,
+    should_save: bool,
+    is_slider_drag: bool,
+) {
     PENDING_SETTINGS_UPDATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let merged_save = guard.as_ref().is_some_and(|prev| prev.should_save) || should_save;
         *guard = Some(PendingSettingsUpdate {
             config,
             should_save: merged_save,
+            is_slider_drag: is_slider_drag && !merged_save,
         });
     });
     if !coordinator_hwnd.is_invalid() {
@@ -491,7 +500,11 @@ struct SliderDragState {
 
 enum DeferredUiAction {
     None,
-    EmitConfig { config: AuraConfig, should_save: bool },
+    EmitConfig {
+        config: AuraConfig,
+        should_save: bool,
+        is_slider_drag: bool,
+    },
     ToggleAutostart,
     OpenPath(PathBuf),
 }
@@ -1836,6 +1849,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 deferred = DeferredUiAction::EmitConfig {
                                     config: st.config.clone(),
                                     should_save: false,
+                                    is_slider_drag: true,
                                 };
                             }
                         }
@@ -1855,9 +1869,10 @@ unsafe extern "system" fn settings_wnd_proc(
             if let DeferredUiAction::EmitConfig {
                 config,
                 should_save,
+                is_slider_drag,
             } = deferred
             {
-                enqueue_settings_update(coordinator_hwnd, config, should_save);
+                enqueue_settings_update(coordinator_hwnd, config, should_save, is_slider_drag);
             }
             LRESULT(0)
         }
@@ -1911,6 +1926,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: true,
+                                        is_slider_drag: false,
                                     };
                                 }
                             }
@@ -1921,6 +1937,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: true,
+                                        is_slider_drag: false,
                                     };
                                 }
                             }
@@ -1931,6 +1948,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: true,
+                                        is_slider_drag: false,
                                     };
                                 }
                             }
@@ -1941,6 +1959,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: true,
+                                        is_slider_drag: false,
                                     };
                                 }
                             }
@@ -1958,6 +1977,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: true,
+                                        is_slider_drag: false,
                                     };
                                 }
                             }
@@ -1975,6 +1995,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: true,
+                                        is_slider_drag: false,
                                     };
                                 }
                             }
@@ -2017,6 +2038,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: false,
+                                        is_slider_drag: true,
                                     };
                                 }
                             }
@@ -2027,6 +2049,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: true,
+                                        is_slider_drag: false,
                                     };
                                 }
                             }
@@ -2067,6 +2090,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                         deferred = DeferredUiAction::EmitConfig {
                                             config: fresh,
                                             should_save: true,
+                                            is_slider_drag: false,
                                         };
                                     }
                                 }
@@ -2087,8 +2111,9 @@ unsafe extern "system" fn settings_wnd_proc(
                 DeferredUiAction::EmitConfig {
                     config,
                     should_save,
+                    is_slider_drag,
                 } => {
-                    enqueue_settings_update(coordinator_hwnd, config, should_save);
+                    enqueue_settings_update(coordinator_hwnd, config, should_save, is_slider_drag);
                 }
                 DeferredUiAction::ToggleAutostart => {
                     let current = get_autostart_status();
@@ -2114,7 +2139,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                     }
                     if let Some(cfg) = cfg_to_emit {
-                        enqueue_settings_update(coordinator_hwnd, cfg, true);
+                        enqueue_settings_update(coordinator_hwnd, cfg, true, false);
                     }
                 }
                 DeferredUiAction::OpenPath(path) => {
@@ -2143,7 +2168,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 let _ = ReleaseCapture();
             }
             if let Some((coord, cfg)) = final_emit {
-                enqueue_settings_update(coord, cfg, true);
+                enqueue_settings_update(coord, cfg, true, false);
             }
             LRESULT(0)
         }
@@ -2168,7 +2193,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
             }
             if let Some((coord, cfg)) = debounced_emit {
-                enqueue_settings_update(coord, cfg, true);
+                enqueue_settings_update(coord, cfg, true, false);
             }
             LRESULT(0)
         }
@@ -2205,7 +2230,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
             }
             if let Some((coord, cfg)) = flush_emit {
-                enqueue_settings_update(coord, cfg, true);
+                enqueue_settings_update(coord, cfg, true, false);
             }
             LRESULT(0)
         }

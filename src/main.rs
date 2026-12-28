@@ -16,7 +16,7 @@ use aurabar::config::{
 };
 use aurabar::render::RenderContext;
 use aurabar::taskbar::layout::compute_monitor_layout;
-use aurabar::taskbar::stage1_desired_widths;
+use aurabar::taskbar::{precompute_target_work_areas_for_monitors, stage1_desired_widths};
 use aurabar::tray::host::dump_tray_host_report;
 use aurabar::win32::autostart::{
     disable_autostart, enable_autostart_preferred, get_autostart_status,
@@ -447,6 +447,12 @@ fn run(raw_args: Vec<OsString>, console_attached: bool) -> Result<(), Box<dyn st
 
     // Step 6: Safely hide native Windows taskbars with RAII restoration guarantee.
     let hide_native = config.general.hide_native_taskbar && !args.no_hide_native;
+    if hide_native && config.general.release_work_area {
+        let initial_monitors = enumerate_monitors();
+        let initial_targets =
+            precompute_target_work_areas_for_monitors(&initial_monitors, &config);
+        NativeTaskbarGuard::set_target_work_areas(initial_targets);
+    }
     let _taskbar_guard = NativeTaskbarGuard::acquire(hide_native, config.general.release_work_area);
 
     // Step 7: Create floating segment windows, coordinator HWND, config watcher, and run loop.

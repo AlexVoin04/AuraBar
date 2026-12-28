@@ -127,11 +127,12 @@ use crate::tray::uia_fallback::{
 use crate::tray::{HostOverflowSlot, TrayService};
 use crate::win32::dpi::{dip_to_px, dpi_to_scale};
 use crate::win32::failsafe::{
-    any_monitor_work_area_needs_release, find_explorer_shell_tray_wnd, is_overflow_donor_active,
-    is_shell_tray_hit_test_active, is_shell_tray_wake_active, is_work_area_release_active,
-    request_work_area_verify_on_coordinator, requires_temporary_work_area_for_tray_menu,
-    set_shell_tray_hit_testable, sleep_shell_tray_after_overflow_wake, wake_shell_tray_invisibly,
-    NativeTaskbarGuard,
+    any_monitor_work_area_needs_release, compute_target_work_area, find_explorer_shell_tray_wnd,
+    is_overflow_donor_active, is_shell_tray_hit_test_active, is_shell_tray_wake_active,
+    is_work_area_release_active, request_work_area_verify_on_coordinator,
+    requires_temporary_work_area_for_tray_menu, set_shell_tray_hit_testable, set_target_work_areas,
+    sleep_shell_tray_after_overflow_wake, sync_target_work_areas, wake_shell_tray_invisibly,
+    NativeTaskbarGuard, WORK_AREA_BAR_GAP_DIP,
 };
 use crate::win32::monitor::{enumerate_monitors, MonitorInfo, RectPx};
 use crate::win32::window_util::{
@@ -744,6 +745,48 @@ pub fn stage1_desired_widths(is_primary: bool) -> (f32, f32, f32) {
         STAGE1_SECONDARY_CENTER_WIDTH_DIP
     };
     (STAGE1_LEFT_WIDTH_DIP, center, STAGE1_RIGHT_WIDTH_DIP)
+}
+
+/// Returns `true` when any setting that influences per-monitor target work areas (`rcWork`)
+/// changed between `prev` and `next`.
+pub fn config_affects_target_work_area(prev: &AuraConfig, next: &AuraConfig) -> bool {
+    prev.shyness.enabled != next.shyness.enabled
+        || prev.taskbar.size_preset != next.taskbar.size_preset
+        || (prev.taskbar.bottom_margin_dip - next.taskbar.bottom_margin_dip).abs() > 1e-4
+        || prev.tray.show_on_secondary_monitors != next.tray.show_on_secondary_monitors
+        || prev.general.release_work_area != next.general.release_work_area
+}
+
+/// Pre-computes per-monitor target work areas from `monitors` and `config` before
+/// `NativeTaskbarGuard::acquire` runs at startup, preventing a double work-area jump when
+/// `shyness.enabled == false`.
+pub fn precompute_target_work_areas_for_monitors(
+    monitors: &[MonitorInfo],
+    config: &AuraConfig,
+) -> std::collections::HashMap<isize, RectPx> {
+    let detected_fs = detect_foreground_fullscreen_monitor();
+    let metrics = config.taskbar.size_preset.metrics();
+    let mut targets = std::collections::HashMap::with_capacity(monitors.len());
+    for mon in monitors {
+        let scale = if mon.scale > 0.0 { mon.scale } else { 1.0 };
+        let bar_h = dip_to_px(metrics.bar_height_dip, scale).max(24);
+        let bottom_margin = dip_to_px(config.taskbar.bottom_margin_dip, scale).max(0);
+        let bar_top_px = mon.bounds.bottom - bottom_margin - bar_h;
+        let gap_px = dip_to_px(WORK_AREA_BAR_GAP_DIP, scale).max(1);
+        let fullscreen_active = detected_fs
+            .as_ref()
+            .is_some_and(|fs| fs.hmonitor_raw == mon.hmonitor_raw);
+        let target = compute_target_work_area(
+            mon.bounds,
+            true,
+            config.shyness.enabled,
+            fullscreen_active,
+            Some(bar_top_px),
+            gap_px,
+        );
+        targets.insert(mon.hmonitor_raw, target);
+    }
+    targets
 }
 
 fn segment_bit(kind: SegmentKind) -> u8 {
@@ -2813,6 +2856,7 @@ impl TaskbarManager {
         }
         self.sync_active_overlay_highlights();
         self.sync_host_icon_rects();
+        self.sync_target_work_areas("monitor_rebuild");
         self.arm_clock_timer();
         self.sync_layout_poll_timer();
         Ok(())
@@ -4218,10 +4262,71 @@ impl TaskbarManager {
             .map(|m| m.monitor.clone())
     }
 
+    pub fn compute_monitor_target_work_areas(&self) -> std::collections::HashMap<isize, RectPx> {
+        let mut targets = std::collections::HashMap::with_capacity(self.monitors.len());
+        for tb in &self.monitors {
+            let scale = if tb.monitor.scale > 0.0 {
+                tb.monitor.scale
+            } else {
+                1.0
+            };
+            let gap_px = dip_to_px(WORK_AREA_BAR_GAP_DIP, scale).max(1);
+            let bar_top_px = Some(tb.base_layout.center.top);
+            let target = compute_target_work_area(
+                tb.monitor.bounds,
+                true,
+                self.config.shyness.enabled,
+                tb.fullscreen_active,
+                bar_top_px,
+                gap_px,
+            );
+            targets.insert(tb.monitor.hmonitor_raw, target);
+        }
+        targets
+    }
+
+    /// Recomputes per-monitor target work areas from current layouts/config/fullscreen state,
+    /// reconciles `SPI_SETWORKAREA` (`fWinIni = 0`) on non-fullscreen monitors, adapts `IsZoomed`
+    /// windows, and refreshes each monitor's cached `work_area`.
+    pub fn sync_target_work_areas(&mut self, reason: &str) {
+        let targets = self.compute_monitor_target_work_areas();
+        let report = sync_target_work_areas(targets, reason);
+        if report.updated > 0 || report.refreshed_windows > 0 {
+            debug!(
+                reason,
+                updated = report.updated,
+                refreshed_windows = report.refreshed_windows,
+                mismatched_after = report.shrunk_after,
+                "Synced per-monitor target work areas"
+            );
+        }
+        self.refresh_monitor_work_areas();
+    }
+
     pub fn apply_config(&mut self, config: AuraConfig, windows: &[TrackedWindow]) {
+        self.apply_config_inner(config, windows, true);
+    }
+
+    /// Applies config immediately to AuraBar visuals/segments without calling `SPI_SETWORKAREA`
+    /// yet (used during continuous slider drags while `AppCoordinator` debounces `rcWork` updates).
+    pub fn apply_config_deferred_work_area(
+        &mut self,
+        config: AuraConfig,
+        windows: &[TrackedWindow],
+    ) {
+        self.apply_config_inner(config, windows, false);
+    }
+
+    fn apply_config_inner(
+        &mut self,
+        config: AuraConfig,
+        windows: &[TrackedWindow],
+        sync_work_areas_now: bool,
+    ) {
         if self.config == config {
             return;
         }
+        let work_area_inputs_changed = config_affects_target_work_area(&self.config, &config);
         self.config = config;
         let _ = self.tray.refresh_clock(self.config.tray.clock_show_seconds);
         let _ = self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw);
@@ -4253,6 +4358,13 @@ impl TaskbarManager {
         }
         self.sync_active_overlay_highlights();
         self.sync_host_icon_rects();
+        if work_area_inputs_changed {
+            if sync_work_areas_now {
+                self.sync_target_work_areas("config_change");
+            } else {
+                set_target_work_areas(self.compute_monitor_target_work_areas());
+            }
+        }
         self.arm_clock_timer();
         self.sync_layout_poll_timer();
     }
@@ -4615,6 +4727,7 @@ impl TaskbarManager {
 
         let coord = self.coordinator_hwnd;
         let trigger_height_px = self.config.shyness.trigger_height_px;
+        let mut any_entered_fullscreen = false;
         let mut any_exited_fullscreen = false;
         let mut fullscreen_iter = eval.fullscreen_monitors.into_iter();
         for (mon_idx, occluder) in eval.per_monitor.into_iter().enumerate() {
@@ -4647,6 +4760,7 @@ impl TaskbarManager {
                         self.cancel_tooltip();
                     }
                     self.monitors[mon_idx].enter_fullscreen(coord, fs_info);
+                    any_entered_fullscreen = true;
                 } else {
                     self.monitors[mon_idx].fullscreen_info = Some(fs_info);
                 }
@@ -4723,10 +4837,15 @@ impl TaskbarManager {
             }
         }
         if any_exited_fullscreen {
+            self.sync_target_work_areas("fullscreen_exit");
             self.sync_host_proxy_bounds();
             if is_work_area_release_active() && any_monitor_work_area_needs_release() {
                 request_work_area_verify_on_coordinator();
             }
+        } else if any_entered_fullscreen {
+            // Update stored target work areas in memory only — strictly NEVER call SPI_SETWORKAREA
+            // on a monitor with an active fullscreen game/application.
+            set_target_work_areas(self.compute_monitor_target_work_areas());
         }
         if self.pending_supplemental_scan.is_none() && !self.rmb_fsm.is_donor_busy() {
             self.finish_overflow_wake_if_closed();
@@ -7327,5 +7446,27 @@ mod tests {
             false,
             false,
         ));
+    }
+
+    #[test]
+    fn config_affects_target_work_area_filters_non_geometry_changes() {
+        let base = AuraConfig::default();
+        let mut cosmetic = base.clone();
+        cosmetic.appearance.tint_opacity = 0.5;
+        cosmetic.appearance.corner_radius_dip = 16.0;
+        cosmetic.taskbar.edge_margin_dip = 24.0;
+        assert!(!config_affects_target_work_area(&base, &cosmetic));
+
+        let mut shy = base.clone();
+        shy.shyness.enabled = !base.shyness.enabled;
+        assert!(config_affects_target_work_area(&base, &shy));
+
+        let mut preset = base.clone();
+        preset.taskbar.size_preset = crate::config::SizePreset::L;
+        assert!(config_affects_target_work_area(&base, &preset));
+
+        let mut margin = base.clone();
+        margin.taskbar.bottom_margin_dip = 28.0;
+        assert!(config_affects_target_work_area(&base, &margin));
     }
 }
