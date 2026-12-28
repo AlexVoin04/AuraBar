@@ -1,0 +1,225 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Тег релиза для тестовой сборки (например, v0.1.0; по умолчанию берётся из Cargo.toml)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and validate Cargo.toml
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $inPackage = $false
+          $cargoVersion = $null
+          foreach ($line in Get-Content -LiteralPath 'Cargo.toml') {
+            $trimmed = $line.Trim()
+            if ($trimmed -match '^\[(.+)\]$') {
+              $inPackage = ($Matches[1] -eq 'package')
+              continue
+            }
+            if ($inPackage -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+              $cargoVersion = $Matches[1]
+              break
+            }
+          }
+
+          if (-not $cargoVersion) {
+            throw 'Failed to read [package] version from Cargo.toml.'
+          }
+
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $tag = if ($env:INPUT_TAG -and $env:INPUT_TAG.Trim().Length -gt 0) {
+              $env:INPUT_TAG.Trim()
+            } else {
+              "v$cargoVersion"
+            }
+          } else {
+            $tag = $env:REF_NAME.Trim()
+          }
+
+          if ($tag -notmatch '^v(.+)$') {
+            throw "Release tag '$tag' must start with 'v' (for example, v$cargoVersion)."
+          }
+
+          $version = $Matches[1]
+          $isPrerelease = if ($version -match '-') { 'true' } else { 'false' }
+          $baseVersion = ($version -split '-', 2)[0]
+
+          if ($version -ne $cargoVersion -and $baseVersion -ne $cargoVersion) {
+            throw "Version mismatch: tag '$tag' resolves to '$version' (base '$baseVersion'), but Cargo.toml has version '$cargoVersion'. Update Cargo.toml before tagging."
+          }
+
+          Write-Host "Release tag:       $tag"
+          Write-Host "Release version:   $version"
+          Write-Host "Cargo.toml version:$cargoVersion"
+          Write-Host "Is prerelease:     $isPrerelease"
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "is_prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests (default and uiaccess)
+        run: |
+          cargo test --target x86_64-pc-windows-msvc
+          cargo test --lib --features uiaccess --target x86_64-pc-windows-msvc
+
+      - name: Build Portable archive (ZBID_DESKTOP)
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          cargo build --release --target x86_64-pc-windows-msvc
+
+          $assetsDir = Join-Path (Get-Location).Path 'release-assets'
+          New-Item -ItemType Directory -Path $assetsDir -Force | Out-Null
+
+          $stageDir = Join-Path $env:RUNNER_TEMP "aurabar-portable-$env:RELEASE_VERSION"
+          if (Test-Path -LiteralPath $stageDir) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+          Copy-Item -LiteralPath 'target\x86_64-pc-windows-msvc\release\aurabar.exe' -Destination (Join-Path $stageDir 'aurabar.exe')
+          Copy-Item -LiteralPath 'README.md' -Destination (Join-Path $stageDir 'README.md')
+          Copy-Item -LiteralPath 'CHANGELOG.md' -Destination (Join-Path $stageDir 'CHANGELOG.md')
+
+          $zipPath = Join-Path $assetsDir "AuraBar-$env:RELEASE_VERSION-windows-x64-portable.zip"
+          if (Test-Path -LiteralPath $zipPath) {
+            Remove-Item -LiteralPath $zipPath -Force
+          }
+          Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipPath -CompressionLevel Optimal
+          Write-Host "Created portable archive: $zipPath"
+
+      - name: Build UIAccess installer (Inno Setup 6)
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          cargo build --release --target x86_64-pc-windows-msvc --features uiaccess
+
+          $isccCmd = Get-Command 'iscc' -ErrorAction SilentlyContinue
+          $isccExe = if ($isccCmd) {
+            $isccCmd.Source
+          } elseif (Test-Path -LiteralPath 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe') {
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          } elseif (Test-Path -LiteralPath 'C:\Program Files\Inno Setup 6\ISCC.exe') {
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          } else {
+            throw 'Inno Setup compiler (ISCC.exe) not found on runner.'
+          }
+
+          $sourceExe = (Resolve-Path 'target\x86_64-pc-windows-msvc\release\aurabar.exe').Path
+          $outputDir = (Resolve-Path 'release-assets').Path
+
+          & $isccExe `
+            "/DMyAppVersion=$env:RELEASE_VERSION" `
+            "/DSourceExe=$sourceExe" `
+            "/DOutputDir=$outputDir" `
+            'installer\aurabar.iss'
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE."
+          }
+
+          $setupExe = Join-Path $outputDir "AuraBar-$env:RELEASE_VERSION-windows-x64-setup.exe"
+          if (-not (Test-Path -LiteralPath $setupExe)) {
+            throw "Expected installer not found: $setupExe"
+          }
+          Write-Host "Created installer: $setupExe"
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $assetsDir = (Resolve-Path 'release-assets').Path
+          $files = Get-ChildItem -LiteralPath $assetsDir -File |
+            Where-Object { $_.Name -ne 'SHA256SUMS.txt' } |
+            Sort-Object -Property Name
+
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+
+          $sumsPath = Join-Path $assetsDir 'SHA256SUMS.txt'
+          $content = ($lines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText($sumsPath, $content, [System.Text.UTF8Encoding]::new($false))
+
+          Write-Host "Generated $sumsPath:"
+          Get-Content -LiteralPath $sumsPath
+
+      - name: Generate Russian release notes
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          python scripts/generate-release-notes.py `
+            --tag "$env:RELEASE_TAG" `
+            --version "$env:RELEASE_VERSION" `
+            --is-prerelease "$env:IS_PRERELEASE" `
+            --repo "$env:GITHUB_REPO" `
+            --assets-dir release-assets `
+            --output release-notes.md
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: AuraBar ${{ steps.meta.outputs.tag }}
+          body_path: release-notes.md
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
+          files: release-assets/*
+
+      - name: Upload test release artifacts (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: aurabar-${{ steps.meta.outputs.version }}-test-release
+          path: |
+            release-assets/*
+            release-notes.md
+          retention-days: 7

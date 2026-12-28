@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  check:
+    name: Build & Test (Windows x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Cargo checks and unit tests
+        run: |
+          cargo test --target x86_64-pc-windows-msvc
+          cargo test --lib --features uiaccess --target x86_64-pc-windows-msvc
+          cargo check --all-targets --target x86_64-pc-windows-msvc
+          cargo check --all-targets --features uiaccess --target x86_64-pc-windows-msvc
+
+      - name: Validate PowerShell scripts syntax
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          foreach ($script in Get-ChildItem -Path 'scripts' -Filter '*.ps1') {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$($script.Name): $($_.Message)" }
+              exit 1
+            }
+            Write-Host "AST OK: $($script.Name)"
+          }
