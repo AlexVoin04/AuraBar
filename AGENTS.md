@@ -43,15 +43,19 @@
   2. Целевой fallback-клик для иконок из `supplemental_uia_icons` или иконок хоста с `callback_message == 0` (`SecurityHealthSystray.exe`).
 - Запрещено возвращать legacy primary UIA-движок, `PrintWindow`-захват или циклы `wait_sta_ms`.
 
-### Временный `SPI_SETWORKAREA` (`src/win32/failsafe.rs`, `src/taskbar/mod.rs`)
-- Применять **только** по allowlist `requires_temporary_work_area_for_tray_menu` (`QHSafeTray.exe` / `360 Total Security`) с восстановлением сжавшихся `IsZoomed`-окон (`should_restore_shrunk_maximized_window`).
-- Никогда не включать для обычных приложений вроде `OneDrive` — иначе Chromium / VS Code сжимаются до `1022px`.
+### Рабочая область (`rcWork`) и временный `SPI_SETWORKAREA` (`src/win32/failsafe.rs`, `src/taskbar/mod.rs`)
+- **Динамический `target_work_area`:** при `shyness.enabled == false` (и отсутствии `fullscreen_active`) `rcWork.bottom` на каждом мониторе резервируется выше панели (`bar_top_px - 4 DIP`) строго через `SPI_SETWORKAREA(..., fWinIni = 0)` с мягкой подгонкой `IsZoomed`-окон (сохраняя DWM-рамку `DWMWA_EXTENDED_FRAME_BOUNDS`) и дебаунсом ~180 мс при перетаскивании слайдера `bottom_margin_dip`.
+- При `shyness.enabled == true` или `fullscreen_active` целевой `rcWork` равен `rcMonitor` (причём на полноэкранных мониторах `SPI_SETWORKAREA` строго пропускается); завершение временного `rcWork` для `QHSafeTray.exe` восстанавливает актуальный `target_work_area`, а не хардкод `rcMonitor`.
+- Временный `SPI_SETWORKAREA` применять **только** по allowlist `requires_temporary_work_area_for_tray_menu` (`QHSafeTray.exe` / `360 Total Security`) с восстановлением сжавшихся `IsZoomed`-окон (`should_restore_shrunk_maximized_window`).
+- Никогда не включать временный `SPI_SETWORKAREA` для обычных приложений вроде `OneDrive` — иначе Chromium / VS Code сжимаются до `1022px`.
 
 ### Z-order, `ZBID_UIACCESS` и системные оверлеи (`src/shyness/occlusion.rs`, `src/taskbar/mod.rs`)
 - Никогда не опускать левый и центральный сегменты в `HWND_NOTOPMOST` ради меню трея.
 - Не вызывать `SetWindowPos` на `Shell_InputSwitchTopLevelWindow` (`Win+Space`): при перекрытии только правый сегмент уступает `HWND_NOTOPMOST`.
 - Для `Search` (`Win+S`) сохранён автоподъём `lift_shell_overlay_above_bar`.
 - Поддерживать self-healing `HWND_TOPMOST` для видимых сегментов и жёсткие инварианты `EdgeTriggerWindow` при входе в `Hidden` (триггер активен только в `Hidden`/`Peeking`, скрыт в `Visible`/`Showing`/`Hiding`).
+- **Полноэкранные игры (`fullscreen_active`):** при активной полноэкранной игре/приложении на мониторе (`SHQueryUserNotificationState` + геометрическая проверка foreground-окна, исключая обычные развёрнутые `IsZoomed` окна с `WS_CAPTION | WS_THICKFRAME`) всегда (даже при `shyness.enabled == false`, кроме открытых `Start`/`Search`/`TaskView`/`InputSwitcher`) немедленно скрывать (`SW_HIDE`) все `SegmentWindow` и `EdgeTriggerWindow` этого монитора.
+- На полноэкранном мониторе строго запрещены любые `SetWindowPos(..., HWND_TOPMOST)`, `SWP_SHOWWINDOW`, `self_heal_visible_segments_topmost`, `reassert_topmost_after_native_taskbar_event` и `SPI_SETWORKAREA` (включая `WM_DISPLAYCHANGE`); скрытый прокси `TrayIconHost` (`Shell_TrayWnd` + `TrayNotifyWnd`) обязан иметь `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`.
 - Coalescing окклюзии обязан учитывать `active_overlay_affected_by_events` (обходить debounce только когда события затрагивают активный или ожидаемый оверлей).
 
 ### `RefCell`, модальность, раскладка, настройки и тултипы
@@ -60,6 +64,7 @@
 - **Автозапуск и тихий релиз (`src/win32/autostart.rs`, `src/main.rs`):** автозапуск управляется в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AuraBar` без прав администратора (предпочтительно `C:\Program Files\AuraBar\aurabar.exe`); release-сборка работает без консольного окна (`windows_subsystem = "windows"`) и пишет логи в `%APPDATA%\AuraBar\aurabar.log` с ротацией `2 MiB` (для CLI-флагов подключается к родительской консоли через `AttachConsole`).
 - **Раскладка клавиатуры (`src/tray/layout_lang.rs`):** Fluent-меню по ЛКМ на `РУС`/`ENG`; переключение через `ITfInputProcessorProfileMgr::ActivateProfile` + `WM_INPUTLANGCHANGEREQUEST` строго **после** закрытия меню и возврата фокуса целевому окну (`capture_layout_target_hwnd_raw` до открытия меню); при выходе из `Hidden` выполнять синхронный `refresh_keyboard_layout` + `paint_now()` до `ShowWindow`.
 - **Тултипы (`src/tray/tooltip.rs`):** немедленное скрытие и сброс на `WM_RBUTTONDOWN` / `WM_LBUTTONDOWN`; строгий запрет показа/перемещения (`is_tooltip_blocked`) при открытом меню, сетке `^` или зажатой кнопке мыши.
+- **Скругление сегментов (`CornerClipMode`, `src/win32/dwm.rs`, `src/render/surface.rs`, `src/taskbar/segment.rs`):** на Windows 11 25H2 композитор DWM игнорирует `SetWindowRgn` как для `DWMWA_SYSTEMBACKDROP_TYPE`, так и для `ACCENT_ENABLE_ACRYLICBLURBEHIND`. Поэтому для всех сегментов внешняя рамка DWM отключена (`DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE`, 1.0 DIP рамку рисует Direct2D), для режимов с размытием (`DwmAcrylic`/`Mica`/`SwcaAcrylic`) используются строго нативные пресеты `DWMWCP_DONOTROUND`/`ROUNDSMALL`/`ROUND` (`0 / 4 / 8 DIP`, без `SetWindowRgn`), а для `Solid` — `CornerClipMode::LayeredSolid` (попиксельно-сглаженный `UpdateLayeredWindow` + `WS_EX_LAYERED` + `ID2D1DCRenderTarget` + RAII 32bpp DIB для плавного радиуса `0..=24 DIP` до капсулы с чистым переключением `WS_EX_LAYERED` без `SWP_SHOWWINDOW`).
 
 ---
 

@@ -37,8 +37,8 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -102,6 +102,9 @@ static REGISTER_SETTINGS_CLASS: Once = Once::new();
 pub struct PendingSettingsUpdate {
     pub config: AuraConfig,
     pub should_save: bool,
+    /// `true` while the user is actively dragging a slider thumb; `AppCoordinator` updates
+    /// AuraBar's visuals smoothly while debouncing `SPI_SETWORKAREA` and `IsZoomed` window resize.
+    pub is_slider_drag: bool,
 }
 
 thread_local! {
@@ -129,13 +132,19 @@ pub fn take_pending_settings_update() -> Option<PendingSettingsUpdate> {
     PENDING_SETTINGS_UPDATE.with(|slot| slot.borrow_mut().take())
 }
 
-fn enqueue_settings_update(coordinator_hwnd: HWND, config: AuraConfig, should_save: bool) {
+fn enqueue_settings_update(
+    coordinator_hwnd: HWND,
+    config: AuraConfig,
+    should_save: bool,
+    is_slider_drag: bool,
+) {
     PENDING_SETTINGS_UPDATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let merged_save = guard.as_ref().is_some_and(|prev| prev.should_save) || should_save;
         *guard = Some(PendingSettingsUpdate {
             config,
             should_save: merged_save,
+            is_slider_drag: is_slider_drag && !merged_save,
         });
     });
     if !coordinator_hwnd.is_invalid() {
@@ -475,6 +484,16 @@ fn create_dwrite_format(
         } else {
             DWRITE_WORD_WRAPPING_NO_WRAP
         });
+        if !wrap && align == DWRITE_TEXT_ALIGNMENT_LEADING {
+            if let Ok(ellipsis) = ctx.dwrite_factory.CreateEllipsisTrimmingSign(&fmt) {
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = fmt.SetTrimming(&trimming, &ellipsis);
+            }
+        }
     }
     Some(fmt)
 }
@@ -491,7 +510,11 @@ struct SliderDragState {
 
 enum DeferredUiAction {
     None,
-    EmitConfig { config: AuraConfig, should_save: bool },
+    EmitConfig {
+        config: AuraConfig,
+        should_save: bool,
+        is_slider_drag: bool,
+    },
     ToggleAutostart,
     OpenPath(PathBuf),
 }
@@ -1836,6 +1859,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 deferred = DeferredUiAction::EmitConfig {
                                     config: st.config.clone(),
                                     should_save: false,
+                                    is_slider_drag: true,
                                 };
                             }
                         }
@@ -1855,9 +1879,10 @@ unsafe extern "system" fn settings_wnd_proc(
             if let DeferredUiAction::EmitConfig {
                 config,
                 should_save,
+                is_slider_drag,
             } = deferred
             {
-                enqueue_settings_update(coordinator_hwnd, config, should_save);
+                enqueue_settings_update(coordinator_hwnd, config, should_save, is_slider_drag);
             }
             LRESULT(0)
         }
@@ -1911,6 +1936,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: true,
+                                        is_slider_drag: false,
                                     };
                                 }
                             }
@@ -1921,6 +1947,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: true,
+                                        is_slider_drag: false,
                                     };
                                 }
                             }
@@ -1931,6 +1958,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: true,
+                                        is_slider_drag: false,
                                     };
                                 }
                             }
@@ -1941,6 +1969,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: true,
+                                        is_slider_drag: false,
                                     };
                                 }
                             }
@@ -1958,6 +1987,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: true,
+                                        is_slider_drag: false,
                                     };
                                 }
                             }
@@ -1975,6 +2005,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: true,
+                                        is_slider_drag: false,
                                     };
                                 }
                             }
@@ -2017,6 +2048,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: false,
+                                        is_slider_drag: true,
                                     };
                                 }
                             }
@@ -2027,6 +2059,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     deferred = DeferredUiAction::EmitConfig {
                                         config: st.config.clone(),
                                         should_save: true,
+                                        is_slider_drag: false,
                                     };
                                 }
                             }
@@ -2067,6 +2100,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                         deferred = DeferredUiAction::EmitConfig {
                                             config: fresh,
                                             should_save: true,
+                                            is_slider_drag: false,
                                         };
                                     }
                                 }
@@ -2087,8 +2121,9 @@ unsafe extern "system" fn settings_wnd_proc(
                 DeferredUiAction::EmitConfig {
                     config,
                     should_save,
+                    is_slider_drag,
                 } => {
-                    enqueue_settings_update(coordinator_hwnd, config, should_save);
+                    enqueue_settings_update(coordinator_hwnd, config, should_save, is_slider_drag);
                 }
                 DeferredUiAction::ToggleAutostart => {
                     let current = get_autostart_status();
@@ -2114,7 +2149,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                     }
                     if let Some(cfg) = cfg_to_emit {
-                        enqueue_settings_update(coordinator_hwnd, cfg, true);
+                        enqueue_settings_update(coordinator_hwnd, cfg, true, false);
                     }
                 }
                 DeferredUiAction::OpenPath(path) => {
@@ -2143,7 +2178,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 let _ = ReleaseCapture();
             }
             if let Some((coord, cfg)) = final_emit {
-                enqueue_settings_update(coord, cfg, true);
+                enqueue_settings_update(coord, cfg, true, false);
             }
             LRESULT(0)
         }
@@ -2168,7 +2203,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
             }
             if let Some((coord, cfg)) = debounced_emit {
-                enqueue_settings_update(coord, cfg, true);
+                enqueue_settings_update(coord, cfg, true, false);
             }
             LRESULT(0)
         }
@@ -2205,7 +2240,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
             }
             if let Some((coord, cfg)) = flush_emit {
-                enqueue_settings_update(coord, cfg, true);
+                enqueue_settings_update(coord, cfg, true, false);
             }
             LRESULT(0)
         }
@@ -2500,7 +2535,7 @@ mod tests {
         assert!(apply_segment_select(&mut cfg, SettingId::PrimaryCombineMode, 2));
         assert_eq!(cfg.taskbar.primary_combine_mode, CombineMode::Always);
 
-        assert!(apply_segment_select(&mut cfg, SettingId::SecondaryMonitorFilter, 1));
+        assert!(apply_segment_select(&mut cfg, SettingId::MonitorWindowFilter, 1));
         assert_eq!(cfg.taskbar.secondary_monitor_filter, MonitorWindowFilter::AllMonitors);
 
         assert!(apply_slider_value(&mut cfg, SettingId::JumpListMaxItems, 20.0));
@@ -2747,5 +2782,211 @@ mod tests {
         drop(guard);
         assert!(!is_settings_window_open());
         assert_eq!(ACTIVE_SETTINGS_HWND.with(Cell::get), 0);
+    }
+
+    #[test]
+    fn corner_radius_control_adapts_to_backdrop_and_preserves_solid_radius() {
+        let mut cfg = AuraConfig::default();
+        let sys = sample_sys();
+
+        // 1. Solid mode -> Slider 0..=24, and setting 20.0 works.
+        cfg.appearance.backdrop = BackdropMode::Solid;
+        assert!(apply_slider_value(&mut cfg, SettingId::CornerRadiusDip, 20.0));
+        assert_eq!(cfg.appearance.corner_radius_dip, 20.0);
+
+        let solid_items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, false);
+        let solid_corner = solid_items.iter().find_map(|it| match it {
+            ContentItem::SettingCard {
+                id: SettingId::CornerRadiusDip,
+                control,
+                ..
+            } => Some(control.clone()),
+            _ => None,
+        });
+        assert!(matches!(
+            solid_corner,
+            Some(ControlKind::Slider {
+                value,
+                min,
+                max,
+                step,
+                ..
+            }) if (value - 20.0).abs() < 1e-4
+                && min == 0.0
+                && max == 24.0
+                && step == 1.0
+        ));
+
+        // 2. Switching Solid -> DwmAcrylic preserves corner_radius_dip = 20.0 and switches to
+        //    Segmented ["0 px", "4 px", "8 px"] with index 2 ("8 px") selected.
+        assert!(apply_segment_select(&mut cfg, SettingId::BackdropMode, 0));
+        assert_eq!(cfg.appearance.backdrop, BackdropMode::DwmAcrylic);
+        assert_eq!(cfg.appearance.corner_radius_dip, 20.0);
+
+        for backdrop in [
+            BackdropMode::DwmAcrylic,
+            BackdropMode::Mica,
+            BackdropMode::SwcaAcrylic,
+        ] {
+            cfg.appearance.backdrop = backdrop;
+            let blur_items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, false);
+            let blur_corner = blur_items.iter().find_map(|it| match it {
+                ContentItem::SettingCard {
+                    id: SettingId::CornerRadiusDip,
+                    control,
+                    ..
+                } => Some(control.clone()),
+                _ => None,
+            });
+            assert_eq!(
+                blur_corner,
+                Some(ControlKind::Segmented {
+                    options: &["0 px", "4 px", "8 px"],
+                    selected: 2,
+                })
+            );
+        }
+
+        // 3. Explicit click on "4 px" updates corner_radius_dip to 4.0.
+        assert!(apply_segment_select(&mut cfg, SettingId::CornerRadiusDip, 1));
+        assert_eq!(cfg.appearance.corner_radius_dip, 4.0);
+
+        // 4. Layout preserves >= 12 DIP gap between subtitle text_rect and every control.
+        let layout = compute_settings_layout(
+            SETTINGS_CLIENT_WIDTH_DIP,
+            SETTINGS_CLIENT_HEIGHT_DIP,
+            &solid_items,
+        );
+        for placed in &layout.placed_items {
+            let Some(ctrl) = &placed.control_layout else {
+                continue;
+            };
+            let ctrl_left = match ctrl {
+                ControlLayout::Toggle { track } => track.left,
+                ControlLayout::Segmented { frame, .. } => frame.left,
+                ControlLayout::Stepper { frame, .. } => frame.left,
+                ControlLayout::Slider { value_rect, .. } => value_rect.left,
+                ControlLayout::ColorPicker { hex_rect, .. } => hex_rect.left,
+                ControlLayout::ActionButton { button } => button.left,
+            };
+            assert!(
+                ctrl_left - placed.text_rect.right >= 12.0 - 1e-4,
+                "text_rect right ({}) too close to control left ({})",
+                placed.text_rect.right,
+                ctrl_left
+            );
+        }
+    }
+
+    #[test]
+    fn monitor_window_filter_control_mutates_config_validates_and_fits_layout() {
+        let mut cfg = AuraConfig::default();
+        let sys = sample_sys();
+        assert_eq!(
+            cfg.taskbar.secondary_monitor_filter,
+            MonitorWindowFilter::ThisMonitor
+        );
+
+        // Verify card copy, segmented options, hit-testing, and 16 DIP text-to-control gap.
+        let items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, false);
+        let lay = compute_settings_layout(
+            SETTINGS_CLIENT_WIDTH_DIP,
+            SETTINGS_CLIENT_HEIGHT_DIP,
+            &items,
+        );
+
+        let placed = lay
+            .placed_items
+            .iter()
+            .find(|p| {
+                matches!(
+                    items.get(p.index),
+                    Some(ContentItem::SettingCard {
+                        id: SettingId::MonitorWindowFilter,
+                        ..
+                    })
+                )
+            })
+            .expect("MonitorWindowFilter card must exist in Taskbar section");
+
+        match items.get(placed.index) {
+            Some(ContentItem::SettingCard {
+                title,
+                subtitle,
+                enabled,
+                control: ControlKind::Segmented { options, selected },
+                ..
+            }) => {
+                assert_eq!(title, "Окна на мониторах");
+                assert_eq!(
+                    subtitle.as_deref(),
+                    Some("Показывать на каждом экране только его окна или все")
+                );
+                assert!(*enabled);
+                assert_eq!(*options, &["На этом", "На всех"]);
+                assert_eq!(*selected, 0);
+            }
+            other => panic!("unexpected MonitorWindowFilter item: {other:?}"),
+        }
+
+        let scroll = clamp_scroll_offset(
+            (placed.rect.top - 16.0).max(0.0),
+            lay.content_height_dip,
+            lay.viewport_height_dip(),
+        );
+        let dy = lay.viewport_rect.top - scroll;
+
+        match &placed.control_layout {
+            Some(ControlLayout::Segmented { frame, segments }) => {
+                assert_eq!(segments.len(), 2);
+                assert!(
+                    frame.left - placed.text_rect.right >= layout::CARD_TEXT_CONTROL_GAP_DIP - 1e-4,
+                    "expected >= 16 DIP gap between subtitle and segmented control"
+                );
+                assert!(
+                    segments[0].width() >= 72.0 && segments[1].width() >= 72.0,
+                    "each segmented option must comfortably fit compact Russian labels without clipping"
+                );
+                for idx in 0..2 {
+                    let s = segments[idx].offset_y(dy);
+                    assert_eq!(
+                        lay.hit_test(
+                            &items,
+                            scroll,
+                            (s.left + s.right) * 0.5,
+                            (s.top + s.bottom) * 0.5,
+                        ),
+                        Some(HitTarget::SegmentOption {
+                            id: SettingId::MonitorWindowFilter,
+                            index: idx,
+                        })
+                    );
+                }
+            }
+            other => panic!("expected Segmented control layout, got {other:?}"),
+        }
+
+        // Toggle ThisMonitor -> AllMonitors -> ThisMonitor and verify validation + TOML roundtrip.
+        assert!(apply_segment_select(&mut cfg, SettingId::MonitorWindowFilter, 1));
+        assert_eq!(
+            cfg.taskbar.secondary_monitor_filter,
+            MonitorWindowFilter::AllMonitors
+        );
+        let mut validated = cfg.clone();
+        validated.validate();
+        assert_eq!(cfg, validated);
+
+        // Selecting already-active option returns false (no-op).
+        assert!(!apply_segment_select(&mut cfg, SettingId::MonitorWindowFilter, 1));
+
+        // Switch back to ThisMonitor.
+        assert!(apply_segment_select(&mut cfg, SettingId::MonitorWindowFilter, 0));
+        assert_eq!(
+            cfg.taskbar.secondary_monitor_filter,
+            MonitorWindowFilter::ThisMonitor
+        );
+        let mut validated_back = cfg.clone();
+        validated_back.validate();
+        assert_eq!(cfg, validated_back);
     }
 }

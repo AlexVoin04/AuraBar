@@ -45,7 +45,13 @@ impl AuraConfig {
         self.taskbar.segment_gap_dip = self.taskbar.segment_gap_dip.clamp(0.0, 64.0);
         self.taskbar.jump_list_max_items = self.taskbar.jump_list_max_items.clamp(0, 30);
 
+        if !self.appearance.tint_opacity.is_finite() {
+            self.appearance.tint_opacity = 0.72;
+        }
         self.appearance.tint_opacity = self.appearance.tint_opacity.clamp(0.0, 1.0);
+        if !self.appearance.corner_radius_dip.is_finite() {
+            self.appearance.corner_radius_dip = 10.0;
+        }
         self.appearance.corner_radius_dip = self.appearance.corner_radius_dip.clamp(0.0, 24.0);
 
         self.shyness.show_delay_ms = self.shyness.show_delay_ms.clamp(0, 2000);
@@ -275,11 +281,15 @@ pub enum CombineMode {
     Always,
 }
 
+/// Controls which open windows are displayed on each monitor's taskbar (applies symmetrically to
+/// both the primary and secondary monitors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MonitorWindowFilter {
+    /// Show only windows located on that specific monitor (default).
     #[default]
     ThisMonitor,
+    /// Show all open system windows on every monitor's taskbar.
     AllMonitors,
 }
 
@@ -295,6 +305,9 @@ pub struct TaskbarConfig {
     pub primary_show_labels: bool,
     pub secondary_combine_mode: CombineMode,
     pub secondary_show_labels: bool,
+    /// Symmetric multi-monitor window filter applied to **all** monitors (primary and secondary).
+    /// Kept under the `secondary_monitor_filter` key for full `config.toml` backward compatibility.
+    #[serde(alias = "monitor_window_filter")]
     pub secondary_monitor_filter: MonitorWindowFilter,
     pub pinned_apps: Vec<String>,
     pub custom_start_icon: Option<String>,
@@ -321,7 +334,7 @@ impl Default for TaskbarConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BackdropMode {
     #[default]
@@ -518,7 +531,7 @@ impl Default for StartMenuConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ColorRgba {
     pub r: u8,
     pub g: u8,
@@ -900,5 +913,49 @@ right_column_items = ["user_profile", "downloads"]
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secondary_monitor_filter_backward_compat_and_roundtrip() {
+        // Default must remain ThisMonitor.
+        let default_cfg = AuraConfig::default();
+        assert_eq!(
+            default_cfg.taskbar.secondary_monitor_filter,
+            MonitorWindowFilter::ThisMonitor
+        );
+
+        let this_mon =
+            AuraConfig::load_from_str("[taskbar]\nsecondary_monitor_filter = \"this_monitor\"\n")
+                .expect("parse secondary_monitor_filter = this_monitor");
+        assert_eq!(
+            this_mon.taskbar.secondary_monitor_filter,
+            MonitorWindowFilter::ThisMonitor
+        );
+
+        let all_mon =
+            AuraConfig::load_from_str("[taskbar]\nsecondary_monitor_filter = \"all_monitors\"\n")
+                .expect("parse secondary_monitor_filter = all_monitors");
+        assert_eq!(
+            all_mon.taskbar.secondary_monitor_filter,
+            MonitorWindowFilter::AllMonitors
+        );
+
+        // Alias `monitor_window_filter` is also accepted cleanly.
+        let alias_all =
+            AuraConfig::load_from_str("[taskbar]\nmonitor_window_filter = \"all_monitors\"\n")
+                .expect("parse monitor_window_filter alias");
+        assert_eq!(
+            alias_all.taskbar.secondary_monitor_filter,
+            MonitorWindowFilter::AllMonitors
+        );
+
+        // Serializes under backward-compatible `secondary_monitor_filter` key and round-trips.
+        let serialized = toml::to_string_pretty(&all_mon).expect("serialize all_monitors config");
+        assert!(serialized.contains("secondary_monitor_filter = \"all_monitors\""));
+        let reparsed = AuraConfig::load_from_str(&serialized).expect("reparse all_monitors config");
+        assert_eq!(
+            reparsed.taskbar.secondary_monitor_filter,
+            MonitorWindowFilter::AllMonitors
+        );
     }
 }

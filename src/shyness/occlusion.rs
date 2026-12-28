@@ -10,13 +10,18 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUERY_USER_NOTIFICATION_STATE, QUNS_ACCEPTS_NOTIFICATIONS,
+    QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, FindWindowExW, GetAncestor, GetDesktopWindow,
     GetForegroundWindow, GetLayeredWindowAttributes, GetShellWindow, GetWindowLongPtrW,
     GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, GA_ROOTOWNER, GWL_EXSTYLE,
     GWL_STYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    SWP_NOZORDER, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 
 use crate::win32::monitor::RectPx;
@@ -189,11 +194,76 @@ pub struct ShellOverlayWindowInfo {
     pub rect: RectPx,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UserNotificationState {
+    #[default]
+    Unknown,
+    NotPresent,
+    Busy,
+    RunningD3dFullScreen,
+    PresentationMode,
+    AcceptsNotifications,
+    QuietTime,
+    App,
+}
+
+impl From<QUERY_USER_NOTIFICATION_STATE> for UserNotificationState {
+    fn from(value: QUERY_USER_NOTIFICATION_STATE) -> Self {
+        if value == QUNS_NOT_PRESENT {
+            Self::NotPresent
+        } else if value == QUNS_BUSY {
+            Self::Busy
+        } else if value == QUNS_RUNNING_D3D_FULL_SCREEN {
+            Self::RunningD3dFullScreen
+        } else if value == QUNS_PRESENTATION_MODE {
+            Self::PresentationMode
+        } else if value == QUNS_ACCEPTS_NOTIFICATIONS {
+            Self::AcceptsNotifications
+        } else if value == QUNS_QUIET_TIME {
+            Self::QuietTime
+        } else if value == QUNS_APP {
+            Self::App
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// Event-driven snapshot describing an active fullscreen game/application covering a monitor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullscreenMonitorInfo {
+    pub hmonitor_raw: isize,
+    pub hwnd_raw: isize,
+    pub class_name: String,
+    pub process_name: String,
+    pub quns_state: UserNotificationState,
+    pub style: u32,
+    pub is_zoomed: bool,
+    pub rect: RectPx,
+}
+
+/// Pure input describing the current foreground window for fullscreen classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullscreenWindowCandidate<'a> {
+    pub is_visible: bool,
+    pub is_cloaked: bool,
+    pub is_iconic: bool,
+    pub is_our_process: bool,
+    pub class_name: &'a str,
+    pub exe_path: Option<&'a str>,
+    pub rect: RectPx,
+    pub monitor_bounds: RectPx,
+    pub style: u32,
+    pub is_zoomed: bool,
+    pub quns_state: UserNotificationState,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcclusionEvaluation {
     pub active_overlay: ActiveShellOverlay,
     pub overlay_info: Option<ShellOverlayWindowInfo>,
     pub per_monitor: Vec<Option<OccludingWindowInfo>>,
+    pub fullscreen_monitors: Vec<Option<FullscreenMonitorInfo>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -558,6 +628,213 @@ pub fn does_window_occlude_monitor(
     win_rect.intersects(&target.taskbar_zone)
 }
 
+/// Returns `true` when `class_name` or `exe_path` belongs to AuraBar, the Windows desktop
+/// (`Progman`/`WorkerW`), native taskbars, or a Windows shell overlay (`Start`/`Search`/
+/// `TaskView`/`QuickSettings`/`NotificationCenter`/`InputSwitcher`) that must NEVER be
+/// classified as a fullscreen game/application.
+pub fn is_excluded_fullscreen_window(class_name: &str, exe_path: Option<&str>) -> bool {
+    let trimmed = class_name.trim();
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AuraBar"))
+    {
+        return true;
+    }
+    if matches!(
+        trimmed,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "NotifyIconOverflowWindow"
+            | "EdgeUiInputTopWndClass"
+            | "EdgeUiInputWndClass"
+            | "ApplicationManager_DesktopShellWindow"
+            | "ForegroundStaging"
+            | "Shell_Dim"
+            | "SearchHost"
+            | "MultitaskingViewFrame"
+            | "XamlExplorerHostIslandWindow"
+            | "ControlCenterWindow"
+            | "DV2ControlHost"
+            | "ImmersiveLauncher"
+    ) {
+        return true;
+    }
+    if is_input_switcher_class(trimmed) || is_shell_overlay_host_exe(exe_path) {
+        return true;
+    }
+    if trimmed == "Windows.UI.Core.CoreWindow" && is_explorer_exe(exe_path) {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when an active shell overlay (`Start`, `Search`, `TaskView`, `InputSwitcher`)
+/// on `hmonitor_raw` temporarily overrides fullscreen suppression so the user can interact with
+/// the taskbar / shell overlay cleanly.
+pub fn does_overlay_bypass_fullscreen(overlay: ActiveShellOverlay, hmonitor_raw: isize) -> bool {
+    match overlay {
+        ActiveShellOverlay::Start { .. }
+        | ActiveShellOverlay::Search { .. }
+        | ActiveShellOverlay::TaskView
+        | ActiveShellOverlay::InputSwitcher { .. } => overlay.applies_to_monitor(hmonitor_raw),
+        ActiveShellOverlay::None
+        | ActiveShellOverlay::QuickSettings { .. }
+        | ActiveShellOverlay::NotificationCenter { .. } => false,
+    }
+}
+
+/// Pure classifier deciding whether a foreground window is an active fullscreen game/application
+/// rather than a normal maximized window (Chrome / VS Code / Explorer with `IsZoomed == true` and
+/// `WS_CAPTION | WS_THICKFRAME`).
+pub fn is_fullscreen_window_candidate(cand: &FullscreenWindowCandidate<'_>) -> bool {
+    if !cand.is_visible
+        || cand.is_cloaked
+        || cand.is_iconic
+        || cand.is_our_process
+        || is_excluded_fullscreen_window(cand.class_name, cand.exe_path)
+    {
+        return false;
+    }
+
+    if cand.quns_state == UserNotificationState::RunningD3dFullScreen {
+        return true;
+    }
+
+    let covers_monitor = cand.monitor_bounds.width() > 0
+        && cand.monitor_bounds.height() > 0
+        && cand.rect.width() > 0
+        && cand.rect.height() > 0
+        && cand.rect.left <= cand.monitor_bounds.left
+        && cand.rect.top <= cand.monitor_bounds.top
+        && cand.rect.right >= cand.monitor_bounds.right
+        && cand.rect.bottom >= cand.monitor_bounds.bottom;
+    if !covers_monitor {
+        return false;
+    }
+
+    // WS_CAPTION = WS_BORDER | WS_DLGFRAME (0x00C0_0000); checking full equality ensures a
+    // borderless WS_POPUP | WS_BORDER game window is NOT mistaken for having a titlebar.
+    let has_caption = (cand.style & WS_CAPTION.0) == WS_CAPTION.0;
+    let has_thickframe = (cand.style & WS_THICKFRAME.0) != 0;
+    let has_popup = (cand.style & WS_POPUP.0) != 0;
+    let is_normal_maximized = cand.is_zoomed && has_caption && has_thickframe;
+
+    let borderless_or_no_frame = !cand.is_zoomed && (!has_caption || !has_thickframe);
+    let popup_without_caption = has_popup && !has_caption;
+    let quns_busy_fullscreen =
+        cand.quns_state == UserNotificationState::Busy && !is_normal_maximized;
+
+    borderless_or_no_frame || popup_without_caption || quns_busy_fullscreen
+}
+
+/// Queries Windows Shell's `SHQueryUserNotificationState()` without polling.
+pub fn query_user_notification_state() -> UserNotificationState {
+    match unsafe { SHQueryUserNotificationState() } {
+        Ok(state) => UserNotificationState::from(state),
+        Err(_) => UserNotificationState::Unknown,
+    }
+}
+
+/// Event-driven detector inspecting the current foreground window and
+/// `SHQueryUserNotificationState()` (zero `EnumWindows`, zero polling).
+/// Returns `Some(FullscreenMonitorInfo)` when the foreground monitor is running an active
+/// fullscreen game/application.
+pub fn detect_foreground_fullscreen_monitor() -> Option<FullscreenMonitorInfo> {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() {
+        return None;
+    }
+    let shell_hwnd = unsafe { GetShellWindow() };
+    let desktop_hwnd = unsafe { GetDesktopWindow() };
+    if fg == shell_hwnd || fg == desktop_hwnd {
+        return None;
+    }
+    let is_visible = unsafe { IsWindowVisible(fg).as_bool() };
+    let is_iconic = unsafe { IsIconic(fg).as_bool() };
+    if !is_visible || is_iconic {
+        return None;
+    }
+    let pid = window_process_id(fg);
+    let our_pid = unsafe { GetCurrentProcessId() };
+    let is_our_process = pid == 0 || pid == our_pid;
+    if is_our_process {
+        return None;
+    }
+    let is_cloaked = is_window_cloaked(fg);
+    if is_cloaked {
+        return None;
+    }
+
+    let class_name = window_class_name(fg);
+    let exe_path = process_image_path(pid);
+    if is_excluded_fullscreen_window(&class_name, exe_path.as_deref()) {
+        return None;
+    }
+
+    let hmon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_invalid() {
+        return None;
+    }
+    let (monitor_bounds, _) = unsafe { monitor_bounds_and_work(hmon)? };
+    let quns_state = query_user_notification_state();
+
+    let mut raw_rect = RECT::default();
+    let rect = if unsafe { GetWindowRect(fg, &mut raw_rect).is_ok() } {
+        RectPx::from(raw_rect)
+    } else if quns_state == UserNotificationState::RunningD3dFullScreen {
+        monitor_bounds
+    } else {
+        return None;
+    };
+
+    let style = unsafe { GetWindowLongPtrW(fg, GWL_STYLE) } as u32;
+    let is_zoomed = unsafe { IsZoomed(fg).as_bool() };
+
+    let cand = FullscreenWindowCandidate {
+        is_visible,
+        is_cloaked,
+        is_iconic,
+        is_our_process,
+        class_name: &class_name,
+        exe_path: exe_path.as_deref(),
+        rect,
+        monitor_bounds,
+        style,
+        is_zoomed,
+        quns_state,
+    };
+    if !is_fullscreen_window_candidate(&cand) {
+        return None;
+    }
+
+    let process_name = exe_file_name(exe_path.as_deref())
+        .unwrap_or("")
+        .to_string();
+    Some(FullscreenMonitorInfo {
+        hmonitor_raw: hmon.0 as isize,
+        hwnd_raw: fg.0 as isize,
+        class_name,
+        process_name,
+        quns_state,
+        style,
+        is_zoomed,
+        rect,
+    })
+}
+
+/// Returns `true` when `hmonitor` currently has an active fullscreen game/application in the
+/// foreground (lightweight O(1) foreground + `SHQueryUserNotificationState` probe).
+pub fn is_monitor_fullscreen_now(hmonitor: HMONITOR) -> bool {
+    if hmonitor.is_invalid() {
+        return false;
+    }
+    detect_foreground_fullscreen_monitor()
+        .is_some_and(|fs| fs.hmonitor_raw == hmonitor.0 as isize)
+}
+
 /// Pure evaluator resolving active shell overlay (`TaskView` / `Start` / `Search`) and
 /// per-monitor occlusion over a window snapshot.
 pub fn resolve_monitors_occlusion(
@@ -580,6 +857,7 @@ pub fn resolve_monitors_occlusion_with_launcher(
             active_overlay: ActiveShellOverlay::None,
             overlay_info: None,
             per_monitor: Vec::new(),
+            fullscreen_monitors: Vec::new(),
         };
     }
 
@@ -627,6 +905,7 @@ pub fn resolve_monitors_occlusion_with_launcher(
                     rect: win.rect,
                 }),
                 per_monitor: vec![None; targets.len()],
+                fullscreen_monitors: vec![None; targets.len()],
             };
         }
     }
@@ -908,6 +1187,7 @@ pub fn resolve_monitors_occlusion_with_launcher(
         active_overlay,
         overlay_info,
         per_monitor,
+        fullscreen_monitors: vec![None; targets.len()],
     }
 }
 
@@ -2068,6 +2348,7 @@ pub fn evaluate_monitors_occlusion_with_hints_and_pending(
             active_overlay: ActiveShellOverlay::None,
             overlay_info: None,
             per_monitor: Vec::new(),
+            fullscreen_monitors: Vec::new(),
         };
     }
 
@@ -2223,9 +2504,19 @@ pub fn evaluate_monitors_occlusion_with_hints_and_pending(
         (chosen_overlay, chosen_info)
     };
 
+    let detected_fs = detect_foreground_fullscreen_monitor();
+    let mut fullscreen_monitors: Vec<Option<FullscreenMonitorInfo>> = vec![None; targets.len()];
+
     for (idx, target) in targets.iter().enumerate() {
         if active_overlay.applies_to_monitor(target.hmonitor_raw) {
             ctx.occluded[idx] = None;
+        }
+        if let Some(ref fs) = detected_fs {
+            if fs.hmonitor_raw == target.hmonitor_raw
+                && !does_overlay_bypass_fullscreen(active_overlay, target.hmonitor_raw)
+            {
+                fullscreen_monitors[idx] = Some(fs.clone());
+            }
         }
     }
 
@@ -2233,6 +2524,7 @@ pub fn evaluate_monitors_occlusion_with_hints_and_pending(
         active_overlay,
         overlay_info,
         per_monitor: ctx.occluded,
+        fullscreen_monitors,
     }
 }
 
@@ -3698,5 +3990,188 @@ mod tests {
             lift_shell_overlay_above_bar(HWND::default(), primary, bar_top_px, LIFTED_OVERLAY_GAP_PX),
             LiftOverlayOutcome::AlreadyClear
         );
+    }
+
+    #[test]
+    fn fullscreen_classifier_distinguishes_games_from_maximized_chrome_and_vscode() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_BORDER, WS_VISIBLE};
+
+        let primary = RectPx::new(0, 0, 1920, 1080);
+        let left_mon = RectPx::new(-1920, 0, 0, 1080);
+
+        let base = FullscreenWindowCandidate {
+            is_visible: true,
+            is_cloaked: false,
+            is_iconic: false,
+            is_our_process: false,
+            class_name: "Chrome_WidgetWin_1",
+            exe_path: Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            rect: RectPx::new(-8, -8, 1928, 1088),
+            monitor_bounds: primary,
+            style: WS_VISIBLE.0 | WS_CAPTION.0 | WS_THICKFRAME.0,
+            is_zoomed: true,
+            quns_state: UserNotificationState::AcceptsNotifications,
+        };
+
+        // Maximized Chrome and VS Code (IsZoomed + WS_CAPTION | WS_THICKFRAME) are NEVER fullscreen games.
+        assert!(!is_fullscreen_window_candidate(&base));
+        assert!(!is_fullscreen_window_candidate(&FullscreenWindowCandidate {
+            quns_state: UserNotificationState::Busy,
+            ..base
+        }));
+        assert!(!is_fullscreen_window_candidate(&FullscreenWindowCandidate {
+            exe_path: Some(r"C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe"),
+            ..base
+        }));
+
+        // Manually resized normal window with WS_CAPTION | WS_THICKFRAME covering monitor is NOT fullscreen.
+        assert!(!is_fullscreen_window_candidate(&FullscreenWindowCandidate {
+            is_zoomed: false,
+            rect: primary,
+            ..base
+        }));
+
+        // Borderless fullscreen game (WS_POPUP, no WS_CAPTION, !IsZoomed) -> true.
+        assert!(is_fullscreen_window_candidate(&FullscreenWindowCandidate {
+            class_name: "UnrealWindow",
+            exe_path: Some(r"D:\Games\Game.exe"),
+            rect: primary,
+            style: WS_VISIBLE.0 | WS_POPUP.0,
+            is_zoomed: false,
+            ..base
+        }));
+
+        // Borderless WS_POPUP | WS_BORDER game (WS_BORDER is a sub-bit of WS_CAPTION, not a full caption) -> true.
+        assert!(is_fullscreen_window_candidate(&FullscreenWindowCandidate {
+            class_name: "UnityWndClass",
+            exe_path: Some(r"D:\Games\UnityGame.exe"),
+            rect: primary,
+            style: WS_VISIBLE.0 | WS_POPUP.0 | WS_BORDER.0,
+            is_zoomed: false,
+            ..base
+        }));
+
+        // Popup fullscreen game even when IsZoomed == true -> true.
+        assert!(is_fullscreen_window_candidate(&FullscreenWindowCandidate {
+            class_name: "SDL_app",
+            exe_path: Some(r"D:\Games\SdlGame.exe"),
+            rect: primary,
+            style: WS_VISIBLE.0 | WS_POPUP.0,
+            is_zoomed: true,
+            ..base
+        }));
+
+        // Non-zoomed frameless window (missing WS_THICKFRAME) covering monitor -> true.
+        assert!(is_fullscreen_window_candidate(&FullscreenWindowCandidate {
+            class_name: "GameWindow",
+            exe_path: Some(r"D:\Games\Dx12Game.exe"),
+            rect: primary,
+            style: WS_VISIBLE.0 | WS_CAPTION.0,
+            is_zoomed: false,
+            ..base
+        }));
+
+        // Exclusive D3D fullscreen (QUNS_RUNNING_D3D_FULL_SCREEN) -> true even with standard styles.
+        assert!(is_fullscreen_window_candidate(&FullscreenWindowCandidate {
+            class_name: "Direct3DWindow",
+            exe_path: Some(r"D:\Games\Dx9Game.exe"),
+            rect: primary,
+            style: WS_VISIBLE.0 | WS_CAPTION.0 | WS_THICKFRAME.0,
+            is_zoomed: true,
+            quns_state: UserNotificationState::RunningD3dFullScreen,
+            ..base
+        }));
+
+        // Negative-origin secondary monitor borderless game -> true.
+        assert!(is_fullscreen_window_candidate(&FullscreenWindowCandidate {
+            class_name: "UnrealWindow",
+            exe_path: Some(r"D:\Games\Game.exe"),
+            rect: left_mon,
+            monitor_bounds: left_mon,
+            style: WS_VISIBLE.0 | WS_POPUP.0,
+            is_zoomed: false,
+            ..base
+        }));
+
+        // Desktop, AuraBar windows, shell overlays, and hidden/cloaked/iconic windows are always excluded.
+        for (cls, exe) in [
+            ("Progman", Some(r"C:\Windows\explorer.exe")),
+            ("WorkerW", Some(r"C:\Windows\explorer.exe")),
+            ("AuraBarSegmentWindow", Some(r"C:\Program Files\AuraBar\aurabar.exe")),
+            ("Windows.UI.Core.CoreWindow", Some(r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost\StartMenuExperienceHost.exe")),
+            ("Windows.UI.Core.CoreWindow", Some(r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS\SearchHost.exe")),
+            ("MultitaskingViewFrame", Some(r"C:\Windows\explorer.exe")),
+            ("Shell_InputSwitchTopLevelWindow", Some(r"C:\Windows\explorer.exe")),
+        ] {
+            assert!(
+                !is_fullscreen_window_candidate(&FullscreenWindowCandidate {
+                    class_name: cls,
+                    exe_path: exe,
+                    rect: primary,
+                    style: WS_VISIBLE.0 | WS_POPUP.0,
+                    is_zoomed: false,
+                    quns_state: UserNotificationState::RunningD3dFullScreen,
+                    ..base
+                }),
+                "expected excluded class {cls} ({exe:?}) to never trigger fullscreen suppression"
+            );
+        }
+
+        assert!(!is_fullscreen_window_candidate(&FullscreenWindowCandidate {
+            class_name: "UnrealWindow",
+            exe_path: Some(r"D:\Games\Game.exe"),
+            rect: primary,
+            style: WS_VISIBLE.0 | WS_POPUP.0,
+            is_zoomed: false,
+            is_iconic: true,
+            quns_state: UserNotificationState::RunningD3dFullScreen,
+            ..base
+        }));
+        assert!(!is_fullscreen_window_candidate(&FullscreenWindowCandidate {
+            class_name: "UnrealWindow",
+            exe_path: Some(r"D:\Games\Game.exe"),
+            rect: primary,
+            style: WS_VISIBLE.0 | WS_POPUP.0,
+            is_zoomed: false,
+            is_cloaked: true,
+            quns_state: UserNotificationState::RunningD3dFullScreen,
+            ..base
+        }));
+    }
+
+    #[test]
+    fn overlay_bypass_fullscreen_rules() {
+        assert!(does_overlay_bypass_fullscreen(
+            ActiveShellOverlay::Start { hmonitor_raw: 1 },
+            1
+        ));
+        assert!(!does_overlay_bypass_fullscreen(
+            ActiveShellOverlay::Start { hmonitor_raw: 2 },
+            1
+        ));
+        assert!(does_overlay_bypass_fullscreen(
+            ActiveShellOverlay::Search { hmonitor_raw: 1 },
+            1
+        ));
+        assert!(does_overlay_bypass_fullscreen(
+            ActiveShellOverlay::InputSwitcher { hmonitor_raw: 1 },
+            1
+        ));
+        assert!(does_overlay_bypass_fullscreen(
+            ActiveShellOverlay::TaskView,
+            1
+        ));
+        assert!(!does_overlay_bypass_fullscreen(
+            ActiveShellOverlay::None,
+            1
+        ));
+        assert!(!does_overlay_bypass_fullscreen(
+            ActiveShellOverlay::QuickSettings { hmonitor_raw: 1 },
+            1
+        ));
+        assert!(!does_overlay_bypass_fullscreen(
+            ActiveShellOverlay::NotificationCenter { hmonitor_raw: 1 },
+            1
+        ));
     }
 }

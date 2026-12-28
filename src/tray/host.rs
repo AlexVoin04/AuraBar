@@ -44,11 +44,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow, PeekMessageW,
     PostMessageW, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SendNotifyMessageW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TranslateMessage, CHANGEFILTERSTRUCT,
-    GWLP_USERDATA, HICON, HWND_TOPMOST, MSG, MSGFLT_ALLOW, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WM_APPCOMMAND, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_NCDESTROY, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GWLP_USERDATA, HICON, HWND_TOPMOST, MA_NOACTIVATE, MSG, MSGFLT_ALLOW, PM_REMOVE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WM_APPCOMMAND,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::render::icons::{hicon_to_bgra_premultiplied_scaled, IconImage};
@@ -1435,6 +1436,9 @@ unsafe extern "system" fn tray_notify_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -1575,6 +1579,9 @@ unsafe extern "system" fn host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
     let taskbar_created_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     if msg == WM_COPYDATA {
         if lparam.0 == 0 {
@@ -1731,6 +1738,16 @@ pub fn compute_proxy_and_tray_notify_rects(
     (proxy_rect, tray_notify_client_rect)
 }
 
+/// Required extended window styles for the hidden `Shell_TrayWnd` proxy and its hidden
+/// `TrayNotifyWnd` child: both carry `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` (and never
+/// `WS_VISIBLE`) so they can never intercept mouse clicks or steal focus from fullscreen games.
+pub fn proxy_window_ex_styles() -> (WINDOW_EX_STYLE, WINDOW_EX_STYLE) {
+    (
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+    )
+}
+
 /// Native `Shell_TrayWnd` proxy host owned on AuraBar's UI thread.
 pub struct TrayIconHost {
     proxy_hwnd: HWND,
@@ -1752,7 +1769,7 @@ impl TrayIconHost {
         ensure_proxy_class_registered();
         ensure_tray_notify_class_registered();
         let hinstance = unsafe { GetModuleHandleW(None)? };
-        let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        let (ex_style, tray_notify_ex_style) = proxy_window_ex_styles();
         let proxy_hwnd = unsafe {
             CreateWindowExW(
                 ex_style,
@@ -1775,7 +1792,7 @@ impl TrayIconHost {
         // and provides real taskbar notification-area bounds for system overlays (Win+Space).
         let tray_notify_child = unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                tray_notify_ex_style,
                 TRAY_NOTIFY_CLASS,
                 w!(""),
                 WS_CHILD,
@@ -3180,5 +3197,15 @@ mod tests {
             classify_host_window_message(0x0001, None, taskbar_created),
             HostMessageAction::DefWindowProc
         );
+    }
+
+    #[test]
+    fn proxy_and_tray_notify_ex_styles_include_transparent_and_noactivate() {
+        let (proxy_ex, child_ex) = proxy_window_ex_styles();
+        assert_ne!(proxy_ex.0 & WS_EX_TRANSPARENT.0, 0);
+        assert_ne!(proxy_ex.0 & WS_EX_NOACTIVATE.0, 0);
+        assert_ne!(proxy_ex.0 & WS_EX_TOOLWINDOW.0, 0);
+        assert_ne!(child_ex.0 & WS_EX_TRANSPARENT.0, 0);
+        assert_ne!(child_ex.0 & WS_EX_NOACTIVATE.0, 0);
     }
 }

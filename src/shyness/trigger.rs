@@ -21,10 +21,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, PostMessageW, RegisterClassExW,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
     GWLP_USERDATA, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MA_NOACTIVATE,
-    SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
+    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::win32::monitor::RectPx;
@@ -39,6 +40,12 @@ pub const TRIGGER_RECOVERY_COOLDOWN_MS: u64 = 80;
 
 const REQUIRED_TRIGGER_EX_STYLE: isize =
     (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_LAYERED.0) as isize;
+
+/// Pure guard deciding whether `EdgeTriggerWindow` may be activated/shown on a monitor.
+/// Always returns `false` while an active fullscreen game/application occupies that monitor.
+pub fn should_activate_trigger_window(requested_active: bool, fullscreen_suppressed: bool) -> bool {
+    requested_active && !fullscreen_suppressed
+}
 
 /// Pure helper enforcing `EdgeTriggerWindow` extended-style invariants:
 /// strips `WS_EX_TRANSPARENT` and guarantees `WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED`.
@@ -153,6 +160,7 @@ pub struct EdgeTriggerWindow {
     hmonitor_raw: isize,
     rect: RectPx,
     active: bool,
+    fullscreen_suppressed: bool,
 }
 
 impl EdgeTriggerWindow {
@@ -214,6 +222,7 @@ impl EdgeTriggerWindow {
             hmonitor_raw,
             rect,
             active: false,
+            fullscreen_suppressed: false,
         })
     }
 
@@ -277,9 +286,32 @@ impl EdgeTriggerWindow {
         let _ = UpdateWindow(self.hwnd);
     }
 
+    /// Suppresses or re-enables `EdgeTriggerWindow` for fullscreen games/applications on this
+    /// monitor. While `suppressed == true`, the trigger is strictly `SW_HIDE` and NO
+    /// `SetWindowPos(..., HWND_TOPMOST | SWP_SHOWWINDOW)` calls are ever issued on it.
+    pub fn set_fullscreen_suppressed(&mut self, suppressed: bool) {
+        self.fullscreen_suppressed = suppressed;
+        if suppressed {
+            self.active = false;
+            unsafe {
+                if !self.hwnd.is_invalid() && IsWindow(Some(self.hwnd)).as_bool() {
+                    reset_hover_and_cancel_tracking(self.hwnd, false);
+                    if IsWindowVisible(self.hwnd).as_bool() {
+                        let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    }
+                }
+            }
+            debug!(
+                hmonitor = self.hmonitor_raw,
+                "EdgeTriggerWindow suppressed (SW_HIDE) for fullscreen monitor"
+            );
+        }
+    }
+
     pub fn set_active(&mut self, active: bool) {
+        let effective = should_activate_trigger_window(active, self.fullscreen_suppressed);
         unsafe {
-            if active {
+            if effective {
                 // Always enforce invariants on entry to Hidden/active (even if already active)
                 // so a missed WM_MOUSELEAVE or Z-order/style drift can never stick the trigger.
                 self.active = true;
@@ -302,7 +334,7 @@ impl EdgeTriggerWindow {
     }
 
     pub fn rearm_for_hidden(&mut self) {
-        if self.active {
+        if self.active && !self.fullscreen_suppressed {
             unsafe {
                 self.enforce_hidden_invariants();
             }
@@ -317,7 +349,7 @@ impl EdgeTriggerWindow {
         if self.hwnd.is_invalid() || !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
             return;
         }
-        if is_hidden && self.active {
+        if is_hidden && self.active && !self.fullscreen_suppressed {
             unsafe {
                 reset_hover_and_cancel_tracking(self.hwnd, true);
             }
@@ -345,30 +377,38 @@ impl EdgeTriggerWindow {
             return;
         }
         self.rect = new_rect;
+        if self.fullscreen_suppressed {
+            return;
+        }
         unsafe {
-            let flags = if self.active {
-                SWP_SHOWWINDOW | SWP_NOACTIVATE
-            } else {
-                SWP_NOACTIVATE | SWP_HIDEWINDOW
-            };
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                self.rect.left,
-                self.rect.top,
-                self.rect.width().max(1),
-                self.rect.height().max(1),
-                flags,
-            );
             if self.active {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    self.rect.left,
+                    self.rect.top,
+                    self.rect.width().max(1),
+                    self.rect.height().max(1),
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                );
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
                 let _ = UpdateWindow(self.hwnd);
+            } else {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    self.rect.left,
+                    self.rect.top,
+                    self.rect.width().max(1),
+                    self.rect.height().max(1),
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+                );
             }
         }
     }
 
     pub fn assert_topmost_if_active(&self) {
-        if self.active {
+        if self.active && !self.fullscreen_suppressed {
             unsafe {
                 if self.hwnd.is_invalid() || !IsWindow(Some(self.hwnd)).as_bool() {
                     return;
@@ -414,6 +454,14 @@ unsafe extern "system" fn trigger_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONDOWN
+        | WM_LBUTTONUP
+        | WM_LBUTTONDBLCLK
+        | WM_RBUTTONDOWN
+        | WM_RBUTTONUP
+        | WM_RBUTTONDBLCLK
+        | WM_MBUTTONDOWN
+        | WM_MBUTTONUP => LRESULT(0),
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -600,5 +648,13 @@ mod tests {
             true,
             Some(500)
         ));
+    }
+
+    #[test]
+    fn trigger_activation_is_suppressed_while_fullscreen_active() {
+        assert!(!should_activate_trigger_window(true, true));
+        assert!(!should_activate_trigger_window(false, true));
+        assert!(should_activate_trigger_window(true, false));
+        assert!(!should_activate_trigger_window(false, false));
     }
 }

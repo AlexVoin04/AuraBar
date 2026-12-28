@@ -30,13 +30,13 @@ use crate::shyness::trigger::drain_trigger_events;
 use crate::taskbar::segment::drain_segment_events;
 use crate::taskbar::window_tracker::WindowTracker;
 use crate::taskbar::{
-    show_fluent_popup_menu, show_overflow_grid_popup, MenuCommandOutcome, OverflowGridAction,
-    PendingPopup, TaskbarManager, TIMER_CLOCK, TIMER_KEYBOARD_LAYOUT_POLL,
-    TIMER_LAYOUT_SWITCH_VERIFY, TIMER_OCCLUSION_DEBOUNCE, TIMER_OVERFLOW_DONOR_CLEANUP,
-    TIMER_OVERFLOW_MENU_GUARD, TIMER_OVERFLOW_RMB_STAGE, TIMER_OVERFLOW_VERIFY,
-    TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_PINNED_MENU_WATCHDOG, TIMER_SYSTEM_OVERLAY_SWITCH,
-    TIMER_TRAY_HOST_REBROADCAST, TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN, TIMER_TRAY_TOOLTIP,
-    TRAY_HOST_REBROADCAST_DELAY_MS, TRAY_HOST_SUPPLEMENTAL_SCAN_DELAY_MS,
+    config_affects_target_work_area, show_fluent_popup_menu, show_overflow_grid_popup,
+    MenuCommandOutcome, OverflowGridAction, PendingPopup, TaskbarManager, TIMER_CLOCK,
+    TIMER_KEYBOARD_LAYOUT_POLL, TIMER_LAYOUT_SWITCH_VERIFY, TIMER_OCCLUSION_DEBOUNCE,
+    TIMER_OVERFLOW_DONOR_CLEANUP, TIMER_OVERFLOW_MENU_GUARD, TIMER_OVERFLOW_RMB_STAGE,
+    TIMER_OVERFLOW_VERIFY, TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_PINNED_MENU_WATCHDOG,
+    TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_HOST_REBROADCAST, TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN,
+    TIMER_TRAY_TOOLTIP, TRAY_HOST_REBROADCAST_DELAY_MS, TRAY_HOST_SUPPLEMENTAL_SCAN_DELAY_MS,
 };
 use crate::tray::host::TrayClickKind;
 use crate::win32::app_visibility::AppVisibilityMonitor;
@@ -93,8 +93,10 @@ fn decide_win_event_occlusion_schedule(
 }
 const TIMER_WORK_AREA_REAPPLY: usize = 911;
 const TIMER_WORK_AREA_VERIFY: usize = 913;
+const TIMER_WORK_AREA_SETTINGS_DEBOUNCE: usize = 914;
 const WORK_AREA_REAPPLY_DEBOUNCE_MS: u32 = 250;
 const WORK_AREA_VERIFY_DELAY_MS: u32 = 250;
+const WORK_AREA_SETTINGS_DEBOUNCE_MS: u32 = 180;
 const TASKBAR_CREATED_WORK_AREA_DELAY_MS: u32 = 300;
 const SELF_CONFIG_SAVE_SUPPRESS_MS: u64 = 450;
 
@@ -144,6 +146,7 @@ struct CoordinatorState {
     last_self_config_save: Option<Instant>,
     work_area_reapply_armed: bool,
     work_area_verify_armed: bool,
+    work_area_settings_debounce_armed: bool,
     work_area_verify_reason: &'static str,
     popup_menu_open: bool,
 }
@@ -217,6 +220,7 @@ impl AppCoordinator {
             last_self_config_save: None,
             work_area_reapply_armed: false,
             work_area_verify_armed: arm_startup_work_area_verify,
+            work_area_settings_debounce_armed: false,
             work_area_verify_reason: "startup_verify",
             popup_menu_open: false,
         }));
@@ -294,6 +298,7 @@ impl Drop for AppCoordinator {
             let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN);
             let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_REAPPLY);
             let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_VERIFY);
+            let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_SETTINGS_DEBOUNCE);
             if IsWindow(Some(self.hwnd)).as_bool() {
                 let raw = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0)
                     as *mut RefCell<CoordinatorState>;
@@ -318,6 +323,12 @@ fn rebuild_for_display_or_power(hwnd: HWND, state: &mut CoordinatorState, rehide
             let _ = KillTimer(Some(hwnd), TIMER_WORK_AREA_VERIFY);
         }
         state.work_area_verify_armed = false;
+    }
+    if state.work_area_settings_debounce_armed {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_WORK_AREA_SETTINGS_DEBOUNCE);
+        }
+        state.work_area_settings_debounce_armed = false;
     }
     if rehide_native {
         rehide_native_taskbar_if_active();
@@ -344,7 +355,10 @@ fn rebuild_for_display_or_power(hwnd: HWND, state: &mut CoordinatorState, rehide
         .sync_windows(st.window_tracker.windows());
     st.taskbar_manager.evaluate_occlusions();
     st.taskbar_manager.handle_display_or_power_reset();
-    if rehide_native && is_work_area_release_active() {
+    if rehide_native
+        && is_work_area_release_active()
+        && any_monitor_work_area_needs_release()
+    {
         state.work_area_verify_reason = "display_or_power_verify";
         state.work_area_verify_armed = true;
         unsafe {
@@ -671,6 +685,13 @@ unsafe extern "system" fn coordinator_wnd_proc(
                                 if new_cfg != *state.taskbar_manager.config() {
                                     info!(path = %state.config_path.display(), "Hot-reloaded AuraBar config");
                                     external_cfg_for_ui = Some(new_cfg.clone());
+                                    if state.work_area_settings_debounce_armed {
+                                        let _ = KillTimer(
+                                            Some(hwnd),
+                                            TIMER_WORK_AREA_SETTINGS_DEBOUNCE,
+                                        );
+                                        state.work_area_settings_debounce_armed = false;
+                                    }
                                     let st = &mut *state;
                                     st.taskbar_manager
                                         .apply_config(new_cfg, st.window_tracker.windows());
@@ -744,8 +765,38 @@ unsafe extern "system" fn coordinator_wnd_proc(
                             state.last_self_config_save = Some(Instant::now());
                         }
                         let st = &mut *state;
-                        st.taskbar_manager
-                            .apply_config(update.config, st.window_tracker.windows());
+                        let work_area_changed = config_affects_target_work_area(
+                            st.taskbar_manager.config(),
+                            &update.config,
+                        );
+                        if update.is_slider_drag {
+                            st.taskbar_manager.apply_config_deferred_work_area(
+                                update.config,
+                                st.window_tracker.windows(),
+                            );
+                            if work_area_changed {
+                                let _ = SetTimer(
+                                    Some(hwnd),
+                                    TIMER_WORK_AREA_SETTINGS_DEBOUNCE,
+                                    WORK_AREA_SETTINGS_DEBOUNCE_MS,
+                                    None,
+                                );
+                                st.work_area_settings_debounce_armed = true;
+                            }
+                        } else {
+                            let had_pending_debounce = st.work_area_settings_debounce_armed;
+                            if had_pending_debounce {
+                                let _ =
+                                    KillTimer(Some(hwnd), TIMER_WORK_AREA_SETTINGS_DEBOUNCE);
+                                st.work_area_settings_debounce_armed = false;
+                            }
+                            st.taskbar_manager
+                                .apply_config(update.config, st.window_tracker.windows());
+                            if had_pending_debounce && !work_area_changed {
+                                st.taskbar_manager
+                                    .sync_target_work_areas("settings_slider_commit");
+                            }
+                        }
                         st.taskbar_manager.evaluate_occlusions();
                         st.last_sync_occlusion_eval = Some(Instant::now());
                     }
@@ -934,7 +985,8 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         let critical_or_active_overlay = delta.critical_overlay_event
                             || state
                                 .taskbar_manager
-                                .active_overlay_affected_by_events(&events, delta.foreground_changed);
+                                .active_overlay_affected_by_events(&events, delta.foreground_changed)
+                            || state.taskbar_manager.has_fullscreen_transition_pending();
                         let needs_post_verify = delta.minimize_changed
                             || delta.foreground_changed
                             || delta.cloak_changed
@@ -1004,6 +1056,10 @@ unsafe extern "system" fn coordinator_wnd_proc(
                             }
                         }
                     } else if delta.foreground_changed {
+                        if state.taskbar_manager.has_fullscreen_transition_pending() {
+                            state.taskbar_manager.evaluate_occlusions();
+                            state.last_sync_occlusion_eval = Some(Instant::now());
+                        }
                         state.taskbar_manager.on_foreground_changed();
                     }
                 }
@@ -1137,6 +1193,14 @@ unsafe extern "system" fn coordinator_wnd_proc(
                                 state.taskbar_manager.refresh_monitor_work_areas();
                                 state.taskbar_manager.evaluate_occlusions();
                             }
+                            None
+                        } else if timer_id == TIMER_WORK_AREA_SETTINGS_DEBOUNCE {
+                            let _ = KillTimer(Some(hwnd), TIMER_WORK_AREA_SETTINGS_DEBOUNCE);
+                            state.work_area_settings_debounce_armed = false;
+                            state
+                                .taskbar_manager
+                                .sync_target_work_areas("settings_slider_debounce");
+                            state.taskbar_manager.evaluate_occlusions();
                             None
                         } else if timer_id == TIMER_WORK_AREA_VERIFY {
                             let _ = KillTimer(Some(hwnd), TIMER_WORK_AREA_VERIFY);
