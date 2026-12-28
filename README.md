@@ -19,6 +19,18 @@
 
 ---
 
+## Установка на любой ПК (из GitHub Releases)
+
+Готовые сборки для **Windows 11 (x64)** публикуются на странице [GitHub Releases](https://github.com/AlexVoin04/AuraBar/releases) — Rust и исходники не требуются:
+
+- **`AuraBar-<версия>-windows-x64-setup.exe`** *(рекомендуется)* — установщик Inno Setup: устанавливает программу в `C:\Program Files\AuraBar`, автоматически создаёт локальный сертификат `CN=AuraBar Local UIAccess`, подписывает `aurabar.exe`, создаёт ярлыки в меню «Пуск» и при желании добавляет автозапуск. Обеспечивает полноценный режим **`UIAccess` (`ZBID_UIACCESS`)**, благодаря которому панель остаётся поверх «Представления задач» (`Win+Tab`). При удалении через «Установленные приложения» штатная панель Windows возвращается автоматически, а локальный сертификат удаляется.
+- **`AuraBar-<версия>-windows-x64-portable.zip`** — портативный архив без установки и прав администратора. Работает в стандартном слое **`ZBID_DESKTOP`** (`Win+Tab` перекрывает панель).
+- **`SHA256SUMS.txt`** — контрольные суммы SHA-256 для проверки целостности скачанных файлов (`Get-FileHash <файл> -Algorithm SHA256`).
+
+> **Предупреждение Windows Defender SmartScreen:** релизные сборки не подписаны платным коммерческим сертификатом, поэтому Windows может показать окно SmartScreen. Нажмите **«Подробнее»** → **«Выполнить в любом случае»**, предварительно при желании сверив хэш файла с `SHA256SUMS.txt`.
+
+---
+
 ## Сборка, CLI-флаги и запуск в режиме разработки
 
 Требуется Rust (`rust-version = 1.85+`) с тулчейном `x86_64-pc-windows-msvc` под Windows 11.
@@ -110,3 +122,18 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-uiaccess.ps1 -Uninsta
 - **Файл конфигурации:** `%APPDATA%\AuraBar\config.toml` (создаётся автоматически при первом запуске; поддерживается передача альтернативного пути через `--config <PATH>` и редактирование через «Настройки AuraBar» в меню ПКМ).
 - **Лог release-сборки:** `%APPDATA%\AuraBar\aurabar.log` (автоматическая ротация при превышении `2 MiB` в `aurabar.log.old`; открывается из раздела «Система» окна настроек).
 - **Hot-reload:** изменения в `config.toml` применяются на лету (через нативный Win32 `FindFirstChangeNotificationW` с debounce 150 мс) без перезапуска приложения.
+
+---
+
+## Как выпустить новый релиз (для мейнтейнера)
+
+Релиз собирается автоматически в GitHub Actions (`.github/workflows/release.yml`) при пуше тега `v*`:
+
+1. Обновите `version` в `Cargo.toml` (и при необходимости `CHANGELOG.md`) и закоммитьте изменения в `main`.
+2. Создайте аннотированный или легковесный тег и отправьте ветку с тегами:
+   ```powershell
+   git tag v0.1.0
+   git push origin main --tags
+   ```
+3. Workflow проверит совпадение версии тега с `Cargo.toml`, прогонит тесты, соберёт `setup.exe` (`UIAccess`), `portable.zip`, `SHA256SUMS.txt`, сгенерирует русские release notes и опубликует GitHub Release (теги с суффиксом вроде `v0.2.0-beta.1` автоматически помечаются как pre-release).
+4. Для тестовой прогонки без публикации релиза запустите workflow **Release** вручную через `Actions → Release → Run workflow` (`workflow_dispatch`) — готовые файлы и `release-notes.md` будут загружены как build artifacts.

@@ -1,0 +1,35 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - duplicate
+      - invalid
+  categories:
+    - title: Новые возможности
+      labels:
+        - feature
+        - feat
+        - enhancement
+    - title: Исправления
+      labels:
+        - bug
+        - fix
+    - title: Улучшения
+      labels:
+        - performance
+        - perf
+        - refactor
+    - title: Документация
+      labels:
+        - documentation
+        - docs
+    - title: Сборка и обслуживание
+      labels:
+        - ci
+        - build
+        - chore
+        - test
+        - dependencies
+    - title: Прочие изменения
+      labels:
+        - "*"
