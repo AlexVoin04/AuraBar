@@ -7,6 +7,7 @@ use crate::config::{
     SizePreset,
 };
 use crate::win32::autostart::AutostartStatus;
+use crate::win32::dwm::{native_dwm_corner_mode_and_radius, CornerClipMode};
 use crate::win32::uiaccess_status_text;
 
 /// Duration (in ms) during which the second click confirms "Reset to defaults".
@@ -254,6 +255,7 @@ impl ResetConfirmState {
 
 const SIZE_PRESET_LABELS: &[&str] = &["S", "M", "L"];
 const BACKDROP_LABELS: &[&str] = &["Acrylic", "SWCA", "Mica", "Solid"];
+const CORNER_PRESET_LABELS: &[&str] = &["0 px", "4 px", "8 px"];
 const COMBINE_LABELS: &[&str] = &["Никогда", "Авто", "Всегда"];
 const MONITOR_FILTER_LABELS: &[&str] = &["Этот экран", "Все экраны"];
 const OVERFLOW_STYLE_LABELS: &[&str] = &["Сетка", "Список"];
@@ -297,6 +299,22 @@ fn index_to_backdrop(idx: usize) -> BackdropMode {
         2 => BackdropMode::Mica,
         3 => BackdropMode::Solid,
         _ => BackdropMode::DwmAcrylic,
+    }
+}
+
+fn corner_radius_to_native_preset_index(radius_dip: f32) -> usize {
+    match native_dwm_corner_mode_and_radius(radius_dip).0 {
+        CornerClipMode::NativeSquare => 0,
+        CornerClipMode::NativeSmall => 1,
+        CornerClipMode::NativeRound | CornerClipMode::LayeredSolid => 2,
+    }
+}
+
+fn native_preset_index_to_corner_radius(idx: usize) -> f32 {
+    match idx {
+        0 => 0.0,
+        1 => 4.0,
+        _ => 8.0,
     }
 }
 
@@ -460,19 +478,33 @@ fn build_taskbar_section(config: &AuraConfig) -> Vec<ContentItem> {
                 checked: ap.show_border,
             },
         },
-        ContentItem::SettingCard {
-            id: SettingId::CornerRadiusDip,
-            title: "Скругление углов".to_string(),
-            subtitle: Some("Радиус скругления внутренних элементов и подсветки".to_string()),
-            badge: None,
-            enabled: true,
-            control: ControlKind::Slider {
-                value: ap.corner_radius_dip.round(),
-                min: 0.0,
-                max: 24.0,
-                step: 1.0,
-                value_text: format!("{} px", ap.corner_radius_dip.round() as i32),
-            },
+        if ap.backdrop == BackdropMode::Solid {
+            ContentItem::SettingCard {
+                id: SettingId::CornerRadiusDip,
+                title: "Скругление углов".to_string(),
+                subtitle: Some("Сглаженный радиус (0 — углы, 24 — капсула)".to_string()),
+                badge: None,
+                enabled: true,
+                control: ControlKind::Slider {
+                    value: ap.corner_radius_dip.round(),
+                    min: 0.0,
+                    max: 24.0,
+                    step: 1.0,
+                    value_text: format!("{} px", ap.corner_radius_dip.round() as i32),
+                },
+            }
+        } else {
+            ContentItem::SettingCard {
+                id: SettingId::CornerRadiusDip,
+                title: "Скругление углов".to_string(),
+                subtitle: Some("Пресет Win11 (капсула — в Solid)".to_string()),
+                badge: None,
+                enabled: true,
+                control: ControlKind::Segmented {
+                    options: CORNER_PRESET_LABELS,
+                    selected: corner_radius_to_native_preset_index(ap.corner_radius_dip),
+                },
+            }
         },
         ContentItem::SectionHeading("Отступы и сегменты".to_string()),
         ContentItem::SettingCard {
@@ -1159,6 +1191,9 @@ pub fn apply_segment_select(config: &mut AuraConfig, id: SettingId, index: usize
         }
         SettingId::BackdropMode => {
             config.appearance.backdrop = index_to_backdrop(index);
+        }
+        SettingId::CornerRadiusDip => {
+            config.appearance.corner_radius_dip = native_preset_index_to_corner_radius(index);
         }
         SettingId::PrimaryCombineMode => {
             config.taskbar.primary_combine_mode = index_to_combine(index);

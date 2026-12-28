@@ -25,11 +25,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
     SW_SHOWNOACTIVATE, WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::config::{AppearanceConfig, SizePreset};
+use crate::config::{AppearanceConfig, BackdropMode, SizePreset};
 use crate::render::icons::IconCache;
 use crate::render::surface::SegmentSurface;
 use crate::render::RenderContext;
@@ -37,7 +37,7 @@ use crate::taskbar::items::{hit_test_center_item, CenterItemLayout, SystemButton
 use crate::taskbar::layout::SegmentKind;
 use crate::tray::items::{hit_test_tray_item, TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
 use crate::win32::dpi::{dpi_to_scale, px_to_dip};
-use crate::win32::dwm::apply_segment_backdrop;
+use crate::win32::dwm::{apply_segment_shape_and_backdrop, SegmentShapeKey};
 use crate::win32::monitor::RectPx;
 use crate::win32::{AURABAR_SYNTHETIC_INPUT_TAG, WM_APP_DPI_CHANGED, WM_APP_SEGMENT_EVENT};
 
@@ -170,9 +170,23 @@ struct SegmentState {
     hovered_idx: Option<usize>,
     pressed_idx: Option<usize>,
     mouse_tracking: bool,
+    last_shape_key: Option<SegmentShapeKey>,
 }
 
 impl SegmentState {
+    fn is_layered(&self) -> bool {
+        self.appearance.backdrop == BackdropMode::Solid
+    }
+
+    fn take_shape_transition(&mut self) -> Option<(Option<SegmentShapeKey>, SegmentShapeKey)> {
+        let next = SegmentShapeKey::from_appearance(&self.appearance);
+        if self.last_shape_key == Some(next) {
+            return None;
+        }
+        let prev = self.last_shape_key.replace(next);
+        Some((prev, next))
+    }
+
     fn paint_current(&mut self) {
         match self.kind {
             SegmentKind::Center => {
@@ -247,8 +261,40 @@ impl SegmentState {
     }
 }
 
+/// Repaints a segment window in the appropriate presentation mode:
+/// - `LayeredSolid` (`WS_EX_LAYERED` + `ULW_ALPHA`): commits immediately via `UpdateLayeredWindow`
+///   because `InvalidateRect` does not trigger `WM_PAINT` for `UpdateLayeredWindow` HWNDs.
+/// - Native DWM / SWCA modes: queues standard `WM_PAINT` via `InvalidateRect`.
+fn request_segment_repaint(hwnd: HWND) {
+    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return;
+    }
+    let painted_layered = unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+        if let Some(cell) = ptr.as_ref() {
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                if st.is_layered() {
+                    st.paint_current();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if !painted_layered {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
 /// Pure helper toggling only `WS_EX_TRANSPARENT` on a segment's extended window style
-/// (never touches `WS_EX_LAYERED`, preserving DWM Acrylic rendering).
+/// (never touches `WS_EX_LAYERED`, preserving both DWM Acrylic and `LayeredSolid` rendering).
 pub fn apply_click_through_ex_style(cur_ex: isize, enabled: bool) -> isize {
     if enabled {
         cur_ex | (WS_EX_TRANSPARENT.0 as isize)
@@ -342,6 +388,7 @@ impl SegmentWindow {
             rect.height().max(1) as u32,
             dpi,
         );
+        let initial_shape_key = SegmentShapeKey::from_appearance(&appearance);
         let state = Box::new(RefCell::new(SegmentState {
             kind,
             hmonitor_raw,
@@ -361,13 +408,14 @@ impl SegmentWindow {
             hovered_idx: None,
             pressed_idx: None,
             mouse_tracking: false,
+            last_shape_key: Some(initial_shape_key),
         }));
         let raw_state = Box::into_raw(state);
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state as isize);
         }
 
-        apply_segment_backdrop(hwnd, &appearance);
+        apply_segment_shape_and_backdrop(hwnd, None, initial_shape_key);
 
         let window = Self {
             hwnd,
@@ -551,6 +599,11 @@ impl SegmentWindow {
         } else {
             HWND_TOPMOST
         };
+        let is_layered = self.is_layered();
+        if is_layered {
+            // Commit the layered DIB bitmap BEFORE revealing the window so the first frame is crisp.
+            self.paint_now();
+        }
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -562,8 +615,22 @@ impl SegmentWindow {
                 SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
             );
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-            let _ = UpdateWindow(self.hwnd);
+            if !is_layered {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                let _ = UpdateWindow(self.hwnd);
+            }
+        }
+    }
+
+    fn is_layered(&self) -> bool {
+        if self.hwnd.is_invalid() || !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            return false;
+        }
+        unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            ptr.as_ref()
+                .and_then(|cell| cell.try_borrow().ok())
+                .is_some_and(|st| st.is_layered())
         }
     }
 
@@ -698,17 +765,30 @@ impl SegmentWindow {
     }
 
     pub fn update_style(&mut self, appearance: &AppearanceConfig, preset: SizePreset) {
-        apply_segment_backdrop(self.hwnd, appearance);
-        unsafe {
+        let shape_transition = unsafe {
             let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
-            if let Some(cell) = ptr.as_ref() {
-                if let Ok(mut state) = cell.try_borrow_mut() {
-                    state.appearance = appearance.clone();
-                    state.preset = preset;
-                }
-            }
+            ptr.as_ref().and_then(|cell| {
+                let mut state = cell.try_borrow_mut().ok()?;
+                state.appearance = appearance.clone();
+                state.preset = preset;
+                state
+                    .surface
+                    .set_layered_mode(appearance.backdrop == BackdropMode::Solid);
+                state.take_shape_transition()
+            })
+        };
+        let left_layered = shape_transition
+            .and_then(|(prev, _)| prev)
+            .is_some_and(SegmentShapeKey::is_layered);
+        if let Some((prev, next)) = shape_transition {
+            apply_segment_shape_and_backdrop(self.hwnd, prev, next);
         }
         self.invalidate();
+        // When returning from LayeredSolid to DWM/SWCA on a visible segment, paint synchronously
+        // so the newly recreated ID2D1HwndRenderTarget presents immediately without a blank frame.
+        if left_layered && self.visible && appearance.backdrop != BackdropMode::Solid {
+            self.paint_now();
+        }
     }
 
     pub fn assert_topmost(&self) {
@@ -886,9 +966,7 @@ impl SegmentWindow {
     }
 
     pub fn invalidate(&self) {
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
+        request_segment_repaint(self.hwnd);
     }
 
     pub fn rect(&self) -> RectPx {
@@ -1021,7 +1099,7 @@ unsafe extern "system" fn segment_wnd_proc(
                 None => (None, None, false),
             };
             if needs_repaint {
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                request_segment_repaint(hwnd);
             }
             if let Some((coord, hmon, kind)) = emit_enter {
                 push_segment_event(
@@ -1068,7 +1146,7 @@ unsafe extern "system" fn segment_wnd_proc(
                 None => (None, None, false),
             };
             if needs_repaint {
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                request_segment_repaint(hwnd);
             }
             if let Some((coord, ev)) = emit_hover_clear {
                 push_segment_event(coord, ev);
@@ -1124,7 +1202,7 @@ unsafe extern "system" fn segment_wnd_proc(
                 let _ = SetCapture(hwnd);
             }
             if repaint {
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                request_segment_repaint(hwnd);
             }
             if let Some((coord, ev)) = down_event {
                 push_segment_event(coord, ev);
@@ -1191,7 +1269,7 @@ unsafe extern "system" fn segment_wnd_proc(
                 let _ = ReleaseCapture();
             }
             if repaint {
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                request_segment_repaint(hwnd);
             }
             if let Some((coord, ev)) = click_event {
                 push_segment_event(coord, ev);
@@ -1206,7 +1284,7 @@ unsafe extern "system" fn segment_wnd_proc(
                 .map(|mut st| st.pressed_idx.take().is_some())
                 .unwrap_or(false);
             if repaint {
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                request_segment_repaint(hwnd);
             }
             LRESULT(0)
         }
@@ -1262,7 +1340,7 @@ unsafe extern "system" fn segment_wnd_proc(
                 let _ = SetCapture(hwnd);
             }
             if repaint {
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                request_segment_repaint(hwnd);
             }
             if let Some((coord, ev)) = emit_event {
                 push_segment_event(coord, ev);
@@ -1327,7 +1405,7 @@ unsafe extern "system" fn segment_wnd_proc(
                 None => (None, false),
             };
             if repaint {
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                request_segment_repaint(hwnd);
             }
             if let Some((coord, ev)) = down_event {
                 push_segment_event(coord, ev);
@@ -1387,6 +1465,20 @@ unsafe extern "system" fn segment_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SIZE => {
+            let new_w = (lparam.0 & 0xFFFF) as u16 as u32;
+            let new_h = ((lparam.0 >> 16) & 0xFFFF) as u16 as u32;
+            if new_w > 0 && new_h > 0 {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+                if let Some(cell) = ptr.as_ref() {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        let dpi = st.dpi;
+                        st.surface.resize(new_w, new_h, dpi);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
@@ -1397,12 +1489,10 @@ unsafe extern "system" fn segment_wnd_proc(
                 st.dpi = clamped;
                 let mut client = RECT::default();
                 if GetClientRect(hwnd, &mut client).is_ok() {
+                    let cw = (client.right - client.left).max(1) as u32;
+                    let ch = (client.bottom - client.top).max(1) as u32;
                     let dpi = st.dpi;
-                    st.surface.resize(
-                        (client.right - client.left).max(1) as u32,
-                        (client.bottom - client.top).max(1) as u32,
-                        dpi,
-                    );
+                    st.surface.resize(cw, ch, dpi);
                 }
                 if changed {
                     Some(st.coordinator_hwnd)
@@ -1410,7 +1500,7 @@ unsafe extern "system" fn segment_wnd_proc(
                     None
                 }
             });
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            request_segment_repaint(hwnd);
             if let Some(coord) = notify_coord {
                 if !coord.is_invalid() {
                     let _ = PostMessageW(Some(coord), WM_APP_DPI_CHANGED, WPARAM(0), LPARAM(0));
@@ -1425,6 +1515,7 @@ unsafe extern "system" fn segment_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win32::dwm::{should_toggle_layered_ex_style, CornerClipMode};
 
     #[test]
     fn segment_click_through_toggles_only_ws_ex_transparent() {
@@ -1435,5 +1526,30 @@ mod tests {
         let disabled = apply_click_through_ex_style(enabled, false);
         assert_eq!((disabled as u32) & WS_EX_TRANSPARENT.0, 0);
         assert_eq!(disabled, base);
+    }
+
+    #[test]
+    fn segment_shape_key_transitions_cleanly_between_layered_solid_and_native_round() {
+        let mut solid = AppearanceConfig::default();
+        solid.backdrop = BackdropMode::Solid;
+        solid.corner_radius_dip = 20.0;
+
+        let mut acrylic = solid.clone();
+        acrylic.backdrop = BackdropMode::DwmAcrylic;
+        acrylic.corner_radius_dip = 20.0;
+
+        let k_solid = SegmentShapeKey::from_appearance(&solid);
+        let k_acrylic = SegmentShapeKey::from_appearance(&acrylic);
+
+        assert_eq!(k_solid.clip_mode, CornerClipMode::LayeredSolid);
+        assert_eq!(k_acrylic.clip_mode, CornerClipMode::NativeRound);
+        assert_eq!(
+            should_toggle_layered_ex_style(Some(k_solid), k_acrylic),
+            Some(false)
+        );
+        assert_eq!(
+            should_toggle_layered_ex_style(Some(k_acrylic), k_solid),
+            Some(true)
+        );
     }
 }

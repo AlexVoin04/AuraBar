@@ -12,6 +12,7 @@ pub const CONTENT_PAD_Y_DIP: f32 = 14.0;
 pub const SCROLLBAR_GUTTER_DIP: f32 = 12.0;
 pub const CARD_GAP_DIP: f32 = 8.0;
 pub const CARD_PAD_X_DIP: f32 = 14.0;
+pub const CARD_TEXT_CONTROL_GAP_DIP: f32 = 16.0;
 pub const WHEEL_SCROLL_STEP_DIP: f32 = 44.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -491,7 +492,7 @@ pub fn compute_settings_layout(
                 let text_rect = RectDip::new(
                     rect.left + CARD_PAD_X_DIP,
                     rect.top + 8.0,
-                    (ctrl_left - 12.0).max(rect.left + CARD_PAD_X_DIP + 40.0),
+                    (ctrl_left - CARD_TEXT_CONTROL_GAP_DIP).max(rect.left + CARD_PAD_X_DIP + 40.0),
                     rect.bottom - 8.0,
                 );
                 placed_items.push(PlacedItem {

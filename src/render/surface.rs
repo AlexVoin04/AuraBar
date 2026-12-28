@@ -1,27 +1,37 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::ptr::null_mut;
 
 use tracing::warn;
 use windows::core::Result;
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
+use windows::Win32::Foundation::{COLORREF, D2DERR_RECREATE_TARGET, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
     D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
+    D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_CENTER,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
+    HGDIOBJ,
+};
+use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
 use crate::config::{AppearanceConfig, BackdropMode, ColorRgba, SizePreset};
 use crate::render::icons::{CachedIcon, IconCache, IconKey};
@@ -35,6 +45,10 @@ use crate::tray::network::NetworkKind;
 use crate::tray::overflow_popup::snap_icon_rect_dip;
 use crate::tray::volume::VolumeIconState;
 use crate::win32::dpi::dpi_to_scale;
+use crate::win32::dwm::{
+    resolve_segment_corner_mode_and_radius, resolve_segment_tint, segment_uses_swca_acrylic,
+    CornerClipMode,
+};
 
 macro_rules! pt2 {
     ($x:expr, $y:expr) => {{
@@ -45,13 +59,112 @@ macro_rules! pt2 {
     }};
 }
 
+/// RAII 32bpp premultiplied BGRA DIB section + memory DC used by `UpdateLayeredWindow`
+/// in `CornerClipMode::LayeredSolid` (`BackdropMode::Solid`).
+struct LayeredDibBuffer {
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+    width_px: u32,
+    height_px: u32,
+}
+
+impl LayeredDibBuffer {
+    fn create(width_px: u32, height_px: u32) -> Result<Self> {
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        unsafe {
+            let mem_dc = CreateCompatibleDC(None);
+            if mem_dc.is_invalid() {
+                return Err(windows::core::Error::from_thread());
+            }
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32), // top-down 32bpp premultiplied BGRA DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let mut bits: *mut c_void = null_mut();
+            let bitmap = match CreateDIBSection(
+                Some(mem_dc),
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                None,
+                0,
+            ) {
+                Ok(bmp) if !bmp.is_invalid() => bmp,
+                Ok(_) => {
+                    let _ = DeleteDC(mem_dc);
+                    return Err(windows::core::Error::from_thread());
+                }
+                Err(err) => {
+                    let _ = DeleteDC(mem_dc);
+                    return Err(err);
+                }
+            };
+
+            let old_obj = SelectObject(mem_dc, bitmap.into());
+            if old_obj.is_invalid() {
+                let _ = DeleteObject(bitmap.into());
+                let _ = DeleteDC(mem_dc);
+                return Err(windows::core::Error::from_thread());
+            }
+
+            Ok(Self {
+                mem_dc,
+                bitmap,
+                old_obj,
+                width_px: w,
+                height_px: h,
+            })
+        }
+    }
+}
+
+impl Drop for LayeredDibBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_invalid() {
+                // Restore original GDI object before deleting DIB and DC (0 GDI leaks).
+                if !self.old_obj.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.old_obj);
+                }
+                if !self.bitmap.is_invalid() {
+                    let _ = DeleteObject(self.bitmap.into());
+                }
+                let _ = DeleteDC(self.mem_dc);
+            }
+        }
+    }
+}
+
+enum SurfaceBackend {
+    None,
+    Hwnd(ID2D1HwndRenderTarget),
+    Layered {
+        target: ID2D1DCRenderTarget,
+        dib: LayeredDibBuffer,
+    },
+}
+
 /// Hardware-accelerated Direct2D surface bound to a single taskbar segment HWND.
 ///
+/// Uses `ID2D1HwndRenderTarget` for native DWM/SWCA blur modes and `ID2D1DCRenderTarget` +
+/// 32bpp premultiplied DIB + `UpdateLayeredWindow` for `BackdropMode::Solid`.
 /// Stores per-target `ID2D1Bitmap` uploads lazily so multiple monitors work cleanly and
-/// everything is rebuilt automatically after `D2DERR_RECREATE_TARGET`.
+/// everything is rebuilt automatically after `D2DERR_RECREATE_TARGET` or backend switches.
 pub struct SegmentSurface {
     hwnd: HWND,
-    target: Option<ID2D1HwndRenderTarget>,
+    backend: SurfaceBackend,
     bitmap_cache: HashMap<IconKey, (u64, ID2D1Bitmap)>,
     cached_font_size: f32,
     label_fmt_normal: Option<IDWriteTextFormat>,
@@ -70,7 +183,7 @@ impl SegmentSurface {
     pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: u32) -> Self {
         Self {
             hwnd,
-            target: None,
+            backend: SurfaceBackend::None,
             bitmap_cache: HashMap::new(),
             cached_font_size: 0.0,
             label_fmt_normal: None,
@@ -86,35 +199,143 @@ impl SegmentSurface {
         }
     }
 
-    fn ensure_target(&mut self, ctx: &RenderContext) -> Result<ID2D1HwndRenderTarget> {
-        if self.target.is_none() {
-            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: self.dpi,
-                dpiY: self.dpi,
-                usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-            };
-            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                hwnd: self.hwnd,
-                pixelSize: D2D_SIZE_U {
-                    width: self.width_px.max(1),
-                    height: self.height_px.max(1),
-                },
-                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-            };
-            let rt = unsafe {
-                ctx.d2d_factory
-                    .CreateHwndRenderTarget(&rt_props, &hwnd_props)?
-            };
-            self.bitmap_cache.clear();
-            self.target = Some(rt);
+    /// Drops any incompatible render target / GDI DIB buffer before switching between
+    /// `LayeredSolid` (`WS_EX_LAYERED`) and standard DWM/SWCA presentation.
+    pub fn set_layered_mode(&mut self, layered: bool) {
+        let matches = matches!(
+            (&self.backend, layered),
+            (SurfaceBackend::Layered { .. }, true)
+                | (SurfaceBackend::Hwnd(_), false)
+                | (SurfaceBackend::None, _)
+        );
+        if !matches {
+            self.drop_target();
         }
-        Ok(self.target.as_ref().expect("target initialized").clone())
+    }
+
+    fn acquire_render_target(
+        &mut self,
+        ctx: &RenderContext,
+        layered: bool,
+    ) -> Result<(ID2D1RenderTarget, Option<HDC>)> {
+        self.set_layered_mode(layered);
+        if layered {
+            if matches!(self.backend, SurfaceBackend::None) {
+                let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: self.dpi,
+                    dpiY: self.dpi,
+                    usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                    minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+                };
+                let target = unsafe { ctx.d2d_factory.CreateDCRenderTarget(&rt_props)? };
+                unsafe {
+                    target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                }
+                let dib = LayeredDibBuffer::create(self.width_px, self.height_px)?;
+                self.bitmap_cache.clear();
+                self.backend = SurfaceBackend::Layered { target, dib };
+            }
+
+            let SurfaceBackend::Layered { target, dib } = &mut self.backend else {
+                unreachable!("layered backend initialized above");
+            };
+            if dib.width_px != self.width_px || dib.height_px != self.height_px {
+                *dib = LayeredDibBuffer::create(self.width_px, self.height_px)?;
+            }
+            let sub_rect = RECT {
+                left: 0,
+                top: 0,
+                right: self.width_px as i32,
+                bottom: self.height_px as i32,
+            };
+            unsafe {
+                target.SetDpi(self.dpi, self.dpi);
+                target.BindDC(dib.mem_dc, &sub_rect)?;
+            }
+            let rt: ID2D1RenderTarget = (&**target).clone();
+            Ok((rt, Some(dib.mem_dc)))
+        } else {
+            if matches!(self.backend, SurfaceBackend::None) {
+                let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: self.dpi,
+                    dpiY: self.dpi,
+                    usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                    minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+                };
+                let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                    hwnd: self.hwnd,
+                    pixelSize: D2D_SIZE_U {
+                        width: self.width_px.max(1),
+                        height: self.height_px.max(1),
+                    },
+                    presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                };
+                let rt = unsafe {
+                    ctx.d2d_factory
+                        .CreateHwndRenderTarget(&rt_props, &hwnd_props)?
+                };
+                self.bitmap_cache.clear();
+                self.backend = SurfaceBackend::Hwnd(rt);
+            }
+
+            let SurfaceBackend::Hwnd(rt) = &self.backend else {
+                unreachable!("hwnd backend initialized above");
+            };
+            let base_rt: ID2D1RenderTarget = (&**rt).clone();
+            Ok((base_rt, None))
+        }
+    }
+
+    fn finish_frame(&mut self, rt: &ID2D1RenderTarget, layered_dc: Option<HDC>, label: &str) {
+        if let Err(err) = unsafe { rt.EndDraw(None, None) } {
+            if err.code() == D2DERR_RECREATE_TARGET {
+                warn!(segment = label, "D2DERR_RECREATE_TARGET encountered; dropping render target and bitmaps");
+                self.drop_target();
+            } else {
+                warn!(segment = label, error = %err, "D2D EndDraw failed");
+            }
+            return;
+        }
+
+        if let Some(mem_dc) = layered_dc {
+            let size = SIZE {
+                cx: self.width_px as i32,
+                cy: self.height_px as i32,
+            };
+            let pt_src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            // NOTE: pptDst = None keeps the current window position and never alters WS_VISIBLE.
+            if let Err(err) = unsafe {
+                UpdateLayeredWindow(
+                    self.hwnd,
+                    None,
+                    None,
+                    Some(&size),
+                    Some(mem_dc),
+                    Some(&pt_src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+            } {
+                warn!(segment = label, error = %err, "UpdateLayeredWindow failed");
+            }
+        }
     }
 
     fn ensure_text_formats(&mut self, ctx: &RenderContext, font_size_dip: f32) {
@@ -168,7 +389,7 @@ impl SegmentSurface {
     }
 
     fn drop_target(&mut self) {
-        self.target = None;
+        self.backend = SurfaceBackend::None;
         self.bitmap_cache.clear();
     }
 
@@ -177,24 +398,46 @@ impl SegmentSurface {
         self.height_px = height_px.max(1);
         self.dpi = dpi.max(96) as f32;
 
-        if let Some(rt) = &self.target {
-            unsafe {
-                rt.SetDpi(self.dpi, self.dpi);
+        let mut recreate = false;
+        match &mut self.backend {
+            SurfaceBackend::Hwnd(rt) => {
+                unsafe {
+                    rt.SetDpi(self.dpi, self.dpi);
+                }
+                let size = D2D_SIZE_U {
+                    width: self.width_px,
+                    height: self.height_px,
+                };
+                if let Err(err) = unsafe { rt.Resize(&size) } {
+                    warn!(error = %err, "D2D render target Resize failed; will recreate");
+                    recreate = true;
+                }
             }
-            let size = D2D_SIZE_U {
-                width: self.width_px,
-                height: self.height_px,
-            };
-            if let Err(err) = unsafe { rt.Resize(&size) } {
-                warn!(error = %err, "D2D render target Resize failed; will recreate");
-                self.drop_target();
+            SurfaceBackend::Layered { target, dib } => {
+                unsafe {
+                    target.SetDpi(self.dpi, self.dpi);
+                }
+                // Only reallocate the DIB section when physical pixel dimensions actually change.
+                if dib.width_px != self.width_px || dib.height_px != self.height_px {
+                    match LayeredDibBuffer::create(self.width_px, self.height_px) {
+                        Ok(new_dib) => *dib = new_dib,
+                        Err(err) => {
+                            warn!(error = %err, "LayeredDibBuffer resize failed; will recreate");
+                            recreate = true;
+                        }
+                    }
+                }
             }
+            SurfaceBackend::None => {}
+        }
+        if recreate {
+            self.drop_target();
         }
     }
 
     fn get_or_create_bitmap(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         icon: &CachedIcon,
     ) -> Option<ID2D1Bitmap> {
         if let Some((ver, bmp)) = self.bitmap_cache.get(&icon.key) {
@@ -246,10 +489,11 @@ impl SegmentSurface {
         pressed_idx: Option<usize>,
         icon_cache: &mut IconCache,
     ) {
-        let rt = match self.ensure_target(ctx) {
-            Ok(rt) => rt,
+        let layered = appearance.backdrop == BackdropMode::Solid;
+        let (rt, layered_dc) = match self.acquire_render_target(ctx, layered) {
+            Ok(pair) => pair,
             Err(err) => {
-                warn!(error = %err, "Failed to create D2D HWND render target");
+                warn!(error = %err, layered, "Failed to acquire D2D render target for center segment");
                 return;
             }
         };
@@ -297,7 +541,6 @@ impl SegmentSurface {
             bitmaps.push(bmp);
         }
 
-        let clear_color = compute_clear_color(appearance);
         let scale = dpi_to_scale(self.dpi as u32);
         let width_dip = self.width_px as f32 / scale;
         let height_dip = self.height_px as f32 / scale;
@@ -325,11 +568,6 @@ impl SegmentSurface {
             rgba_f(0.06, 0.09, 0.14, 1.0)
         } else {
             rgba_f(1.0, 1.0, 1.0, 1.0)
-        };
-        let hairline = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.10)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.09)
         };
         let sep_color = if dark {
             rgba_f(1.0, 1.0, 1.0, 0.16)
@@ -367,23 +605,7 @@ impl SegmentSurface {
 
         unsafe {
             rt.BeginDraw();
-            rt.Clear(Some(&clear_color));
-
-            // Subtle inner glass frame.
-            if let Ok(hairline_brush) = rt.CreateSolidColorBrush(&hairline, None) {
-                let inset = 0.5;
-                let frame = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: inset,
-                        top: inset,
-                        right: (width_dip - inset).max(inset),
-                        bottom: (height_dip - inset).max(inset),
-                    },
-                    radiusX: appearance.corner_radius_dip,
-                    radiusY: appearance.corner_radius_dip,
-                };
-                rt.DrawRoundedRectangle(&frame, &hairline_brush, 1.0, None);
-            }
+            paint_segment_background_and_border(&rt, appearance, width_dip, height_dip);
 
             let brush_text = rt.CreateSolidColorBrush(&text_primary, None).ok();
             let brush_muted = rt.CreateSolidColorBrush(&text_muted, None).ok();
@@ -661,14 +883,7 @@ impl SegmentSurface {
                 }
             }
 
-            if let Err(err) = rt.EndDraw(None, None) {
-                if err.code() == D2DERR_RECREATE_TARGET {
-                    warn!("D2DERR_RECREATE_TARGET encountered; dropping render target and bitmaps");
-                    self.drop_target();
-                } else {
-                    warn!(error = %err, "D2D EndDraw failed");
-                }
-            }
+            self.finish_frame(&rt, layered_dc, "center");
         }
     }
 
@@ -685,10 +900,11 @@ impl SegmentSurface {
         hovered_idx: Option<usize>,
         pressed_idx: Option<usize>,
     ) {
-        let rt = match self.ensure_target(ctx) {
-            Ok(rt) => rt,
+        let layered = appearance.backdrop == BackdropMode::Solid;
+        let (rt, layered_dc) = match self.acquire_render_target(ctx, layered) {
+            Ok(pair) => pair,
             Err(err) => {
-                warn!(error = %err, "Failed to create D2D HWND render target for right segment");
+                warn!(error = %err, layered, "Failed to acquire D2D render target for right segment");
                 return;
             }
         };
@@ -717,7 +933,6 @@ impl SegmentSurface {
         self.bitmap_cache
             .retain(|k, _| active_pinned_keys.contains(k));
 
-        let clear_color = compute_clear_color(appearance);
         let scale = dpi_to_scale(self.dpi as u32);
         let width_dip = self.width_px as f32 / scale;
         let height_dip = self.height_px as f32 / scale;
@@ -748,11 +963,6 @@ impl SegmentSurface {
             .to_d2d_straight();
         let warning = rgba_f(0.99, 0.76, 0.28, 0.98);
         let danger = rgba_f(0.96, 0.42, 0.42, 0.96);
-        let hairline = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.10)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.09)
-        };
         let hover_bg = if dark {
             rgba_f(1.0, 1.0, 1.0, 0.10)
         } else {
@@ -778,22 +988,7 @@ impl SegmentSurface {
 
         unsafe {
             rt.BeginDraw();
-            rt.Clear(Some(&clear_color));
-
-            if let Ok(hairline_brush) = rt.CreateSolidColorBrush(&hairline, None) {
-                let inset = 0.5;
-                let frame = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: inset,
-                        top: inset,
-                        right: (width_dip - inset).max(inset),
-                        bottom: (height_dip - inset).max(inset),
-                    },
-                    radiusX: appearance.corner_radius_dip,
-                    radiusY: appearance.corner_radius_dip,
-                };
-                rt.DrawRoundedRectangle(&frame, &hairline_brush, 1.0, None);
-            }
+            paint_segment_background_and_border(&rt, appearance, width_dip, height_dip);
 
             let brush_fg = rt.CreateSolidColorBrush(&text_primary, None).ok();
             let brush_muted = rt.CreateSolidColorBrush(&text_muted, None).ok();
@@ -1041,14 +1236,7 @@ impl SegmentSurface {
                 }
             }
 
-            if let Err(err) = rt.EndDraw(None, None) {
-                if err.code() == D2DERR_RECREATE_TARGET {
-                    warn!("D2DERR_RECREATE_TARGET encountered on right segment; dropping target");
-                    self.drop_target();
-                } else {
-                    warn!(error = %err, "D2D EndDraw failed on right segment");
-                }
-            }
+            self.finish_frame(&rt, layered_dc, "right");
         }
     }
 
@@ -1061,15 +1249,15 @@ impl SegmentSurface {
         preset: SizePreset,
         label: &str,
     ) {
-        let rt = match self.ensure_target(ctx) {
-            Ok(rt) => rt,
+        let layered = appearance.backdrop == BackdropMode::Solid;
+        let (rt, layered_dc) = match self.acquire_render_target(ctx, layered) {
+            Ok(pair) => pair,
             Err(err) => {
-                warn!(error = %err, "Failed to create D2D HWND render target");
+                warn!(error = %err, layered, "Failed to acquire D2D render target for left segment");
                 return;
             }
         };
 
-        let clear_color = compute_clear_color(appearance);
         let scale = dpi_to_scale(self.dpi as u32);
         let width_dip = self.width_px as f32 / scale;
         let height_dip = self.height_px as f32 / scale;
@@ -1090,33 +1278,12 @@ impl SegmentSurface {
             })
             .to_d2d_straight();
 
-        let hairline = if appearance.dark_mode {
-            rgba_f(1.0, 1.0, 1.0, 0.10)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.08)
-        };
-
         let text_format = ctx.create_text_format(metrics.font_size_dip).ok();
         let label_utf16: Vec<u16> = label.encode_utf16().collect();
 
         unsafe {
             rt.BeginDraw();
-            rt.Clear(Some(&clear_color));
-
-            if let Ok(hairline_brush) = rt.CreateSolidColorBrush(&hairline, None) {
-                let inset = 0.5;
-                let frame = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: inset,
-                        top: inset,
-                        right: (width_dip - inset).max(inset),
-                        bottom: (height_dip - inset).max(inset),
-                    },
-                    radiusX: appearance.corner_radius_dip,
-                    radiusY: appearance.corner_radius_dip,
-                };
-                rt.DrawRoundedRectangle(&frame, &hairline_brush, 1.0, None);
-            }
+            paint_segment_background_and_border(&rt, appearance, width_dip, height_dip);
 
             let text_left_pad = if kind == SegmentKind::Center {
                 if let Ok(accent_brush) = rt.CreateSolidColorBrush(&accent, None) {
@@ -1154,14 +1321,7 @@ impl SegmentSurface {
                 );
             }
 
-            if let Err(err) = rt.EndDraw(None, None) {
-                if err.code() == D2DERR_RECREATE_TARGET {
-                    warn!("D2DERR_RECREATE_TARGET encountered; dropping render target and bitmaps");
-                    self.drop_target();
-                } else {
-                    warn!(error = %err, "D2D EndDraw failed");
-                }
-            }
+            self.finish_frame(&rt, layered_dc, "left");
         }
     }
 }
@@ -1171,7 +1331,7 @@ const fn rgba_f(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
 }
 
 unsafe fn draw_start_glyph(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     rect: D2D_RECT_F,
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
 ) {
@@ -1201,7 +1361,7 @@ unsafe fn draw_start_glyph(
 }
 
 unsafe fn draw_search_glyph(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     rect: D2D_RECT_F,
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
 ) {
@@ -1228,7 +1388,7 @@ unsafe fn draw_search_glyph(
 }
 
 unsafe fn draw_task_view_glyph(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     rect: D2D_RECT_F,
     fg_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     accent_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
@@ -1266,7 +1426,7 @@ unsafe fn draw_task_view_glyph(
 
 unsafe fn draw_arc(
     factory: &ID2D1Factory,
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     cx: f32,
     cy: f32,
     radius: f32,
@@ -1304,7 +1464,7 @@ unsafe fn draw_arc(
 }
 
 unsafe fn draw_chevron_glyph(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     rect: D2D_RECT_F,
     flipped_down: bool,
     fg: &ID2D1SolidColorBrush,
@@ -1326,7 +1486,7 @@ unsafe fn draw_chevron_glyph(
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_volume_glyph(
     factory: &ID2D1Factory,
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     rect: D2D_RECT_F,
     state: VolumeIconState,
     fg: &ID2D1SolidColorBrush,
@@ -1410,7 +1570,7 @@ unsafe fn draw_volume_glyph(
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_network_glyph(
     factory: &ID2D1Factory,
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     rect: D2D_RECT_F,
     kind: NetworkKind,
     fg: &ID2D1SolidColorBrush,
@@ -1513,7 +1673,7 @@ unsafe fn draw_network_glyph(
 
 unsafe fn draw_bell_glyph(
     factory: &ID2D1Factory,
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     rect: D2D_RECT_F,
     fg: &ID2D1SolidColorBrush,
     stroke: Option<&ID2D1StrokeStyle>,
@@ -1561,35 +1721,117 @@ unsafe fn draw_bell_glyph(
     );
 }
 
-fn compute_clear_color(appearance: &AppearanceConfig) -> D2D1_COLOR_F {
-    let base = ColorRgba::parse_hex(&appearance.tint_color, Some(appearance.tint_opacity))
-        .unwrap_or(ColorRgba {
-            r: 0x1C,
-            g: 0x1C,
-            b: 0x22,
-            a: (appearance.tint_opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
-        });
+fn compute_segment_border_color(appearance: &AppearanceConfig) -> D2D1_COLOR_F {
+    let trimmed = appearance.border_color.trim();
+    if !trimmed.eq_ignore_ascii_case("#3A3A44") {
+        let hex = trimmed.strip_prefix('#').unwrap_or("");
+        let alpha_override = if hex.len() == 6 { Some(0.65) } else { None };
+        if let Some(parsed) = ColorRgba::parse_hex(trimmed, alpha_override) {
+            return parsed.to_d2d_straight();
+        }
+    }
+    if appearance.dark_mode {
+        rgba_f(1.0, 1.0, 1.0, 0.12)
+    } else {
+        rgba_f(0.0, 0.0, 0.0, 0.10)
+    }
+}
 
-    match appearance.backdrop {
-        BackdropMode::SwcaAcrylic => rgba_f(0.0, 0.0, 0.0, 0.0),
-        BackdropMode::DwmAcrylic | BackdropMode::Mica => {
-            // Leave headroom so DWM Acrylic / Mica blur shows cleanly behind the tint.
-            let translucent_a =
-                (appearance.tint_opacity.clamp(0.0, 1.0) * 0.65 * 255.0).round() as u8;
-            ColorRgba {
+/// Clears/fills the segment surface in sync with `CornerClipMode` and draws the 1.0 DIP
+/// anti-aliased Direct2D border (inset `0.5 DIP`) using the exact effective corner radius:
+/// - `LayeredSolid` (`Solid`): transparent clear + anti-aliased premultiplied rounded fill (`0..=height/2`).
+/// - `DwmAcrylic` / `Mica`: transparent clear + translucent tint rounded fill using quantized `0 / 4 / 8 DIP`.
+/// - `SwcaAcrylic`: transparent clear so SWCA provides blur + tint, with quantized `0 / 4 / 8 DIP` border.
+unsafe fn paint_segment_background_and_border(
+    rt: &ID2D1RenderTarget,
+    appearance: &AppearanceConfig,
+    width_dip: f32,
+    height_dip: f32,
+) {
+    let (clip_mode, eff_radius) = resolve_segment_corner_mode_and_radius(
+        appearance.corner_radius_dip,
+        height_dip,
+        appearance.backdrop,
+    );
+    let base = resolve_segment_tint(appearance);
+
+    let transparent = rgba_f(0.0, 0.0, 0.0, 0.0);
+    rt.Clear(Some(&transparent));
+
+    match clip_mode {
+        CornerClipMode::LayeredSolid => {
+            // Solid mode draws directly into the premultiplied alpha DIB with anti-aliased
+            // corners up to full capsule; transparent corner pixels pass clicks through.
+            let solid_straight = ColorRgba {
                 r: base.r,
                 g: base.g,
                 b: base.b,
-                a: translucent_a,
+                a: 255,
             }
-            .to_d2d_premultiplied()
+            .to_d2d_straight();
+            if let Ok(bg_brush) = rt.CreateSolidColorBrush(&solid_straight, None) {
+                let bg_rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: width_dip.max(1.0),
+                        bottom: height_dip.max(1.0),
+                    },
+                    radiusX: eff_radius,
+                    radiusY: eff_radius,
+                };
+                rt.FillRoundedRectangle(&bg_rect, &bg_brush);
+            }
         }
-        BackdropMode::Solid => ColorRgba {
-            r: base.r,
-            g: base.g,
-            b: base.b,
-            a: 255,
+        CornerClipMode::NativeSquare | CornerClipMode::NativeSmall | CornerClipMode::NativeRound => {
+            if !segment_uses_swca_acrylic(appearance.backdrop) {
+                // DwmAcrylic / Mica: leave headroom for native blur while matching the quantized
+                // 0 / 4 / 8 DIP native DWM corner radius.
+                let translucent_a =
+                    (appearance.tint_opacity.clamp(0.0, 1.0) * 0.65 * 255.0).round() as u8;
+                if translucent_a > 0 {
+                    let tint_straight = ColorRgba {
+                        r: base.r,
+                        g: base.g,
+                        b: base.b,
+                        a: translucent_a,
+                    }
+                    .to_d2d_straight();
+                    if let Ok(bg_brush) = rt.CreateSolidColorBrush(&tint_straight, None) {
+                        let bg_rect = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: 0.0,
+                                top: 0.0,
+                                right: width_dip.max(1.0),
+                                bottom: height_dip.max(1.0),
+                            },
+                            radiusX: eff_radius,
+                            radiusY: eff_radius,
+                        };
+                        rt.FillRoundedRectangle(&bg_rect, &bg_brush);
+                    }
+                }
+            }
         }
-        .to_d2d_premultiplied(),
+    }
+
+    if appearance.show_border {
+        let border_color = compute_segment_border_color(appearance);
+        if let Ok(border_brush) = rt.CreateSolidColorBrush(&border_color, None) {
+            let inset = 0.5;
+            let max_stroke_radius = ((height_dip.min(width_dip) - inset * 2.0) * 0.5).max(0.0);
+            let stroke_radius = (eff_radius - inset).clamp(0.0, max_stroke_radius);
+            let frame = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: inset,
+                    top: inset,
+                    right: (width_dip - inset).max(inset),
+                    bottom: (height_dip - inset).max(inset),
+                },
+                radiusX: stroke_radius,
+                radiusY: stroke_radius,
+            };
+            rt.DrawRoundedRectangle(&frame, &border_brush, 1.0, None);
+        }
     }
 }

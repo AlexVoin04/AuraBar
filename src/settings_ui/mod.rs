@@ -37,8 +37,8 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -484,6 +484,16 @@ fn create_dwrite_format(
         } else {
             DWRITE_WORD_WRAPPING_NO_WRAP
         });
+        if !wrap && align == DWRITE_TEXT_ALIGNMENT_LEADING {
+            if let Ok(ellipsis) = ctx.dwrite_factory.CreateEllipsisTrimmingSign(&fmt) {
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = fmt.SetTrimming(&trimming, &ellipsis);
+            }
+        }
     }
     Some(fmt)
 }
@@ -2772,5 +2782,99 @@ mod tests {
         drop(guard);
         assert!(!is_settings_window_open());
         assert_eq!(ACTIVE_SETTINGS_HWND.with(Cell::get), 0);
+    }
+
+    #[test]
+    fn corner_radius_control_adapts_to_backdrop_and_preserves_solid_radius() {
+        let mut cfg = AuraConfig::default();
+        let sys = sample_sys();
+
+        // 1. Solid mode -> Slider 0..=24, and setting 20.0 works.
+        cfg.appearance.backdrop = BackdropMode::Solid;
+        assert!(apply_slider_value(&mut cfg, SettingId::CornerRadiusDip, 20.0));
+        assert_eq!(cfg.appearance.corner_radius_dip, 20.0);
+
+        let solid_items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, false);
+        let solid_corner = solid_items.iter().find_map(|it| match it {
+            ContentItem::SettingCard {
+                id: SettingId::CornerRadiusDip,
+                control,
+                ..
+            } => Some(control.clone()),
+            _ => None,
+        });
+        assert!(matches!(
+            solid_corner,
+            Some(ControlKind::Slider {
+                value,
+                min,
+                max,
+                step,
+                ..
+            }) if (value - 20.0).abs() < 1e-4
+                && min == 0.0
+                && max == 24.0
+                && step == 1.0
+        ));
+
+        // 2. Switching Solid -> DwmAcrylic preserves corner_radius_dip = 20.0 and switches to
+        //    Segmented ["0 px", "4 px", "8 px"] with index 2 ("8 px") selected.
+        assert!(apply_segment_select(&mut cfg, SettingId::BackdropMode, 0));
+        assert_eq!(cfg.appearance.backdrop, BackdropMode::DwmAcrylic);
+        assert_eq!(cfg.appearance.corner_radius_dip, 20.0);
+
+        for backdrop in [
+            BackdropMode::DwmAcrylic,
+            BackdropMode::Mica,
+            BackdropMode::SwcaAcrylic,
+        ] {
+            cfg.appearance.backdrop = backdrop;
+            let blur_items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, false);
+            let blur_corner = blur_items.iter().find_map(|it| match it {
+                ContentItem::SettingCard {
+                    id: SettingId::CornerRadiusDip,
+                    control,
+                    ..
+                } => Some(control.clone()),
+                _ => None,
+            });
+            assert_eq!(
+                blur_corner,
+                Some(ControlKind::Segmented {
+                    options: &["0 px", "4 px", "8 px"],
+                    selected: 2,
+                })
+            );
+        }
+
+        // 3. Explicit click on "4 px" updates corner_radius_dip to 4.0.
+        assert!(apply_segment_select(&mut cfg, SettingId::CornerRadiusDip, 1));
+        assert_eq!(cfg.appearance.corner_radius_dip, 4.0);
+
+        // 4. Layout preserves >= 12 DIP gap between subtitle text_rect and every control.
+        let layout = compute_settings_layout(
+            SETTINGS_CLIENT_WIDTH_DIP,
+            SETTINGS_CLIENT_HEIGHT_DIP,
+            &solid_items,
+        );
+        for placed in &layout.placed_items {
+            let Some(ctrl) = &placed.control_layout else {
+                continue;
+            };
+            let ctrl_left = match ctrl {
+                ControlLayout::Toggle { track } => track.left,
+                ControlLayout::Segmented { frame, .. } => frame.left,
+                ControlLayout::Stepper { frame, .. } => frame.left,
+                ControlLayout::Slider { value_rect, .. } => value_rect.left,
+                ControlLayout::ColorPicker { hex_rect, .. } => hex_rect.left,
+                ControlLayout::ActionButton { button } => button.left,
+            };
+            assert!(
+                ctrl_left - placed.text_rect.right >= 12.0 - 1e-4,
+                "text_rect right ({}) too close to control left ({})",
+                placed.text_rect.right,
+                ctrl_left
+            );
+        }
     }
 }
