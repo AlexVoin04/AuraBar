@@ -1676,12 +1676,14 @@ pub fn end_temporary_tray_menu_work_area() -> bool {
     ok
 }
 
-/// Returns `true` when at least one connected monitor currently has `rcWork != rcMonitor`.
+/// Returns `true` when at least one non-fullscreen connected monitor currently has
+/// `rcWork != rcMonitor`.
 pub fn any_monitor_work_area_needs_release() -> bool {
     let (monitors, count) = collect_monitor_work_areas();
-    monitors[..count]
-        .iter()
-        .any(|&(_, mon_rect, work_rect)| monitor_work_area_needs_release(mon_rect, work_rect))
+    monitors[..count].iter().any(|&(hmon, mon_rect, work_rect)| {
+        !crate::shyness::occlusion::is_monitor_fullscreen_now(hmon)
+            && monitor_work_area_needs_release(mon_rect, work_rect)
+    })
 }
 
 const PROGMAN_W: &[u16] = &[b'P' as u16, b'r' as u16, b'o' as u16, b'g' as u16, b'm' as u16, b'a' as u16, b'n' as u16];
@@ -1748,6 +1750,9 @@ unsafe extern "system" fn refresh_maximized_windows_enum_proc(hwnd: HWND, lparam
     }
 
     let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if crate::shyness::occlusion::is_monitor_fullscreen_now(hmon) {
+        return BOOL(1);
+    }
     let mut mi = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -1972,12 +1977,13 @@ pub fn refresh_maximized_windows_for_full_work_area() -> usize {
 }
 
 /// Logs actual `GetMonitorInfoW().rcMonitor` and `rcWork` for every connected display and
-/// returns `(total_monitors, shrunk_monitors)`.
+/// returns `(total_monitors, shrunk_non_fullscreen_monitors)`.
 fn log_current_monitor_work_areas(phase: &str, use_info_level: bool) -> (usize, usize) {
     let (monitors, count) = collect_monitor_work_areas();
     let mut shrunk = 0usize;
     for &(hmon, mon_rect, work_rect) in &monitors[..count] {
-        let needs_release = monitor_work_area_needs_release(mon_rect, work_rect);
+        let fullscreen = crate::shyness::occlusion::is_monitor_fullscreen_now(hmon);
+        let needs_release = !fullscreen && monitor_work_area_needs_release(mon_rect, work_rect);
         if needs_release {
             shrunk += 1;
         }
@@ -1989,6 +1995,7 @@ fn log_current_monitor_work_areas(phase: &str, use_info_level: bool) -> (usize, 
                 hmonitor = format_args!("0x{:X}", hmon.0 as isize),
                 rcMonitor = ?mon_rect,
                 rcWork = ?work_rect,
+                fullscreen,
                 full = !needs_release,
                 "Monitor work area status"
             );
@@ -1999,6 +2006,7 @@ fn log_current_monitor_work_areas(phase: &str, use_info_level: bool) -> (usize, 
                 hmonitor = format_args!("0x{:X}", hmon.0 as isize),
                 rcMonitor = ?mon_rect,
                 rcWork = ?work_rect,
+                fullscreen,
                 full = !needs_release,
                 "Monitor work area status"
             );
@@ -2012,6 +2020,9 @@ fn log_current_monitor_work_areas(phase: &str, use_info_level: bool) -> (usize, 
 /// `SPIF_SENDCHANGE`, so `explorer.exe` does not roll `rcWork.bottom` back to `1032` and
 /// `ABS_AUTOHIDE` is never enabled).
 ///
+/// Strictly skips monitors with an active fullscreen game/application so Exclusive Fullscreen
+/// mode is never disrupted (including during `WM_DISPLAYCHANGE` resolution switches).
+///
 /// Returns `(monitors_updated, rate_limited)`.
 fn apply_full_monitor_work_areas(respect_limiter: bool) -> (usize, bool) {
     if is_temporary_tray_menu_work_area_active() {
@@ -2022,9 +2033,10 @@ fn apply_full_monitor_work_areas(respect_limiter: bool) -> (usize, bool) {
     };
 
     let (monitors, mon_count) = collect_monitor_work_areas();
-    let any_shrunk = monitors[..mon_count]
-        .iter()
-        .any(|&(_, mon_rect, cur_work)| monitor_work_area_needs_release(mon_rect, cur_work));
+    let any_shrunk = monitors[..mon_count].iter().any(|&(hmon, mon_rect, cur_work)| {
+        !crate::shyness::occlusion::is_monitor_fullscreen_now(hmon)
+            && monitor_work_area_needs_release(mon_rect, cur_work)
+    });
 
     if respect_limiter {
         let now = unsafe { GetTickCount64() };
@@ -2051,6 +2063,13 @@ fn apply_full_monitor_work_areas(respect_limiter: bool) -> (usize, bool) {
 
     let mut changed = 0usize;
     for &(hmon, mon_rect, cur_work) in &monitors[..mon_count] {
+        if crate::shyness::occlusion::is_monitor_fullscreen_now(hmon) {
+            debug!(
+                hmonitor = format_args!("0x{:X}", hmon.0 as isize),
+                "Skipping SPI_SETWORKAREA while fullscreen application is active on monitor"
+            );
+            continue;
+        }
         let tb_rect = find_taskbar_rect_for_monitor(hmon, &taskbars[..tb_count], false);
         let orig_work = if cur_work == mon_rect && !autohide {
             compute_default_work_area_for_monitor(mon_rect, tb_rect, false)
@@ -2513,7 +2532,9 @@ fn hide_native_taskbar(release_work_area: bool) {
 
     let (handles, count) = collect_native_taskbars();
     for &(hwnd, is_primary) in &handles[..count] {
-        suppress_native_taskbar_hwnd(hwnd, is_primary);
+        if !is_hwnd_already_suppressed(hwnd, is_primary) {
+            suppress_native_taskbar_hwnd(hwnd, is_primary);
+        }
     }
 
     // Release full-monitor work area via SPI_SETWORKAREA (fWinIni = 0, NO SPIF_SENDCHANGE)
@@ -3193,7 +3214,9 @@ pub fn rehide_native_taskbar_if_active() {
 
     let (handles, count) = collect_native_taskbars();
     for &(hwnd, is_primary) in &handles[..count] {
-        suppress_native_taskbar_hwnd(hwnd, is_primary);
+        if !is_hwnd_already_suppressed(hwnd, is_primary) {
+            suppress_native_taskbar_hwnd(hwnd, is_primary);
+        }
     }
 
     if RELEASE_WORK_AREA.load(Ordering::SeqCst) {

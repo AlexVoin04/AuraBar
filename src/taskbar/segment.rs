@@ -280,10 +280,43 @@ impl SegmentWindow {
         render_ctx: Rc<RenderContext>,
         icon_cache: Rc<RefCell<IconCache>>,
     ) -> Result<Self> {
+        Self::create_with_visibility(
+            kind,
+            hmonitor_raw,
+            coordinator_hwnd,
+            rect,
+            dpi,
+            label,
+            appearance,
+            preset,
+            render_ctx,
+            icon_cache,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_visibility(
+        kind: SegmentKind,
+        hmonitor_raw: isize,
+        coordinator_hwnd: HWND,
+        rect: RectPx,
+        dpi: u32,
+        label: String,
+        appearance: AppearanceConfig,
+        preset: SizePreset,
+        render_ctx: Rc<RenderContext>,
+        icon_cache: Rc<RefCell<IconCache>>,
+        initially_visible: bool,
+    ) -> Result<Self> {
         ensure_segment_class_registered();
 
         let hinstance = unsafe { GetModuleHandleW(None)? };
-        let ex_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+        let ex_style = if initially_visible {
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE
+        } else {
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        };
         let style = WS_POPUP;
 
         let hwnd = unsafe {
@@ -339,13 +372,29 @@ impl SegmentWindow {
         let window = Self {
             hwnd,
             rect,
-            visible: true,
+            visible: initially_visible,
             click_through: false,
             lowered_notopmost: Cell::new(false),
         };
-        window.invalidate();
-        window.show();
+        if initially_visible {
+            window.invalidate();
+            window.show();
+        }
         Ok(window)
+    }
+
+    /// Immediately hides this segment with `SW_HIDE` without calling `SetWindowPos` or touching
+    /// Z-order (used when a fullscreen game/application takes over this monitor).
+    pub fn hide_for_fullscreen(&mut self) {
+        self.visible = false;
+        if self.hwnd.is_invalid() || !unsafe { IsWindow(Some(self.hwnd)).as_bool() } {
+            return;
+        }
+        unsafe {
+            if IsWindowVisible(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
     }
 
     /// Updates segment geometry with a vertical slide offset and visibility flag while
@@ -388,26 +437,33 @@ impl SegmentWindow {
         }
 
         if rect_changed || (vis_changed && visible) {
-            let z_after = if self.lowered_notopmost.get() {
-                HWND_NOTOPMOST
-            } else {
-                HWND_TOPMOST
-            };
             unsafe {
-                let flags = if visible {
-                    SWP_SHOWWINDOW | SWP_NOACTIVATE
+                if visible {
+                    let z_after = if self.lowered_notopmost.get() {
+                        HWND_NOTOPMOST
+                    } else {
+                        HWND_TOPMOST
+                    };
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(z_after),
+                        target_rect.left,
+                        target_rect.top,
+                        target_rect.width().max(1),
+                        target_rect.height().max(1),
+                        SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                    );
                 } else {
-                    SWP_NOACTIVATE
-                };
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(z_after),
-                    target_rect.left,
-                    target_rect.top,
-                    target_rect.width().max(1),
-                    target_rect.height().max(1),
-                    flags,
-                );
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        target_rect.left,
+                        target_rect.top,
+                        target_rect.width().max(1),
+                        target_rect.height().max(1),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
             }
             self.rect = target_rect;
         }
@@ -436,26 +492,33 @@ impl SegmentWindow {
         let moved = target_rect.left != self.rect.left || target_rect.top != self.rect.top;
 
         if moved || (vis_changed && visible) {
-            let z_after = if self.lowered_notopmost.get() {
-                HWND_NOTOPMOST
-            } else {
-                HWND_TOPMOST
-            };
             unsafe {
-                let flags = if visible {
-                    SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE
+                if visible {
+                    let z_after = if self.lowered_notopmost.get() {
+                        HWND_NOTOPMOST
+                    } else {
+                        HWND_TOPMOST
+                    };
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(z_after),
+                        target_rect.left,
+                        target_rect.top,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                    );
                 } else {
-                    SWP_NOSIZE | SWP_NOACTIVATE
-                };
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(z_after),
-                    target_rect.left,
-                    target_rect.top,
-                    0,
-                    0,
-                    flags,
-                );
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        target_rect.left,
+                        target_rect.top,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
             }
             self.rect = target_rect;
         }

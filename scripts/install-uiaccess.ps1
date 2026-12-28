@@ -449,7 +449,7 @@ $now = Get-Date
 $cert = Get-ChildItem -Path 'Cert:\LocalMachine\My' |
     Where-Object {
         $_.Subject -eq $CertSubject -and
-        $_.HasPrivateKey -and
+        $_.HasPrivateKey -eq $true -and
         $_.NotAfter -gt $now -and
         @($_.EnhancedKeyUsageList | Where-Object { $_.ObjectId -eq '1.3.6.1.5.5.7.3.3' }).Count -gt 0
     } |
@@ -457,6 +457,13 @@ $cert = Get-ChildItem -Path 'Cert:\LocalMachine\My' |
     Select-Object -First 1
 
 if ($null -eq $cert) {
+    $staleWithoutKey = @(Get-ChildItem -Path 'Cert:\LocalMachine\My' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Subject -eq $CertSubject -and $_.HasPrivateKey -ne $true })
+    foreach ($broken in $staleWithoutKey) {
+        Write-Host "Removing certificate without private key from Cert:\LocalMachine\My ($($broken.Thumbprint))..."
+        Remove-Item -Path $broken.PSPath -Force
+    }
+
     Write-Host "Creating self-signed Code Signing certificate ($CertSubject)..."
     $cert = New-SelfSignedCertificate `
         -Type CodeSigningCert `
@@ -499,9 +506,42 @@ if ($PSCommandPath -and (-not ($PSCommandPath -ieq $UninstallScript))) {
     Write-Host "Copied uninstaller script to: $UninstallScript"
 }
 
-# 5. Sign and verify the installed binary.
+# 5. Sign and verify the installed binary (retry on transient AV file locks such as 360 Total Security / Defender).
 Write-Host "Signing $TargetExe..."
-$null = Set-AuthenticodeSignature -FilePath $TargetExe -Certificate $cert -HashAlgorithm SHA256
+$maxSignAttempts = 5
+$signRetryDelayMs = 400
+$signResult = $null
+$lastSignError = $null
+for ($attempt = 1; $attempt -le $maxSignAttempts; $attempt++) {
+    $lastSignError = $null
+    try {
+        $signResult = Set-AuthenticodeSignature -FilePath $TargetExe -Certificate $cert -HashAlgorithm SHA256
+    } catch {
+        $signResult = $null
+        $lastSignError = $_.Exception.Message
+    }
+
+    if ($null -ne $signResult -and $signResult.Status -eq 'Valid') {
+        break
+    }
+
+    if ($attempt -lt $maxSignAttempts) {
+        $statusText = if ($null -ne $signResult) {
+            "$($signResult.Status) ($($signResult.StatusMessage))"
+        } else {
+            $lastSignError
+        }
+        Write-Host "Signing attempt $attempt/$maxSignAttempts did not return Valid ($statusText); retrying in ${signRetryDelayMs}ms..."
+        Start-Sleep -Milliseconds $signRetryDelayMs
+    }
+}
+
+if ($null -eq $signResult) {
+    throw "Set-AuthenticodeSignature failed for $TargetExe after $maxSignAttempts attempts: $lastSignError"
+}
+if ($signResult.Status -ne 'Valid') {
+    throw "Set-AuthenticodeSignature failed for $TargetExe after $maxSignAttempts attempts. Status: $($signResult.Status) ($($signResult.StatusMessage))"
+}
 
 $signature = Get-AuthenticodeSignature -FilePath $TargetExe
 if ($signature.Status -ne 'Valid') {

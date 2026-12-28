@@ -344,7 +344,10 @@ fn rebuild_for_display_or_power(hwnd: HWND, state: &mut CoordinatorState, rehide
         .sync_windows(st.window_tracker.windows());
     st.taskbar_manager.evaluate_occlusions();
     st.taskbar_manager.handle_display_or_power_reset();
-    if rehide_native && is_work_area_release_active() {
+    if rehide_native
+        && is_work_area_release_active()
+        && any_monitor_work_area_needs_release()
+    {
         state.work_area_verify_reason = "display_or_power_verify";
         state.work_area_verify_armed = true;
         unsafe {
@@ -934,7 +937,8 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         let critical_or_active_overlay = delta.critical_overlay_event
                             || state
                                 .taskbar_manager
-                                .active_overlay_affected_by_events(&events, delta.foreground_changed);
+                                .active_overlay_affected_by_events(&events, delta.foreground_changed)
+                            || state.taskbar_manager.has_fullscreen_transition_pending();
                         let needs_post_verify = delta.minimize_changed
                             || delta.foreground_changed
                             || delta.cloak_changed
@@ -1004,6 +1008,10 @@ unsafe extern "system" fn coordinator_wnd_proc(
                             }
                         }
                     } else if delta.foreground_changed {
+                        if state.taskbar_manager.has_fullscreen_transition_pending() {
+                            state.taskbar_manager.evaluate_occlusions();
+                            state.last_sync_occlusion_eval = Some(Instant::now());
+                        }
                         state.taskbar_manager.on_foreground_changed();
                     }
                 }

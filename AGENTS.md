@@ -52,6 +52,8 @@
 - Не вызывать `SetWindowPos` на `Shell_InputSwitchTopLevelWindow` (`Win+Space`): при перекрытии только правый сегмент уступает `HWND_NOTOPMOST`.
 - Для `Search` (`Win+S`) сохранён автоподъём `lift_shell_overlay_above_bar`.
 - Поддерживать self-healing `HWND_TOPMOST` для видимых сегментов и жёсткие инварианты `EdgeTriggerWindow` при входе в `Hidden` (триггер активен только в `Hidden`/`Peeking`, скрыт в `Visible`/`Showing`/`Hiding`).
+- **Полноэкранные игры (`fullscreen_active`):** при активной полноэкранной игре/приложении на мониторе (`SHQueryUserNotificationState` + геометрическая проверка foreground-окна, исключая обычные развёрнутые `IsZoomed` окна с `WS_CAPTION | WS_THICKFRAME`) всегда (даже при `shyness.enabled == false`, кроме открытых `Start`/`Search`/`TaskView`/`InputSwitcher`) немедленно скрывать (`SW_HIDE`) все `SegmentWindow` и `EdgeTriggerWindow` этого монитора.
+- На полноэкранном мониторе строго запрещены любые `SetWindowPos(..., HWND_TOPMOST)`, `SWP_SHOWWINDOW`, `self_heal_visible_segments_topmost`, `reassert_topmost_after_native_taskbar_event` и `SPI_SETWORKAREA` (включая `WM_DISPLAYCHANGE`); скрытый прокси `TrayIconHost` (`Shell_TrayWnd` + `TrayNotifyWnd`) обязан иметь `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`.
 - Coalescing окклюзии обязан учитывать `active_overlay_affected_by_events` (обходить debounce только когда события затрагивают активный или ожидаемый оверлей).
 
 ### `RefCell`, модальность, раскладка, настройки и тултипы

@@ -67,12 +67,13 @@ use crate::config::{AuraConfig, OverflowStyle};
 use crate::render::icons::IconCache;
 use crate::render::RenderContext;
 use crate::shyness::occlusion::{
+    detect_foreground_fullscreen_monitor, does_overlay_bypass_fullscreen,
     evaluate_monitors_occlusion_with_hints_and_pending, find_primary_input_switcher_hwnd,
     find_shell_overlay_window, is_explorer_exe, is_input_switcher_dismiss_class,
-    lift_shell_overlay_above_bar, reposition_shell_overlay_window_aligned,
-    set_overflow_donor_probe_active, ActiveShellOverlay, LiftOverlayOutcome,
-    MonitorOcclusionTarget, OcclusionEvaluation, OverlayHorizontalAlign, ShellOverlayKind,
-    ShellOverlayWindowInfo, LIFTED_OVERLAY_GAP_PX,
+    lift_shell_overlay_above_bar, query_user_notification_state,
+    reposition_shell_overlay_window_aligned, set_overflow_donor_probe_active, ActiveShellOverlay,
+    FullscreenMonitorInfo, LiftOverlayOutcome, MonitorOcclusionTarget, OcclusionEvaluation,
+    OverlayHorizontalAlign, ShellOverlayKind, ShellOverlayWindowInfo, LIFTED_OVERLAY_GAP_PX,
 };
 use crate::shyness::trigger::{EdgeTriggerWindow, TriggerUiEvent};
 use crate::shyness::{
@@ -126,8 +127,9 @@ use crate::tray::uia_fallback::{
 use crate::tray::{HostOverflowSlot, TrayService};
 use crate::win32::dpi::{dip_to_px, dpi_to_scale};
 use crate::win32::failsafe::{
-    find_explorer_shell_tray_wnd, is_overflow_donor_active, is_shell_tray_hit_test_active,
-    is_shell_tray_wake_active, requires_temporary_work_area_for_tray_menu,
+    any_monitor_work_area_needs_release, find_explorer_shell_tray_wnd, is_overflow_donor_active,
+    is_shell_tray_hit_test_active, is_shell_tray_wake_active, is_work_area_release_active,
+    request_work_area_verify_on_coordinator, requires_temporary_work_area_for_tray_menu,
     set_shell_tray_hit_testable, sleep_shell_tray_after_overflow_wake, wake_shell_tray_invisibly,
     NativeTaskbarGuard,
 };
@@ -522,6 +524,13 @@ pub fn compute_segment_zorder_policy(tray_menu_yielding_zorder: bool) -> Segment
     }
 }
 
+/// Pure guard deciding whether any `SetWindowPos(..., HWND_TOPMOST)` or `SWP_SHOWWINDOW`
+/// operation is permitted on a monitor. Always returns `false` while a fullscreen game/app is
+/// active on that monitor.
+pub fn should_allow_monitor_topmost(fullscreen_active: bool) -> bool {
+    !fullscreen_active
+}
+
 /// Pure predicate deciding whether `on_foreground_changed` / popup-close self-healing may
 /// re-assert `HWND_TOPMOST` for a specific segment without interfering with an active popup menu.
 pub fn should_self_heal_segment_topmost(
@@ -534,6 +543,23 @@ pub fn should_self_heal_segment_topmost(
         && !segment_yielding_zorder
         && !popup_menu_open
         && !foreground_is_win32_menu
+}
+
+/// Extends [`should_self_heal_segment_topmost`] with hard fullscreen-monitor suppression.
+pub fn should_allow_monitor_self_heal_topmost(
+    state: ShynessState,
+    segment_yielding_zorder: bool,
+    popup_menu_open: bool,
+    foreground_is_win32_menu: bool,
+    fullscreen_active: bool,
+) -> bool {
+    should_allow_monitor_topmost(fullscreen_active)
+        && should_self_heal_segment_topmost(
+            state,
+            segment_yielding_zorder,
+            popup_menu_open,
+            foreground_is_win32_menu,
+        )
 }
 
 /// Required atomic exit ordering when terminating a pinned tray icon RMB context-menu session.
@@ -748,6 +774,8 @@ pub struct MonitorTaskbar {
     trigger: EdgeTriggerWindow,
     shyness: ShynessStateMachine,
     last_executed_state: ShynessState,
+    fullscreen_active: bool,
+    fullscreen_info: Option<FullscreenMonitorInfo>,
     popup_locked: bool,
     overlay_locked: bool,
     hovered_segments_mask: u8,
@@ -771,6 +799,7 @@ impl MonitorTaskbar {
         tray_snapshot: &TrayVisualSnapshot,
         render_ctx: &Rc<RenderContext>,
         icon_cache: &Rc<RefCell<IconCache>>,
+        initially_fullscreen: Option<FullscreenMonitorInfo>,
     ) -> Result<Self> {
         let (_, center_w, _) = stage1_desired_widths(monitor.is_primary);
         let right_plan = build_right_items(
@@ -787,9 +816,10 @@ impl MonitorTaskbar {
             center_w,
             desired_right_dip,
         );
+        let initially_visible = initially_fullscreen.is_none();
 
         let left = match base_layout.left {
-            Some(rect) => Some(SegmentWindow::create(
+            Some(rect) => Some(SegmentWindow::create_with_visibility(
                 SegmentKind::Left,
                 monitor.hmonitor_raw,
                 coordinator_hwnd,
@@ -800,11 +830,12 @@ impl MonitorTaskbar {
                 config.taskbar.size_preset,
                 Rc::clone(render_ctx),
                 Rc::clone(icon_cache),
+                initially_visible,
             )?),
             None => None,
         };
 
-        let center = SegmentWindow::create(
+        let center = SegmentWindow::create_with_visibility(
             SegmentKind::Center,
             monitor.hmonitor_raw,
             coordinator_hwnd,
@@ -815,11 +846,12 @@ impl MonitorTaskbar {
             config.taskbar.size_preset,
             Rc::clone(render_ctx),
             Rc::clone(icon_cache),
+            initially_visible,
         )?;
 
         let (right, right_items) = match (base_layout.right, right_plan) {
             (Some(rect), Some(plan)) => {
-                let mut win = SegmentWindow::create(
+                let mut win = SegmentWindow::create_with_visibility(
                     SegmentKind::Right,
                     monitor.hmonitor_raw,
                     coordinator_hwnd,
@@ -830,6 +862,7 @@ impl MonitorTaskbar {
                     config.taskbar.size_preset,
                     Rc::clone(render_ctx),
                     Rc::clone(icon_cache),
+                    initially_visible,
                 )?;
                 win.set_right_model(plan.items.clone(), tray_snapshot.clone());
                 (Some(win), plan.items)
@@ -837,12 +870,16 @@ impl MonitorTaskbar {
             _ => (None, Vec::new()),
         };
 
-        let trigger = EdgeTriggerWindow::create(
+        let mut trigger = EdgeTriggerWindow::create(
             monitor.hmonitor_raw,
             coordinator_hwnd,
             monitor.bounds,
             config.shyness.trigger_height_px,
         )?;
+        let fullscreen_active = initially_fullscreen.is_some();
+        if fullscreen_active {
+            trigger.set_fullscreen_suppressed(true);
+        }
 
         Ok(Self {
             monitor,
@@ -853,6 +890,8 @@ impl MonitorTaskbar {
             trigger,
             shyness: ShynessStateMachine::new(config.shyness.clone()),
             last_executed_state: ShynessState::Visible,
+            fullscreen_active,
+            fullscreen_info: initially_fullscreen,
             popup_locked: false,
             overlay_locked: false,
             hovered_segments_mask: 0,
@@ -867,8 +906,65 @@ impl MonitorTaskbar {
         })
     }
 
+    fn enter_fullscreen(&mut self, coordinator_hwnd: HWND, info: FullscreenMonitorInfo) {
+        self.fullscreen_active = true;
+        self.fullscreen_info = Some(info);
+        self.kill_timers(coordinator_hwnd);
+        if let Some(left) = &mut self.left {
+            left.hide_for_fullscreen();
+        }
+        self.center.hide_for_fullscreen();
+        if let Some(right) = &mut self.right {
+            right.hide_for_fullscreen();
+        }
+        self.trigger.set_fullscreen_suppressed(true);
+    }
+
+    fn exit_fullscreen(&mut self, coordinator_hwnd: HWND, trigger_height_px: i32) {
+        self.fullscreen_active = false;
+        self.fullscreen_info = None;
+        self.trigger.set_fullscreen_suppressed(false);
+        self.trigger
+            .update_bounds(self.monitor.bounds, trigger_height_px);
+
+        if matches!(
+            self.shyness.state(),
+            ShynessState::Hidden | ShynessState::Peeking
+        ) {
+            self.trigger.set_active(true);
+            self.trigger
+                .set_fsm_hidden(self.shyness.state() == ShynessState::Hidden);
+        } else {
+            let y_off = self.current_y_offset_px();
+            let visible = self.is_slide_visible();
+            if let (Some(left), Some(rect)) = (&mut self.left, self.base_layout.left) {
+                left.set_rect_with_offset(rect, y_off, self.monitor.dpi_x, visible);
+                if visible && self.slide_progress_permille == 0 {
+                    left.ensure_visible_topmost(rect, 0);
+                }
+            }
+            self.center.set_rect_with_offset(
+                self.base_layout.center,
+                y_off,
+                self.monitor.dpi_x,
+                visible,
+            );
+            if visible && self.slide_progress_permille == 0 {
+                self.center.ensure_visible_topmost(self.base_layout.center, 0);
+            }
+            if let (Some(right), Some(rect)) = (&mut self.right, self.base_layout.right) {
+                right.set_rect_with_offset(rect, y_off, self.monitor.dpi_x, visible);
+                if visible && self.slide_progress_permille == 0 {
+                    right.ensure_visible_topmost(rect, 0);
+                }
+            }
+            self.sync_keep_alive_timer(coordinator_hwnd);
+        }
+    }
+
     fn is_right_segment_visible(&self) -> bool {
-        self.right.is_some()
+        !self.fullscreen_active
+            && self.right.is_some()
             && matches!(
                 self.shyness.state(),
                 ShynessState::Visible | ShynessState::Showing | ShynessState::Hiding
@@ -927,6 +1023,17 @@ impl MonitorTaskbar {
     }
 
     fn sync_keep_alive_timer(&mut self, coordinator_hwnd: HWND) {
+        if self.fullscreen_active {
+            if self.keep_alive_timer_active {
+                self.keep_alive_timer_active = false;
+                if !coordinator_hwnd.is_invalid() {
+                    unsafe {
+                        let _ = KillTimer(Some(coordinator_hwnd), self.keep_alive_timer_id);
+                    }
+                }
+            }
+            return;
+        }
         let should_poll = self.shyness.should_poll_keep_alive();
         if should_poll && !self.keep_alive_timer_active {
             // Mark active before polling immediately so nested calls never recurse.
@@ -965,6 +1072,9 @@ impl MonitorTaskbar {
     }
 
     fn execute_shyness_actions(&mut self, coordinator_hwnd: HWND, actions: Vec<ShynessAction>) {
+        if self.fullscreen_active {
+            return;
+        }
         let had_trigger_activate = actions
             .iter()
             .any(|a| matches!(a, ShynessAction::SetTriggerWindowActive(true)));
@@ -1132,11 +1242,13 @@ impl MonitorTaskbar {
         );
 
         let y_off = self.current_y_offset_px();
-        let visible = self.is_slide_visible();
+        let visible = !self.fullscreen_active && self.is_slide_visible();
 
         match (self.base_layout.left, &mut self.left) {
             (Some(rect), Some(win)) => {
-                win.set_rect_with_offset(rect, y_off, self.monitor.dpi_x, visible);
+                if !self.fullscreen_active {
+                    win.set_rect_with_offset(rect, y_off, self.monitor.dpi_x, visible);
+                }
             }
             (Some(rect), None) => {
                 let shifted = RectPx::new(
@@ -1145,7 +1257,7 @@ impl MonitorTaskbar {
                     rect.right,
                     rect.bottom + y_off,
                 );
-                if let Ok(mut win) = SegmentWindow::create(
+                if let Ok(mut win) = SegmentWindow::create_with_visibility(
                     SegmentKind::Left,
                     self.monitor.hmonitor_raw,
                     coordinator_hwnd,
@@ -1156,8 +1268,9 @@ impl MonitorTaskbar {
                     config.taskbar.size_preset,
                     Rc::clone(render_ctx),
                     Rc::clone(icon_cache),
+                    visible,
                 ) {
-                    if !visible {
+                    if !visible && !self.fullscreen_active {
                         win.set_slide_position(rect, y_off, false);
                     }
                     self.left = Some(win);
@@ -1170,12 +1283,16 @@ impl MonitorTaskbar {
             (None, None) => {}
         }
 
-        self.center
-            .set_rect_with_offset(self.base_layout.center, y_off, self.monitor.dpi_x, visible);
+        if !self.fullscreen_active {
+            self.center
+                .set_rect_with_offset(self.base_layout.center, y_off, self.monitor.dpi_x, visible);
+        }
 
         match (self.base_layout.right, right_plan, &mut self.right) {
             (Some(rect), Some(rplan), Some(win)) => {
-                win.set_rect_with_offset(rect, y_off, self.monitor.dpi_x, visible);
+                if !self.fullscreen_active {
+                    win.set_rect_with_offset(rect, y_off, self.monitor.dpi_x, visible);
+                }
                 self.right_items = rplan.items.clone();
                 win.set_right_model(rplan.items, tray_snapshot.clone());
             }
@@ -1186,7 +1303,7 @@ impl MonitorTaskbar {
                     rect.right,
                     rect.bottom + y_off,
                 );
-                if let Ok(mut win) = SegmentWindow::create(
+                if let Ok(mut win) = SegmentWindow::create_with_visibility(
                     SegmentKind::Right,
                     self.monitor.hmonitor_raw,
                     coordinator_hwnd,
@@ -1197,8 +1314,9 @@ impl MonitorTaskbar {
                     config.taskbar.size_preset,
                     Rc::clone(render_ctx),
                     Rc::clone(icon_cache),
+                    visible,
                 ) {
-                    if !visible {
+                    if !visible && !self.fullscreen_active {
                         win.set_slide_position(rect, y_off, false);
                     }
                     win.set_right_model(rplan.items.clone(), tray_snapshot.clone());
@@ -1228,6 +1346,9 @@ impl MonitorTaskbar {
     }
 
     fn assert_topmost(&self) {
+        if !should_allow_monitor_topmost(self.fullscreen_active) {
+            return;
+        }
         if let Some(left) = &self.left {
             left.assert_topmost();
         }
@@ -1241,12 +1362,18 @@ impl MonitorTaskbar {
     /// Lowers ONLY the right segment to `HWND_NOTOPMOST` so external tray context menus or native
     /// overflow flyouts sit above it; left and center segments NEVER drop from `HWND_TOPMOST`.
     fn set_right_notopmost(&self) {
+        if self.fullscreen_active {
+            return;
+        }
         if let Some(right) = &self.right {
             right.set_notopmost();
         }
     }
 
     fn self_heal_visible_segments_topmost(&self, right_yielding_zorder: bool) {
+        if !should_allow_monitor_topmost(self.fullscreen_active) {
+            return;
+        }
         let policy = compute_segment_zorder_policy(right_yielding_zorder);
         if policy.left_topmost {
             if let Some(left) = &self.left {
@@ -1511,6 +1638,9 @@ impl TaskbarManager {
         else {
             return;
         };
+        if primary.fullscreen_active {
+            return;
+        }
         let right_rect = primary.base_layout.right;
         let bar_top_px = right_rect.unwrap_or(primary.base_layout.center).top;
         let (primary_bar_rect, _) =
@@ -2081,7 +2211,7 @@ impl TaskbarManager {
     }
 
     fn execute_monitor_shyness_actions(&mut self, mon_idx: usize, actions: Vec<ShynessAction>) {
-        if mon_idx >= self.monitors.len() {
+        if mon_idx >= self.monitors.len() || self.monitors[mon_idx].fullscreen_active {
             return;
         }
         let prev_state = self.monitors[mon_idx].last_executed_state;
@@ -2642,10 +2772,33 @@ impl TaskbarManager {
         self.monitors.clear();
 
         let detected = enumerate_monitors();
+        let detected_fs = detect_foreground_fullscreen_monitor();
         info!(count = detected.len(), "Building taskbar segments for monitors");
         let snap = self.current_tray_snapshot();
 
         for (idx, mon) in detected.into_iter().enumerate() {
+            let mon_fs = detected_fs.as_ref().and_then(|fs| {
+                if fs.hmonitor_raw == mon.hmonitor_raw
+                    && !does_overlay_bypass_fullscreen(self.active_overlay, mon.hmonitor_raw)
+                {
+                    Some(fs.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(ref fs_info) = mon_fs {
+                info!(
+                    hmonitor = format_args!("0x{:X}", mon.hmonitor_raw),
+                    hwnd = format_args!("0x{:X}", fs_info.hwnd_raw),
+                    class = %fs_info.class_name,
+                    process = %fs_info.process_name,
+                    quns_state = ?fs_info.quns_state,
+                    style = format_args!("0x{:08X}", fs_info.style),
+                    is_zoomed = fs_info.is_zoomed,
+                    rect = ?fs_info.rect,
+                    "Monitor entered fullscreen suppression mode (monitor rebuild)"
+                );
+            }
             let tb = MonitorTaskbar::create(
                 idx,
                 mon,
@@ -2654,6 +2807,7 @@ impl TaskbarManager {
                 &snap,
                 &self.render_ctx,
                 &self.icon_cache,
+                mon_fs,
             )?;
             self.monitors.push(tb);
         }
@@ -2699,10 +2853,35 @@ impl TaskbarManager {
         self.sync_active_overlay_highlights();
     }
 
+    pub fn is_any_monitor_fullscreen(&self) -> bool {
+        self.monitors.iter().any(|tb| tb.fullscreen_active)
+    }
+
+    /// Lightweight foreground probe deciding whether any monitor is entering or exiting
+    /// fullscreen suppression right now (used by `AppCoordinator` to bypass burst coalescing).
+    pub fn has_fullscreen_transition_pending(&self) -> bool {
+        let live_fs_hmon = detect_foreground_fullscreen_monitor().map(|fs| fs.hmonitor_raw);
+        self.monitors.iter().any(|tb| {
+            let want_fs = live_fs_hmon == Some(tb.monitor.hmonitor_raw)
+                && !does_overlay_bypass_fullscreen(self.active_overlay, tb.monitor.hmonitor_raw);
+            want_fs != tb.fullscreen_active
+        })
+    }
+
     /// Re-asserts `HWND_TOPMOST` on AuraBar's trigger strips and visible segments after a native
     /// Windows taskbar window attempted to reveal itself behind AuraBar.
     pub fn reassert_topmost_after_native_taskbar_event(&self) {
+        let live_fs_hmon = detect_foreground_fullscreen_monitor().map(|fs| fs.hmonitor_raw);
         for tb in &self.monitors {
+            let mon_fs = tb.fullscreen_active
+                || (live_fs_hmon == Some(tb.monitor.hmonitor_raw)
+                    && !does_overlay_bypass_fullscreen(
+                        self.active_overlay,
+                        tb.monitor.hmonitor_raw,
+                    ));
+            if !should_allow_monitor_topmost(mon_fs) {
+                continue;
+            }
             let right_yielding = self.is_right_yielding_for_monitor(tb.monitor.hmonitor_raw);
             match tb.shyness.state() {
                 ShynessState::Hidden | ShynessState::Peeking => {
@@ -4434,11 +4613,64 @@ impl TaskbarManager {
         // InputSwitcher (Win+Space) before per-monitor topmost healing runs.
         self.apply_search_and_input_switcher_lift(&eval, entered_search, entered_input_switcher);
 
+        let coord = self.coordinator_hwnd;
+        let trigger_height_px = self.config.shyness.trigger_height_px;
+        let mut any_exited_fullscreen = false;
+        let mut fullscreen_iter = eval.fullscreen_monitors.into_iter();
         for (mon_idx, occluder) in eval.per_monitor.into_iter().enumerate() {
             if mon_idx >= self.monitors.len() {
                 break;
             }
             let mon_hmon = self.monitors[mon_idx].monitor.hmonitor_raw;
+            let raw_fs = fullscreen_iter.next().flatten();
+            let effective_fs = raw_fs
+                .filter(|_| !does_overlay_bypass_fullscreen(self.active_overlay, mon_hmon));
+
+            if let Some(fs_info) = effective_fs {
+                if !self.monitors[mon_idx].fullscreen_active {
+                    info!(
+                        hmonitor = format_args!("0x{:X}", mon_hmon),
+                        hwnd = format_args!("0x{:X}", fs_info.hwnd_raw),
+                        class = %fs_info.class_name,
+                        process = %fs_info.process_name,
+                        quns_state = ?fs_info.quns_state,
+                        style = format_args!("0x{:08X}", fs_info.style),
+                        is_zoomed = fs_info.is_zoomed,
+                        rect = ?fs_info.rect,
+                        "Monitor entered fullscreen suppression mode"
+                    );
+                    if self
+                        .tooltip_hover
+                        .last_hovered()
+                        .is_some_and(|(tip_hmon, _)| tip_hmon == mon_hmon)
+                    {
+                        self.cancel_tooltip();
+                    }
+                    self.monitors[mon_idx].enter_fullscreen(coord, fs_info);
+                } else {
+                    self.monitors[mon_idx].fullscreen_info = Some(fs_info);
+                }
+                continue;
+            } else if self.monitors[mon_idx].fullscreen_active {
+                let prev = self.monitors[mon_idx].fullscreen_info.clone();
+                let current_quns = query_user_notification_state();
+                info!(
+                    hmonitor = format_args!("0x{:X}", mon_hmon),
+                    hwnd = format_args!("0x{:X}", prev.as_ref().map_or(0, |p| p.hwnd_raw)),
+                    class = %prev.as_ref().map_or("", |p| p.class_name.as_str()),
+                    process = %prev.as_ref().map_or("", |p| p.process_name.as_str()),
+                    quns_state = ?current_quns,
+                    style = format_args!("0x{:08X}", prev.as_ref().map_or(0, |p| p.style)),
+                    is_zoomed = prev.as_ref().is_some_and(|p| p.is_zoomed),
+                    rect = ?prev.as_ref().map(|p| p.rect),
+                    overlay = ?self.active_overlay,
+                    "Monitor exited fullscreen suppression mode"
+                );
+                self.prepare_monitor_for_show(mon_idx);
+                self.monitors[mon_idx].exit_fullscreen(coord, trigger_height_px);
+                any_exited_fullscreen = true;
+            }
+
             let right_yielding = self.is_right_yielding_for_monitor(mon_hmon);
             let overlay_applies = self.active_overlay.applies_to_monitor(mon_hmon)
                 || (matches!(
@@ -4490,6 +4722,12 @@ impl TaskbarManager {
                 self.execute_monitor_shyness_actions(mon_idx, lock_acts);
             }
         }
+        if any_exited_fullscreen {
+            self.sync_host_proxy_bounds();
+            if is_work_area_release_active() && any_monitor_work_area_needs_release() {
+                request_work_area_verify_on_coordinator();
+            }
+        }
         if self.pending_supplemental_scan.is_none() && !self.rmb_fsm.is_donor_busy() {
             self.finish_overflow_wake_if_closed();
         } else {
@@ -4500,15 +4738,27 @@ impl TaskbarManager {
 
     /// Re-asserts Z-order after a foreground window switch:
     /// - ALWAYS keeps hidden/peeking monitors' 2px bottom trigger windows on top (even during
-    ///   an active context menu or overflow session).
+    ///   an active context menu or overflow session) — EXCEPT on monitors with an active
+    ///   fullscreen game/application.
     /// - Self-heals `HWND_TOPMOST` on visible/showing segments that are NOT intentionally yielding
-    ///   Z-order (never interfering with `AuraBarPopupMenuWindow` or a live `#32768` menu).
+    ///   Z-order (never interfering with `AuraBarPopupMenuWindow`, a live `#32768` menu, or a
+    ///   fullscreen game).
     pub fn on_foreground_changed(&self) {
         let popup_open = is_popup_menu_open();
         let fg = unsafe { GetForegroundWindow() };
         let fg_is_win32_menu = !fg.is_invalid() && window_class_name(fg) == "#32768";
+        let live_fs_hmon = detect_foreground_fullscreen_monitor().map(|fs| fs.hmonitor_raw);
 
         for tb in &self.monitors {
+            let mon_fs = tb.fullscreen_active
+                || (live_fs_hmon == Some(tb.monitor.hmonitor_raw)
+                    && !does_overlay_bypass_fullscreen(
+                        self.active_overlay,
+                        tb.monitor.hmonitor_raw,
+                    ));
+            if !should_allow_monitor_topmost(mon_fs) {
+                continue;
+            }
             let right_yielding = self.is_right_yielding_for_monitor(tb.monitor.hmonitor_raw);
             match tb.shyness.state() {
                 ShynessState::Hidden | ShynessState::Peeking => {
@@ -4517,11 +4767,12 @@ impl TaskbarManager {
                 state @ (ShynessState::Visible | ShynessState::Showing) => {
                     let policy = compute_segment_zorder_policy(right_yielding);
                     if policy.left_topmost
-                        && should_self_heal_segment_topmost(
+                        && should_allow_monitor_self_heal_topmost(
                             state,
                             false,
                             popup_open,
                             fg_is_win32_menu,
+                            mon_fs,
                         )
                     {
                         if let Some(left) = &tb.left {
@@ -4529,20 +4780,22 @@ impl TaskbarManager {
                         }
                     }
                     if policy.center_topmost
-                        && should_self_heal_segment_topmost(
+                        && should_allow_monitor_self_heal_topmost(
                             state,
                             false,
                             popup_open,
                             fg_is_win32_menu,
+                            mon_fs,
                         )
                     {
                         tb.center.self_heal_topmost();
                     }
-                    if should_self_heal_segment_topmost(
+                    if should_allow_monitor_self_heal_topmost(
                         state,
                         !policy.right_topmost,
                         popup_open,
                         fg_is_win32_menu,
+                        mon_fs,
                     ) {
                         if let Some(right) = &tb.right {
                             right.self_heal_topmost();
@@ -4557,6 +4810,9 @@ impl TaskbarManager {
     pub fn handle_display_or_power_reset(&mut self) {
         let len = self.monitors.len();
         for i in 0..len {
+            if self.monitors[i].fullscreen_active {
+                continue;
+            }
             let acts = self.monitors[i]
                 .shyness
                 .handle_event(ShynessEvent::DisplayOrPowerReset);
@@ -4571,6 +4827,9 @@ impl TaskbarManager {
             .iter()
             .position(|m| m.monitor.hmonitor_raw == event.hmonitor_raw)
         {
+            if self.monitors[mon_idx].fullscreen_active {
+                return;
+            }
             // Ignore stale trigger events whenever the trigger window is hidden.
             if !matches!(
                 self.monitors[mon_idx].shyness.state(),
@@ -4907,6 +5166,7 @@ impl TaskbarManager {
                 || self.pinned_menu_session.is_some()
                 || self.rmb_fsm.is_active()
                 || self.pending_supplemental_scan.is_some()
+                || self.is_any_monitor_fullscreen()
             {
                 if self.supplemental_scan_postpones < MAX_SUPPLEMENTAL_SCAN_POSTPONES {
                     self.supplemental_scan_postpones += 1;
@@ -5062,6 +5322,10 @@ impl TaskbarManager {
                 unsafe {
                     let _ = KillTimer(Some(coord), self.monitors[i].delay_timer_id);
                 }
+                if self.monitors[i].fullscreen_active {
+                    handled_mon_timer = true;
+                    break;
+                }
                 let acts = self.monitors[i]
                     .shyness
                     .handle_event(ShynessEvent::TimerTick);
@@ -5071,6 +5335,14 @@ impl TaskbarManager {
                 break;
             }
             if timer_id == self.monitors[i].anim_timer_id {
+                if self.monitors[i].fullscreen_active {
+                    unsafe {
+                        let _ = KillTimer(Some(coord), self.monitors[i].anim_timer_id);
+                    }
+                    self.monitors[i].anim_last_tick = None;
+                    handled_mon_timer = true;
+                    break;
+                }
                 let now = Instant::now();
                 let dt_ms = self.monitors[i]
                     .anim_last_tick
@@ -5088,7 +5360,9 @@ impl TaskbarManager {
                 break;
             }
             if timer_id == self.monitors[i].keep_alive_timer_id {
-                if self.monitors[i].shyness.should_poll_keep_alive() {
+                if !self.monitors[i].fullscreen_active
+                    && self.monitors[i].shyness.should_poll_keep_alive()
+                {
                     let acts = self.monitors[i].poll_keep_alive_actions();
                     self.execute_monitor_shyness_actions(i, acts);
                 } else {
@@ -6348,7 +6622,17 @@ impl TaskbarManager {
     }
 
     pub fn assert_topmost(&self) {
+        let live_fs_hmon = detect_foreground_fullscreen_monitor().map(|fs| fs.hmonitor_raw);
         for tb in &self.monitors {
+            let mon_fs = tb.fullscreen_active
+                || (live_fs_hmon == Some(tb.monitor.hmonitor_raw)
+                    && !does_overlay_bypass_fullscreen(
+                        self.active_overlay,
+                        tb.monitor.hmonitor_raw,
+                    ));
+            if !should_allow_monitor_topmost(mon_fs) {
+                continue;
+            }
             let right_yielding = self.is_right_yielding_for_monitor(tb.monitor.hmonitor_raw);
             if matches!(tb.shyness.state(), ShynessState::Hidden | ShynessState::Peeking) {
                 tb.trigger.assert_topmost_if_active();
@@ -7013,6 +7297,34 @@ mod tests {
             0,
             true,
             &unrelated_loc,
+            false,
+        ));
+    }
+
+    #[test]
+    fn fullscreen_active_suppresses_monitor_topmost_and_self_heal() {
+        assert!(!should_allow_monitor_topmost(true));
+        assert!(should_allow_monitor_topmost(false));
+
+        assert!(!should_allow_monitor_self_heal_topmost(
+            ShynessState::Visible,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_allow_monitor_self_heal_topmost(
+            ShynessState::Showing,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(should_allow_monitor_self_heal_topmost(
+            ShynessState::Visible,
+            false,
+            false,
+            false,
             false,
         ));
     }
