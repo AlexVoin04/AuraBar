@@ -97,6 +97,8 @@ jobs:
 
       - name: Run unit tests (default and uiaccess)
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = 'Stop'
           cargo test --target x86_64-pc-windows-msvc
           cargo test --lib --features uiaccess --target x86_64-pc-windows-msvc
 
@@ -187,7 +189,7 @@ jobs:
           $content = ($lines -join "`n") + "`n"
           [System.IO.File]::WriteAllText($sumsPath, $content, [System.Text.UTF8Encoding]::new($false))
 
-          Write-Host "Generated $sumsPath:"
+          Write-Host "Generated ${sumsPath}:"
           Get-Content -LiteralPath $sumsPath
 
       - name: Generate Russian release notes
