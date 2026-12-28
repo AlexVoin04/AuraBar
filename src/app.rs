@@ -21,18 +21,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::watcher::ConfigWatcher;
 use crate::config::AuraConfig;
 use crate::render::RenderContext;
+use crate::settings_ui::{
+    close_settings_window, open_or_focus_settings_window, sync_external_config_to_settings_window,
+    take_pending_settings_update, SettingsUi,
+};
 use crate::shyness::occlusion::ShellOverlayKind;
 use crate::shyness::trigger::drain_trigger_events;
 use crate::taskbar::segment::drain_segment_events;
 use crate::taskbar::window_tracker::WindowTracker;
 use crate::taskbar::{
-    show_fluent_popup_menu, show_overflow_grid_popup, OverflowGridAction, PendingPopup,
-    TaskbarManager, TIMER_CLOCK, TIMER_KEYBOARD_LAYOUT_POLL, TIMER_LAYOUT_SWITCH_VERIFY,
-    TIMER_OCCLUSION_DEBOUNCE, TIMER_OVERFLOW_DONOR_CLEANUP, TIMER_OVERFLOW_MENU_GUARD,
-    TIMER_OVERFLOW_RMB_STAGE, TIMER_OVERFLOW_VERIFY, TIMER_OVERLAY_REPOSITION_VERIFY,
-    TIMER_PINNED_MENU_WATCHDOG, TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_HOST_REBROADCAST,
-    TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN, TIMER_TRAY_TOOLTIP, TRAY_HOST_REBROADCAST_DELAY_MS,
-    TRAY_HOST_SUPPLEMENTAL_SCAN_DELAY_MS,
+    show_fluent_popup_menu, show_overflow_grid_popup, MenuCommandOutcome, OverflowGridAction,
+    PendingPopup, TaskbarManager, TIMER_CLOCK, TIMER_KEYBOARD_LAYOUT_POLL,
+    TIMER_LAYOUT_SWITCH_VERIFY, TIMER_OCCLUSION_DEBOUNCE, TIMER_OVERFLOW_DONOR_CLEANUP,
+    TIMER_OVERFLOW_MENU_GUARD, TIMER_OVERFLOW_RMB_STAGE, TIMER_OVERFLOW_VERIFY,
+    TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_PINNED_MENU_WATCHDOG, TIMER_SYSTEM_OVERLAY_SWITCH,
+    TIMER_TRAY_HOST_REBROADCAST, TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN, TIMER_TRAY_TOOLTIP,
+    TRAY_HOST_REBROADCAST_DELAY_MS, TRAY_HOST_SUPPLEMENTAL_SCAN_DELAY_MS,
 };
 use crate::tray::host::TrayClickKind;
 use crate::win32::app_visibility::AppVisibilityMonitor;
@@ -47,8 +51,9 @@ use crate::win32::failsafe::{
 };
 use crate::win32::{
     WM_APP_CONFIG_RELOADED, WM_APP_DPI_CHANGED, WM_APP_EMERGENCY_EXIT,
-    WM_APP_LAUNCHER_VISIBILITY, WM_APP_PINNED_MENU_EVENT, WM_APP_SEGMENT_EVENT, WM_APP_TRAY_EVENT,
-    WM_APP_TRAY_HOST_INIT, WM_APP_TRIGGER_EVENT, WM_APP_WIN_EVENT, WM_APP_WORK_AREA_VERIFY,
+    WM_APP_LAUNCHER_VISIBILITY, WM_APP_OPEN_SETTINGS, WM_APP_PINNED_MENU_EVENT,
+    WM_APP_SEGMENT_EVENT, WM_APP_SETTINGS_APPLIED, WM_APP_TRAY_EVENT, WM_APP_TRAY_HOST_INIT,
+    WM_APP_TRIGGER_EVENT, WM_APP_WIN_EVENT, WM_APP_WORK_AREA_VERIFY,
 };
 
 const COORDINATOR_CLASS_NAME: PCWSTR = w!("AuraBarCoordinatorWindow");
@@ -91,6 +96,7 @@ const TIMER_WORK_AREA_VERIFY: usize = 913;
 const WORK_AREA_REAPPLY_DEBOUNCE_MS: u32 = 250;
 const WORK_AREA_VERIFY_DELAY_MS: u32 = 250;
 const TASKBAR_CREATED_WORK_AREA_DELAY_MS: u32 = 300;
+const SELF_CONFIG_SAVE_SUPPRESS_MS: u64 = 450;
 
 static REGISTER_COORDINATOR_CLASS: Once = Once::new();
 
@@ -135,6 +141,7 @@ struct CoordinatorState {
     occlusion_coalesce_short_armed: bool,
     pending_post_event_verify: bool,
     last_sync_occlusion_eval: Option<Instant>,
+    last_self_config_save: Option<Instant>,
     work_area_reapply_armed: bool,
     work_area_verify_armed: bool,
     work_area_verify_reason: &'static str,
@@ -146,6 +153,7 @@ struct CoordinatorState {
 pub struct AppCoordinator {
     hwnd: HWND,
     watcher: Option<ConfigWatcher>,
+    settings_ui: SettingsUi,
 }
 
 impl AppCoordinator {
@@ -206,6 +214,7 @@ impl AppCoordinator {
             occlusion_coalesce_short_armed: false,
             pending_post_event_verify: false,
             last_sync_occlusion_eval: None,
+            last_self_config_save: None,
             work_area_reapply_armed: false,
             work_area_verify_armed: arm_startup_work_area_verify,
             work_area_verify_reason: "startup_verify",
@@ -239,7 +248,11 @@ impl AppCoordinator {
             }
         }
 
-        Ok(Self { hwnd, watcher })
+        Ok(Self {
+            hwnd,
+            watcher,
+            settings_ui: SettingsUi::new(),
+        })
     }
 
     pub fn run_message_loop(&self) {
@@ -256,6 +269,8 @@ impl AppCoordinator {
 
 impl Drop for AppCoordinator {
     fn drop(&mut self) {
+        // Close settings window first so its HWND and D2D resources unload cleanly before exit.
+        self.settings_ui.close();
         // Stop watcher thread first so it never posts to a destroyed HWND.
         self.watcher.take();
 
@@ -443,6 +458,7 @@ unsafe fn present_popup_outside_borrow(
         }
     };
     let mut should_exit = false;
+    let mut open_settings_hmon: Option<isize> = None;
     if let Ok(mut state) = cell.try_borrow_mut() {
         state.popup_menu_open = false;
         if is_overflow {
@@ -460,16 +476,34 @@ unsafe fn present_popup_outside_borrow(
         state.taskbar_manager.refresh_pointer_presence(hmon);
         if let Some(cmd) = chosen {
             let st = &mut *state;
-            should_exit = st.taskbar_manager.execute_menu_command(
+            match st.taskbar_manager.execute_menu_command(
                 cmd,
                 &st.config_path,
                 st.window_tracker.windows(),
-            );
+            ) {
+                MenuCommandOutcome::None => {}
+                MenuCommandOutcome::OpenSettings => {
+                    open_settings_hmon = Some(hmon);
+                }
+                MenuCommandOutcome::Exit => {
+                    should_exit = true;
+                }
+            }
         } else if is_overflow {
             state.taskbar_manager.mark_fallback_overflow_closed(hmon);
         } else if is_language_menu {
             state.taskbar_manager.mark_language_menu_closed(hmon);
         }
+    }
+    // Defer opening the settings window to the next message-loop tick strictly AFTER
+    // AuraBarPopupMenuWindow has finished tearing down and outside any RefCell borrow.
+    if let Some(target_hmon) = open_settings_hmon {
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_APP_OPEN_SETTINGS,
+            WPARAM(target_hmon as usize),
+            LPARAM(0),
+        );
     }
     if should_exit {
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -538,12 +572,14 @@ unsafe extern "system" fn coordinator_wnd_proc(
     match msg {
         WM_HOTKEY if wparam.0 as i32 == EMERGENCY_HOTKEY_ID => {
             warn!("Emergency hotkey Ctrl+Alt+Shift+Backspace pressed — restoring native taskbar and exiting");
+            close_settings_window("WM_HOTKEY emergency exit");
             restore_native_taskbar_emergency();
             PostQuitMessage(0);
             LRESULT(0)
         }
         WM_APP_EMERGENCY_EXIT => {
             warn!("Emergency exit requested — restoring native taskbar and exiting");
+            close_settings_window("WM_APP_EMERGENCY_EXIT");
             restore_native_taskbar_emergency();
             PostQuitMessage(0);
             LRESULT(0)
@@ -556,6 +592,7 @@ unsafe extern "system" fn coordinator_wnd_proc(
         WM_ENDSESSION => {
             if wparam.0 != 0 {
                 info!("WM_ENDSESSION received — restoring native taskbar and exiting");
+                close_settings_window("WM_ENDSESSION");
                 restore_native_taskbar_emergency();
                 PostQuitMessage(0);
             }
@@ -620,24 +657,97 @@ unsafe extern "system" fn coordinator_wnd_proc(
             LRESULT(1)
         }
         WM_APP_CONFIG_RELOADED => {
+            let mut external_cfg_for_ui: Option<AuraConfig> = None;
             if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut state) = cell.try_borrow_mut() {
-                    match AuraConfig::load_or_create(&state.config_path) {
-                        Ok(new_cfg) => {
-                            info!(path = %state.config_path.display(), "Hot-reloaded AuraBar config");
-                            let st = &mut *state;
-                            st.taskbar_manager
-                                .apply_config(new_cfg, st.window_tracker.windows());
-                            st.taskbar_manager.evaluate_occlusions();
-                            st.last_sync_occlusion_eval = Some(Instant::now());
+                    let suppress_self = state.last_self_config_save.is_some_and(|t| {
+                        (t.elapsed().as_millis() as u64) < SELF_CONFIG_SAVE_SUPPRESS_MS
+                    });
+                    if suppress_self {
+                        debug!("Suppressed self-triggered ConfigWatcher reload after settings save");
+                    } else {
+                        match AuraConfig::load_or_create(&state.config_path) {
+                            Ok(new_cfg) => {
+                                if new_cfg != *state.taskbar_manager.config() {
+                                    info!(path = %state.config_path.display(), "Hot-reloaded AuraBar config");
+                                    external_cfg_for_ui = Some(new_cfg.clone());
+                                    let st = &mut *state;
+                                    st.taskbar_manager
+                                        .apply_config(new_cfg, st.window_tracker.windows());
+                                    st.taskbar_manager.evaluate_occlusions();
+                                    st.last_sync_occlusion_eval = Some(Instant::now());
+                                }
+                            }
+                            Err(err) => {
+                                warn!(
+                                    path = %state.config_path.display(),
+                                    error = %err,
+                                    "Ignoring invalid config reload; keeping previous valid settings"
+                                );
+                            }
                         }
-                        Err(err) => {
-                            warn!(
-                                path = %state.config_path.display(),
-                                error = %err,
-                                "Ignoring invalid config reload; keeping previous valid settings"
-                            );
+                    }
+                }
+            }
+            if let Some(cfg) = external_cfg_for_ui {
+                sync_external_config_to_settings_window(&cfg);
+            }
+            LRESULT(0)
+        }
+        WM_APP_OPEN_SETTINGS => {
+            let target_hmon = wparam.0 as isize;
+            let open_args = ptr
+                .as_ref()
+                .and_then(|cell| cell.try_borrow().ok())
+                .map(|state| {
+                    (
+                        state.taskbar_manager.render_ctx(),
+                        state.taskbar_manager.config().clone(),
+                        state.config_path.clone(),
+                        state
+                            .taskbar_manager
+                            .monitor_info_for_hmonitor(target_hmon),
+                    )
+                });
+            if let Some((render_ctx, cfg, config_path, target_mon)) = open_args {
+                open_or_focus_settings_window(hwnd, render_ctx, cfg, config_path, target_mon);
+            }
+            LRESULT(0)
+        }
+        WM_APP_SETTINGS_APPLIED => {
+            if let Some(update) = take_pending_settings_update() {
+                if let Some(cell) = ptr.as_ref() {
+                    let config_path = if update.should_save {
+                        cell.try_borrow().ok().map(|s| s.config_path.clone())
+                    } else {
+                        None
+                    };
+                    // Save config.toml strictly OUTSIDE any RefCell::borrow_mut().
+                    let mut saved_now = false;
+                    if let Some(path) = config_path {
+                        match update.config.save(&path) {
+                            Ok(()) => {
+                                saved_now = true;
+                                debug!(path = %path.display(), "Saved config.toml from Settings UI");
+                            }
+                            Err(err) => {
+                                warn!(
+                                    path = %path.display(),
+                                    error = %err,
+                                    "Failed to save config.toml from Settings UI"
+                                );
+                            }
                         }
+                    }
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        if saved_now {
+                            state.last_self_config_save = Some(Instant::now());
+                        }
+                        let st = &mut *state;
+                        st.taskbar_manager
+                            .apply_config(update.config, st.window_tracker.windows());
+                        st.taskbar_manager.evaluate_occlusions();
+                        st.last_sync_occlusion_eval = Some(Instant::now());
                     }
                 }
             }
@@ -1076,12 +1186,14 @@ unsafe extern "system" fn coordinator_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            close_settings_window("coordinator WM_CLOSE");
             unregister_emergency_hotkey(hwnd);
             clear_coordinator_hwnd();
             PostQuitMessage(0);
             LRESULT(0)
         }
         WM_DESTROY => {
+            close_settings_window("coordinator WM_DESTROY");
             unregister_emergency_hotkey(hwnd);
             clear_coordinator_hwnd();
             PostQuitMessage(0);

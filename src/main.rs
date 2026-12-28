@@ -1,18 +1,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Mutex;
 
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
 use aurabar::app::AppCoordinator;
-use aurabar::config::{default_config_path, AuraConfig};
+use aurabar::config::{
+    default_config_path, log_file_path, rotate_log_if_needed, AuraConfig, LOG_MAX_BYTES,
+};
 use aurabar::render::RenderContext;
 use aurabar::taskbar::layout::compute_monitor_layout;
 use aurabar::taskbar::stage1_desired_widths;
 use aurabar::tray::host::dump_tray_host_report;
+use aurabar::win32::autostart::{
+    disable_autostart, enable_autostart_preferred, get_autostart_status,
+    is_trusted_program_files_path, INSTALLED_EXE_PATH,
+};
 use aurabar::win32::dpi::init_dpi_awareness;
 use aurabar::win32::failsafe::{
     install_console_ctrl_handler, install_panic_hook, restore_native_taskbar_force,
@@ -22,26 +31,52 @@ use aurabar::win32::monitor::enumerate_monitors;
 use aurabar::win32::single_instance::SingleInstanceGuard;
 use aurabar::win32::{is_uiaccess_enabled, uiaccess_status_text};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutostartAction {
+    Status,
+    On,
+    Off,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
     help: bool,
     restore: bool,
     check_env: bool,
     dump_tray_host: bool,
     no_hide_native: bool,
+    autostart: Option<AutostartAction>,
     config_path: Option<PathBuf>,
 }
 
-fn parse_args() -> Result<CliArgs, String> {
+fn has_console_cli_flag<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    args.into_iter().any(|arg| {
+        matches!(
+            arg.as_ref().to_string_lossy().as_ref(),
+            "--check-env" | "--dump-tray-host" | "--restore" | "--autostart" | "--help" | "-h"
+        )
+    })
+}
+
+fn parse_args_from<I>(args: I) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
     let mut parsed = CliArgs {
         help: false,
         restore: false,
         check_env: false,
         dump_tray_host: false,
         no_hide_native: false,
+        autostart: None,
         config_path: None,
     };
 
-    let mut iter = std::env::args_os().skip(1);
+    let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.to_string_lossy().as_ref() {
             "--help" | "-h" => parsed.help = true,
@@ -49,6 +84,21 @@ fn parse_args() -> Result<CliArgs, String> {
             "--check-env" => parsed.check_env = true,
             "--dump-tray-host" => parsed.dump_tray_host = true,
             "--no-hide-native" => parsed.no_hide_native = true,
+            "--autostart" => {
+                let Some(action) = iter.next() else {
+                    return Err("Missing action after --autostart (expected: status, on, or off)".to_string());
+                };
+                parsed.autostart = match action.to_string_lossy().as_ref() {
+                    "status" => Some(AutostartAction::Status),
+                    "on" => Some(AutostartAction::On),
+                    "off" => Some(AutostartAction::Off),
+                    other => {
+                        return Err(format!(
+                            "Invalid --autostart action '{other}' (expected: status, on, or off)"
+                        ));
+                    }
+                };
+            }
             "--config" => {
                 let Some(path) = iter.next() else {
                     return Err("Missing file path after --config".to_string());
@@ -71,12 +121,13 @@ USAGE:
   aurabar.exe [OPTIONS]
 
 OPTIONS:
-  --check-env           Run read-only environment check (DPI, monitors, config, Direct2D/DirectWrite)
-  --dump-tray-host      Spawn temporary TrayIconHost, broadcast TaskbarCreated once, dump icons, restore Explorer
-  --restore             Force-restore the native Windows taskbar (Shell_TrayWnd / Secondary) and exit
-  --no-hide-native      Run AuraBar without hiding the native Windows taskbar (dev mode)
-  --config <PATH>       Use a custom config.toml path instead of %APPDATA%\\AuraBar\\config.toml
-  -h, --help            Show this help message
+  --check-env                  Run read-only environment check (DPI, monitors, config, autostart, log, D2D/DWrite)
+  --dump-tray-host             Spawn temporary TrayIconHost, broadcast TaskbarCreated once, dump icons, restore Explorer
+  --restore                    Force-restore the native Windows taskbar (Shell_TrayWnd / Secondary) and exit
+  --autostart <status|on|off>  Query, enable, or disable Windows logon autostart (HKCU\\...\\Run)
+  --no-hide-native             Run AuraBar without hiding the native Windows taskbar (dev mode)
+  --config <PATH>              Use a custom config.toml path instead of %APPDATA%\\AuraBar\\config.toml
+  -h, --help                   Show this help message
 
 EMERGENCY HOTKEY:
   Ctrl + Alt + Shift + Backspace  Restore native Windows taskbar and exit immediately",
@@ -84,30 +135,72 @@ EMERGENCY HOTKEY:
     );
 }
 
+/// In release GUI builds (`windows_subsystem = "windows"`), attaches to the parent
+/// console when invoked with a CLI flag so stdout/stderr remain visible in PowerShell/CMD.
+///
+/// Returns `true` if a console or redirected stdout handle is active.
 #[cfg(not(debug_assertions))]
-fn attach_parent_console_if_needed() {
+fn attach_parent_console_if_needed() -> bool {
     use windows::Win32::System::Console::{
         AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
     };
     unsafe {
-        let needs_attach = match GetStdHandle(STD_OUTPUT_HANDLE) {
-            Ok(h) => h.is_invalid() || h.0.is_null(),
-            Err(_) => true,
+        let has_valid_stdout = match GetStdHandle(STD_OUTPUT_HANDLE) {
+            Ok(h) => !h.is_invalid() && !h.0.is_null(),
+            Err(_) => false,
         };
-        if needs_attach {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        if has_valid_stdout {
+            return true;
         }
+        AttachConsole(ATTACH_PARENT_PROCESS).is_ok()
     }
 }
 
 #[cfg(debug_assertions)]
-fn attach_parent_console_if_needed() {}
+fn attach_parent_console_if_needed() -> bool {
+    true
+}
 
 fn run_dump_tray_host() -> Result<(), Box<dyn std::error::Error>> {
     init_dpi_awareness();
     let _com = ComGuard::init_sta()?;
     let report = dump_tray_host_report();
     print!("{report}");
+    Ok(())
+}
+
+fn run_autostart_command(action: AutostartAction) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        AutostartAction::Status => {
+            let status = get_autostart_status();
+            println!("AuraBar autostart:");
+            println!("  enabled            : {}", status.enabled);
+            println!(
+                "  command            : {}",
+                status.command.as_deref().unwrap_or("(not set)")
+            );
+            println!(
+                "  installed_uiaccess : {}",
+                status.points_to_installed_uiaccess
+            );
+        }
+        AutostartAction::On => {
+            let path = enable_autostart_preferred()?;
+            let trusted = is_trusted_program_files_path(&path);
+            println!("AuraBar autostart enabled.");
+            println!("  path               : {}", path.display());
+            println!("  installed_uiaccess : {trusted}");
+            if !trusted {
+                println!(
+                    "  note               : Install to {INSTALLED_EXE_PATH} via scripts/install-uiaccess.ps1 for UIAccess (ZBID_UIACCESS)."
+                );
+            }
+        }
+        AutostartAction::Off => {
+            disable_autostart()?;
+            println!("AuraBar autostart disabled.");
+        }
+    }
     Ok(())
 }
 
@@ -151,11 +244,24 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
     let _render_ctx = RenderContext::new()?;
     let monitors = enumerate_monitors();
     let uiaccess = is_uiaccess_enabled();
+    let autostart = get_autostart_status();
+    let log_path = log_file_path();
 
-    println!("AuraBar Stage 3 environment check: OK");
+    println!("AuraBar Stage 4B environment check: OK");
     println!("  DPI awareness : Per-Monitor DPI v2 requested");
     println!("  UIAccess: {}", uiaccess_status_text(uiaccess));
     println!("  Config path   : {}", cfg_path.display());
+    println!("  Log path      : {}", log_path.display());
+    println!(
+        "  Autostart     : {} (installed_uiaccess={}, command={})",
+        if autostart.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        autostart.points_to_installed_uiaccess,
+        autostart.command.as_deref().unwrap_or("none")
+    );
     println!(
         "  Backdrop      : {:?} (preset {:?}, left_segment={}, tray_backend=Host, tray_secondary={})",
         config.appearance.backdrop,
@@ -251,19 +357,45 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-fn init_tracing() {
+fn open_rotated_log_file() -> std::io::Result<std::fs::File> {
+    let path = log_file_path();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let _ = rotate_log_if_needed(&path, LOG_MAX_BYTES);
+    OpenOptions::new().create(true).append(true).open(&path)
+}
+
+fn init_tracing(use_file_log: bool) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("aurabar=info"));
+    if use_file_log {
+        if let Ok(file) = open_rotated_log_file() {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(Mutex::new(file))
+                .try_init();
+            return;
+        }
+    }
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let args = parse_args().map_err(|msg| format!("{msg}\nRun with --help for usage."))?;
-    if args.help || args.check_env || args.dump_tray_host {
-        attach_parent_console_if_needed();
-    }
+fn run(raw_args: Vec<OsString>, console_attached: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let args = parse_args_from(raw_args).map_err(|msg| {
+        if !console_attached {
+            let _ = attach_parent_console_if_needed();
+        }
+        format!("{msg}\nRun with --help for usage.")
+    })?;
+
     if args.help {
         print_usage();
         return Ok(());
@@ -273,7 +405,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return run_dump_tray_host();
     }
 
-    init_tracing();
+    let use_file_log = !cfg!(debug_assertions) && !console_attached;
+    init_tracing(use_file_log);
+
+    if let Some(action) = args.autostart {
+        return run_autostart_command(action);
+    }
 
     if args.restore {
         init_dpi_awareness();
@@ -296,7 +433,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Step 3: Single-instance guard.
     let _single_instance = SingleInstanceGuard::acquire()?;
 
-    // Step 4: Initialize STA COM for Shell / Direct2D / future WIC & UIA.
+    // Step 4: Initialize STA COM for Shell / Direct2D / WIC / UIA.
     let _com = ComGuard::init_sta()?;
 
     // Step 5: Load or initialize %APPDATA%\AuraBar\config.toml.
@@ -314,7 +451,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Step 7: Create floating segment windows, coordinator HWND, config watcher, and run loop.
     let coordinator = AppCoordinator::new(config_path, config)?;
-    info!("AuraBar Stage 3 running (press Ctrl+Alt+Shift+Backspace for emergency exit)");
+    info!("AuraBar running (press Ctrl+Alt+Shift+Backspace for emergency exit)");
     coordinator.run_message_loop();
 
     // Explicit drop order: coordinator -> taskbar_guard -> com -> single_instance.
@@ -323,12 +460,64 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let console_attached = if has_console_cli_flag(&raw_args) {
+        attach_parent_console_if_needed()
+    } else {
+        cfg!(debug_assertions)
+    };
+
+    match run(raw_args, console_attached) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error!(error = %err, "AuraBar exited with error");
             eprintln!("AuraBar error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn detects_console_cli_flags() {
+        assert!(!has_console_cli_flag(os_args(&[])));
+        assert!(!has_console_cli_flag(os_args(&["--no-hide-native"])));
+        assert!(!has_console_cli_flag(os_args(&["--config", "foo.toml"])));
+
+        for flag in [
+            "--check-env",
+            "--dump-tray-host",
+            "--restore",
+            "--autostart",
+            "--help",
+            "-h",
+        ] {
+            assert!(
+                has_console_cli_flag(os_args(&[flag])),
+                "expected console flag detection for {flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_autostart_cli_variants() {
+        let status = parse_args_from(os_args(&["--autostart", "status"])).expect("status");
+        assert_eq!(status.autostart, Some(AutostartAction::Status));
+
+        let on = parse_args_from(os_args(&["--autostart", "on"])).expect("on");
+        assert_eq!(on.autostart, Some(AutostartAction::On));
+
+        let off = parse_args_from(os_args(&["--autostart", "off"])).expect("off");
+        assert_eq!(off.autostart, Some(AutostartAction::Off));
+
+        assert!(parse_args_from(os_args(&["--autostart"])).is_err());
+        assert!(parse_args_from(os_args(&["--autostart", "invalid"])).is_err());
     }
 }

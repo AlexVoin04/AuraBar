@@ -45,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{AppearanceConfig, BackdropMode, ColorRgba};
 use crate::render::RenderContext;
 use crate::render::icons::IconImage;
+use crate::settings_ui::is_settings_available;
 use crate::taskbar::jumplist::JumpListLaunchTarget;
 use crate::win32::dpi::{dip_to_px, dpi_to_scale, px_to_dip};
 use crate::win32::dwm::apply_segment_backdrop;
@@ -1611,6 +1612,32 @@ unsafe fn draw_menu_glyph(
     }
 }
 
+/// Appends the standard empty-taskbar context menu entries (Task Manager, AuraBar Settings, Exit).
+pub fn push_standard_taskbar_menu_rows(rows: &mut Vec<MenuRow>) {
+    rows.push(MenuRow::Item {
+        label: "Диспетчер задач".to_string(),
+        icon: MenuRowIcon::Glyph(MenuGlyph::TaskManager),
+        command: PopupMenuCommand::LaunchTaskManager,
+        checked: false,
+        enabled: true,
+    });
+    rows.push(MenuRow::Item {
+        label: "Настройки AuraBar".to_string(),
+        icon: MenuRowIcon::Glyph(MenuGlyph::Settings),
+        command: PopupMenuCommand::OpenSettings,
+        checked: false,
+        enabled: is_settings_available(),
+    });
+    rows.push(MenuRow::Separator);
+    rows.push(MenuRow::Item {
+        label: "Выход из AuraBar".to_string(),
+        icon: MenuRowIcon::Glyph(MenuGlyph::Exit),
+        command: PopupMenuCommand::ExitAuraBar,
+        checked: false,
+        enabled: true,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1696,5 +1723,22 @@ mod tests {
         let none_enabled = vec![MenuRow::Header("H".into()), MenuRow::Separator, dummy_item("D", false)];
         assert_eq!(first_or_last_enabled_row(&none_enabled, true), None);
         assert_eq!(next_enabled_row(&none_enabled, None, true), None);
+    }
+
+    #[test]
+    fn standard_taskbar_menu_enables_aurabar_settings_entry() {
+        let mut rows = Vec::new();
+        push_standard_taskbar_menu_rows(&mut rows);
+
+        let settings_row = rows.iter().find_map(|row| match row {
+            MenuRow::Item {
+                label,
+                command: PopupMenuCommand::OpenSettings,
+                enabled,
+                ..
+            } => Some((label.as_str(), *enabled)),
+            _ => None,
+        });
+        assert_eq!(settings_row, Some(("Настройки AuraBar", true)));
     }
 }

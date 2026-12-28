@@ -54,8 +54,10 @@
 - Поддерживать self-healing `HWND_TOPMOST` для видимых сегментов и жёсткие инварианты `EdgeTriggerWindow` при входе в `Hidden` (триггер активен только в `Hidden`/`Peeking`, скрыт в `Visible`/`Showing`/`Hiding`).
 - Coalescing окклюзии обязан учитывать `active_overlay_affected_by_events` (обходить debounce только когда события затрагивают активный или ожидаемый оверлей).
 
-### `RefCell`, модальность, раскладка и тултипы
-- **`RefCell` и реэнтерабельность:** показ `AuraBarPopupMenuWindow`, `SendMessageW`, `ReleaseCapture` и `broadcast_taskbar_created` выполнять строго **вне** `RefCell::borrow_mut()`.
+### `RefCell`, модальность, раскладка, настройки и тултипы
+- **`RefCell` и реэнтерабельность:** показ `AuraBarPopupMenuWindow`, открытие/фокусировка `AuraBarSettingsWindow`, сохранение `config.toml`, переключение автозапуска, `SendMessageW`, `ReleaseCapture` и `broadcast_taskbar_created` выполнять строго **вне** `RefCell::borrow_mut()`.
+- **Окно настроек (`src/settings_ui/`):** single-instance окно `AuraBarSettingsWindow` (не `WS_EX_TOPMOST`), полностью выгружающее `ID2D1HwndRenderTarget`, `IDWriteTextFormat` и состояние в `WM_NCDESTROY` при закрытии; live-применение изменений идёт через `WM_APP_SETTINGS_APPLIED` с дебаунсом записи слайдеров и подавлением ложного self-reload от `ConfigWatcher`.
+- **Автозапуск и тихий релиз (`src/win32/autostart.rs`, `src/main.rs`):** автозапуск управляется в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AuraBar` без прав администратора (предпочтительно `C:\Program Files\AuraBar\aurabar.exe`); release-сборка работает без консольного окна (`windows_subsystem = "windows"`) и пишет логи в `%APPDATA%\AuraBar\aurabar.log` с ротацией `2 MiB` (для CLI-флагов подключается к родительской консоли через `AttachConsole`).
 - **Раскладка клавиатуры (`src/tray/layout_lang.rs`):** Fluent-меню по ЛКМ на `РУС`/`ENG`; переключение через `ITfInputProcessorProfileMgr::ActivateProfile` + `WM_INPUTLANGCHANGEREQUEST` строго **после** закрытия меню и возврата фокуса целевому окну (`capture_layout_target_hwnd_raw` до открытия меню); при выходе из `Hidden` выполнять синхронный `refresh_keyboard_layout` + `paint_now()` до `ShowWindow`.
 - **Тултипы (`src/tray/tooltip.rs`):** немедленное скрытие и сброс на `WM_RBUTTONDOWN` / `WM_LBUTTONDOWN`; строгий запрет показа/перемещения (`is_tooltip_blocked`) при открытом меню, сетке `^` или зажатой кнопке мыши.
 
@@ -65,7 +67,7 @@
 
 | Файл | Ответственность |
 | --- | --- |
-| `src/main.rs`, `src/lib.rs` | Точка входа, CLI (`--check-env`, `--dump-tray-host`, `--restore`, `--no-hide-native`, `--config`), STA COM, RAII-цепочка |
+| `src/main.rs`, `src/lib.rs` | Точка входа, CLI (`--check-env`, `--dump-tray-host`, `--restore`, `--autostart`, `--no-hide-native`, `--config`), тихий release-лог (`aurabar.log`), STA COM, RAII-цепочка |
 | `src/app.rs` | `AppCoordinator`: скрытое top-level окно, Win32 message loop, таймеры, `TaskbarCreated`, hot-reload, маршрутизация событий |
 | `src/config/mod.rs` | `AuraConfig`, валидация, `%APPDATA%\AuraBar\config.toml`, обратная совместимость deprecated `[tray]` полей |
 | `src/config/watcher.rs` | Нативный Win32 watcher конфига (`FindFirstChangeNotificationW`, debounce 150 мс) |
@@ -77,6 +79,7 @@
 | `src/win32/failsafe.rs` | `find_explorer_shell_tray_wnd`, скрытие/восстановление `Shell_TrayWnd` + `Secondary`, `broadcast_taskbar_created`, allowlist временного `SPI_SETWORKAREA`, panic hook, `Ctrl+C`, emergency hotkey |
 | `src/win32/window_util.rs` | `DWMWA_EXTENDED_FRAME_BOUNDS` / `CLOAKED`, `IPropertyStore`, `SHLoadIndirectString`, AUMID, Git Bash fallback |
 | `src/win32/app_visibility.rs` | COM-подписка `IAppVisibility` (`IAppVisibilityEvents`) для мгновенной детекции меню «Пуск» без поллинга |
+| `src/win32/autostart.rs` | Автозапуск Windows через `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AuraBar` (без прав администратора) |
 | `src/render/mod.rs` | `RenderContext` (общие `ID2D1Factory`, `IDWriteFactory`, `IWICImagingFactory`) |
 | `src/render/surface.rs` | `SegmentSurface` (`ID2D1HwndRenderTarget`, premultiplied BGRA, пересоздание на `D2DERR_RECREATE_TARGET`) |
 | `src/render/icons.rs` | Извлечение `HICON`, конвертация `HICON -> 32bppPBGRA`, `IconCache` |
@@ -98,7 +101,8 @@
 | `src/tray/clock.rs`, `volume.rs`, `network.rs` | Часы/дата (минутный/секундный таймер), CoreAudio громкость/mute, `INetworkListManager` + `GetIfEntry2` + `wlanapi` |
 | `src/tray/layout_lang.rs` | Индикатор раскладки (с UWP `CoreWindow`) и Fluent-меню переключения через TSF |
 | `src/tray/items.rs`, `tooltip.rs` | Чистая DIP-раскладка/hit-testing правого сегмента и `AuraBarTooltipWindow` с защитой от кликов/меню |
-| `src/start_menu/mod.rs`, `src/settings_ui/mod.rs` | Заготовки Этапа 4 (двухколоночное меню «Пуск», окно настроек и автозапуск) |
+| `src/start_menu/mod.rs` | Заготовка Этапа 4A (фирменное двухколоночное меню «Пуск») |
+| `src/settings_ui/{mod,controls,layout}.rs` | Нативное Fluent-окно настроек `AuraBarSettingsWindow` (Direct2D + DirectWrite, live-применение, автозапуск, полная выгрузка ресурсов при закрытии) |
 
 ---
 

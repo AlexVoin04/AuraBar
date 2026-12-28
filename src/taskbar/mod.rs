@@ -10,6 +10,12 @@ pub use crate::tray::overflow_popup::{
     show_overflow_grid_popup, OverflowGridAction, OverflowGridItem, PendingOverflowGrid,
 };
 
+pub enum MenuCommandOutcome {
+    None,
+    OpenSettings,
+    Exit,
+}
+
 pub enum PendingPopup {
     Menu(PendingPopupMenu),
     LanguageMenu(PendingPopupMenu),
@@ -60,7 +66,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{AuraConfig, OverflowStyle};
 use crate::render::icons::IconCache;
 use crate::render::RenderContext;
-use crate::settings_ui::is_settings_available;
 use crate::shyness::occlusion::{
     evaluate_monitors_occlusion_with_hints_and_pending, find_primary_input_switcher_hwnd,
     find_shell_overlay_window, is_explorer_exe, is_input_switcher_dismiss_class,
@@ -80,7 +85,9 @@ use crate::taskbar::jumplist::{
     launch_jump_list_target, load_app_jump_list, resolve_app_display_name,
 };
 use crate::taskbar::layout::{compute_monitor_layout, MonitorLayout, SegmentKind};
-use crate::taskbar::popup_menu::{is_popup_menu_open, MenuGlyph, MenuRow, MenuRowIcon};
+use crate::taskbar::popup_menu::{
+    is_popup_menu_open, push_standard_taskbar_menu_rows, MenuGlyph, MenuRow, MenuRowIcon,
+};
 use crate::taskbar::segment::{SegmentUiEvent, SegmentWindow};
 use crate::taskbar::window_tracker::{RawWinEvent, TrackedWindow};
 use crate::tray::host::{
@@ -4015,7 +4022,27 @@ impl TaskbarManager {
         self.sync_layout_poll_timer();
     }
 
+    pub fn config(&self) -> &AuraConfig {
+        &self.config
+    }
+
+    pub fn render_ctx(&self) -> Rc<RenderContext> {
+        Rc::clone(&self.render_ctx)
+    }
+
+    pub fn monitor_info_for_hmonitor(&self, hmonitor_raw: isize) -> Option<MonitorInfo> {
+        self.monitors
+            .iter()
+            .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+            .or_else(|| self.monitors.iter().find(|m| m.monitor.is_primary))
+            .or_else(|| self.monitors.first())
+            .map(|m| m.monitor.clone())
+    }
+
     pub fn apply_config(&mut self, config: AuraConfig, windows: &[TrackedWindow]) {
+        if self.config == config {
+            return;
+        }
         self.config = config;
         let _ = self.tray.refresh_clock(self.config.tray.clock_show_seconds);
         let _ = self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw);
@@ -6165,13 +6192,13 @@ impl TaskbarManager {
         }
     }
 
-    /// Executes a selected popup menu command. Returns `true` if AuraBar should exit.
+    /// Executes a selected popup menu command.
     pub fn execute_menu_command(
         &mut self,
         command: PopupMenuCommand,
         config_path: &Path,
         windows: &[TrackedWindow],
-    ) -> bool {
+    ) -> MenuCommandOutcome {
         self.cancel_pending_overlay_switch();
         self.clear_pending_overlay_target();
         self.overlay_on_press = None;
@@ -6179,37 +6206,37 @@ impl TaskbarManager {
         match command {
             PopupMenuCommand::ActivateWindow(hwnd_raw) => {
                 toggle_or_activate_window(HWND(hwnd_raw as *mut _), false);
-                false
+                MenuCommandOutcome::None
             }
             PopupMenuCommand::LaunchApp(target) => {
                 launch_command(&target);
-                false
+                MenuCommandOutcome::None
             }
             PopupMenuCommand::LaunchJumpListItem(target) => {
                 launch_jump_list_target(&target);
-                false
+                MenuCommandOutcome::None
             }
             PopupMenuCommand::LaunchTaskManager => {
                 launch_command("taskmgr.exe");
-                false
+                MenuCommandOutcome::None
             }
             PopupMenuCommand::TogglePin(target) => {
                 self.toggle_pin_app(config_path, &target, windows);
-                false
+                MenuCommandOutcome::None
             }
             PopupMenuCommand::CloseWindows(hwnds) => {
                 close_windows_async(&hwnds);
-                false
+                MenuCommandOutcome::None
             }
             PopupMenuCommand::ToggleMute => {
                 if self.tray.volume.toggle_mute() {
                     self.push_tray_snapshot();
                 }
-                false
+                MenuCommandOutcome::None
             }
             PopupMenuCommand::OpenSettingsUri(uri) => {
                 launch_command(&uri);
-                false
+                MenuCommandOutcome::None
             }
             PopupMenuCommand::SelectKeyboardLayout {
                 hkl_raw,
@@ -6237,7 +6264,7 @@ impl TaskbarManager {
                     }
                 }
                 self.arm_layout_switch_verify(LayoutVerifyMode::ResyncOnly { target_hwnd_raw });
-                false
+                MenuCommandOutcome::None
             }
             PopupMenuCommand::InvokeOverflowIcon { index, right_click } => {
                 let mut pt = POINT::default();
@@ -6288,13 +6315,10 @@ impl TaskbarManager {
                         }
                     }
                 }
-                false
+                MenuCommandOutcome::None
             }
-            PopupMenuCommand::OpenSettings => {
-                debug!("AuraBar Settings placeholder clicked (Stage 4)");
-                false
-            }
-            PopupMenuCommand::ExitAuraBar => true,
+            PopupMenuCommand::OpenSettings => MenuCommandOutcome::OpenSettings,
+            PopupMenuCommand::ExitAuraBar => MenuCommandOutcome::Exit,
         }
     }
 
@@ -6346,31 +6370,6 @@ impl Drop for TaskbarManager {
         sleep_shell_tray_after_overflow_wake();
         set_overflow_donor_probe_active(false);
     }
-}
-
-fn push_standard_taskbar_menu_rows(rows: &mut Vec<MenuRow>) {
-    rows.push(MenuRow::Item {
-        label: "Диспетчер задач".to_string(),
-        icon: MenuRowIcon::Glyph(MenuGlyph::TaskManager),
-        command: PopupMenuCommand::LaunchTaskManager,
-        checked: false,
-        enabled: true,
-    });
-    rows.push(MenuRow::Item {
-        label: "Настройки AuraBar".to_string(),
-        icon: MenuRowIcon::Glyph(MenuGlyph::Settings),
-        command: PopupMenuCommand::OpenSettings,
-        checked: false,
-        enabled: is_settings_available(),
-    });
-    rows.push(MenuRow::Separator);
-    rows.push(MenuRow::Item {
-        label: "Выход из AuraBar".to_string(),
-        icon: MenuRowIcon::Glyph(MenuGlyph::Exit),
-        command: PopupMenuCommand::ExitAuraBar,
-        checked: false,
-        enabled: true,
-    });
 }
 
 fn push_jump_list_rows(rows: &mut Vec<MenuRow>, jl: jumplist::AppJumpList) {

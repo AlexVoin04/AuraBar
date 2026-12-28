@@ -83,7 +83,7 @@ impl AuraConfig {
             );
         }
 
-        self.start_menu.max_pinned_items = self.start_menu.max_pinned_items.clamp(1, 20);
+        self.start_menu.pinned_limit = self.start_menu.pinned_limit.clamp(1, 24);
     }
 
     pub fn load_from_str(content: &str) -> Result<Self, ConfigError> {
@@ -145,9 +145,45 @@ impl AuraConfig {
     }
 }
 
+/// Maximum size of `%APPDATA%\AuraBar\aurabar.log` before startup rotation (`2 MiB`).
+pub const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
 pub fn default_config_path() -> Result<PathBuf, ConfigError> {
     let base = resolve_roaming_appdata().ok_or(ConfigError::AppDataNotFound)?;
     Ok(base.join("AuraBar").join("config.toml"))
+}
+
+/// Returns `%APPDATA%\AuraBar\aurabar.log` (falling back to `%TEMP%\AuraBar\aurabar.log`
+/// only if Roaming AppData cannot be resolved).
+pub fn log_file_path() -> PathBuf {
+    let base = resolve_roaming_appdata().unwrap_or_else(std::env::temp_dir);
+    base.join("AuraBar").join("aurabar.log")
+}
+
+/// Rotates `path` to `<path>.old` (overwriting any previous `.old` file) if it exists
+/// and its byte length strictly exceeds `max_bytes`.
+///
+/// Returns `Ok(true)` if the file was rotated, `Ok(false)` if no rotation was needed.
+pub fn rotate_log_if_needed(path: &Path, max_bytes: u64) -> std::io::Result<bool> {
+    let metadata = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+
+    if metadata.len() <= max_bytes {
+        return Ok(false);
+    }
+
+    let mut old_os = path.as_os_str().to_os_string();
+    old_os.push(".old");
+    let old_path = PathBuf::from(old_os);
+
+    if old_path.exists() {
+        fs::remove_file(&old_path)?;
+    }
+    fs::rename(path, &old_path)?;
+    Ok(true)
 }
 
 fn resolve_roaming_appdata() -> Option<PathBuf> {
@@ -450,6 +486,7 @@ pub enum PowerAction {
     Sleep,
     Lock,
     SignOut,
+    SwitchUser,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -457,23 +494,26 @@ pub enum PowerAction {
 pub struct StartMenuConfig {
     pub enabled: bool,
     pub intercept_win_key: bool,
-    pub max_pinned_items: usize,
+    #[serde(alias = "max_pinned_items")]
+    pub pinned_limit: usize,
+    pub show_uwp_folder: bool,
+    pub show_user_folder: bool,
+    pub show_downloads: bool,
+    pub show_recent_documents: bool,
     pub power_default_action: PowerAction,
-    pub right_column_items: Vec<String>,
 }
 
 impl Default for StartMenuConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             intercept_win_key: false,
-            max_pinned_items: 10,
+            pinned_limit: 10,
+            show_uwp_folder: true,
+            show_user_folder: true,
+            show_downloads: true,
+            show_recent_documents: true,
             power_default_action: PowerAction::Shutdown,
-            right_column_items: vec![
-                "user_profile".to_string(),
-                "downloads".to_string(),
-                "recent_documents".to_string(),
-            ],
         }
     }
 }
@@ -585,7 +625,7 @@ mod tests {
         cfg.shyness.animation_ms = 5;
         cfg.shyness.trigger_height_px = 0;
         cfg.tray.volume_wheel_step = 0.50;
-        cfg.start_menu.max_pinned_items = 99;
+        cfg.start_menu.pinned_limit = 99;
         cfg.validate();
 
         assert_eq!(cfg.taskbar.bottom_margin_dip, 0.0);
@@ -596,8 +636,12 @@ mod tests {
         assert_eq!(cfg.shyness.animation_ms, 50);
         assert_eq!(cfg.shyness.trigger_height_px, 1);
         assert!((cfg.tray.volume_wheel_step - 0.20).abs() < 1e-6);
-        assert_eq!(cfg.start_menu.max_pinned_items, 20);
+        assert_eq!(cfg.start_menu.pinned_limit, 24);
         assert_eq!(TaskbarConfig::default().jump_list_max_items, 13);
+
+        cfg.start_menu.pinned_limit = 0;
+        cfg.validate();
+        assert_eq!(cfg.start_menu.pinned_limit, 1);
 
         cfg.tray.volume_wheel_step = -0.1;
         cfg.validate();
@@ -760,5 +804,101 @@ enabled = true
         assert!(ColorRgba::parse_hex("112233", None).is_none());
         assert!(ColorRgba::parse_hex("#12345", None).is_none());
         assert!(ColorRgba::parse_hex("#ZZZZZZ", None).is_none());
+    }
+
+    #[test]
+    fn start_menu_config_legacy_defaults_validation_and_roundtrip() {
+        // Legacy config without [start_menu] must default to native Win11 Start (`enabled = false`).
+        let legacy = r#"
+[general]
+hide_native_taskbar = true
+
+[taskbar]
+size_preset = "M"
+"#;
+        let parsed = AuraConfig::load_from_str(legacy).expect("parse legacy config without [start_menu]");
+        assert!(!parsed.start_menu.enabled);
+        assert!(!parsed.start_menu.intercept_win_key);
+        assert_eq!(parsed.start_menu.pinned_limit, 10);
+        assert!(parsed.start_menu.show_uwp_folder);
+        assert!(parsed.start_menu.show_user_folder);
+        assert!(parsed.start_menu.show_downloads);
+        assert!(parsed.start_menu.show_recent_documents);
+        assert_eq!(parsed.start_menu.power_default_action, PowerAction::Shutdown);
+
+        // Legacy field alias (`max_pinned_items`) and unknown legacy fields (`right_column_items`)
+        // remain backward-compatible and clamp to 1..=24.
+        let old_schema = r#"
+[start_menu]
+max_pinned_items = 40
+right_column_items = ["user_profile", "downloads"]
+"#;
+        let migrated = AuraConfig::load_from_str(old_schema).expect("parse legacy [start_menu] fields");
+        assert_eq!(migrated.start_menu.pinned_limit, 24);
+        assert!(!migrated.start_menu.enabled);
+
+        let min_clamped = AuraConfig::load_from_str("[start_menu]\npinned_limit = 0\n")
+            .expect("parse zero pinned_limit");
+        assert_eq!(min_clamped.start_menu.pinned_limit, 1);
+
+        // Explicit [start_menu] values round-trip cleanly across all fields including SwitchUser.
+        let mut custom = AuraConfig::default();
+        custom.start_menu = StartMenuConfig {
+            enabled: true,
+            intercept_win_key: true,
+            pinned_limit: 16,
+            show_uwp_folder: false,
+            show_user_folder: true,
+            show_downloads: false,
+            show_recent_documents: false,
+            power_default_action: PowerAction::SwitchUser,
+        };
+        let toml_text = toml::to_string_pretty(&custom).expect("serialize custom [start_menu]");
+        assert!(toml_text.contains("[start_menu]"));
+        assert!(toml_text.contains("pinned_limit = 16"));
+        assert!(toml_text.contains("power_default_action = \"switch_user\""));
+
+        let reloaded = AuraConfig::load_from_str(&toml_text).expect("deserialize custom [start_menu]");
+        assert_eq!(reloaded.start_menu, custom.start_menu);
+    }
+
+    #[test]
+    fn rotate_log_if_needed_rotates_and_overwrites_old_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurabar_log_rotate_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let log_path = dir.join("aurabar.log");
+        let old_path = dir.join("aurabar.log.old");
+
+        // Missing file -> no rotation.
+        assert!(!rotate_log_if_needed(&log_path, 16).expect("missing file check"));
+        assert!(!old_path.exists());
+
+        // File at or below limit -> no rotation.
+        fs::write(&log_path, b"0123456789abcdef").expect("write small log");
+        assert!(!rotate_log_if_needed(&log_path, 16).expect("at-limit check"));
+        assert!(log_path.exists());
+        assert!(!old_path.exists());
+
+        // File above limit -> renamed to .old.
+        fs::write(&log_path, b"0123456789abcdefX").expect("write oversized log 1");
+        assert!(rotate_log_if_needed(&log_path, 16).expect("first rotation"));
+        assert!(!log_path.exists());
+        assert_eq!(fs::read(&old_path).expect("read .old 1"), b"0123456789abcdefX");
+
+        // Second rotation overwrites existing .old on Windows.
+        fs::write(&log_path, b"SECOND_OVERSIZED_LOG_PAYLOAD").expect("write oversized log 2");
+        assert!(rotate_log_if_needed(&log_path, 16).expect("second rotation"));
+        assert!(!log_path.exists());
+        assert_eq!(
+            fs::read(&old_path).expect("read .old 2"),
+            b"SECOND_OVERSIZED_LOG_PAYLOAD"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
