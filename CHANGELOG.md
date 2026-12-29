@@ -4,6 +4,17 @@
 
 ---
 
+## [0.2.0] - 2026-12-30
+
+### Системный мониторинг (левый сегмент, Fluent-карточка деталей и вкладка «Мониторинг»)
+
+- **User-space ядро мониторинга (`src/monitor/`):** реализован сбор телеметрии строго в user-space без драйверов ядра (`WinRing0`), WMI и прав администратора — ЦП (`GetSystemTimes`), ОЗУ и Commit (`GlobalMemoryStatusEx`), видеокарта (динамическая загрузка `nvml.dll` с `DXGI` `IDXGIAdapter3` fallback для AMD/Intel), сетевой трафик (`GetIfTable2`).
+- **Левый сегмент `AuraBar` (`src/monitor/items.rs`, `src/render/surface.rs`, `src/taskbar/`):** компактный однострочный HUD по умолчанию (`[CPU 24%] [GPU 41% · 58°] [RAM 52%]`), стили `TwoLine` («В две строки») и `Bars` («С полосками»), табличные цифры (`tnum`), anti-jitter защита ширины, цветовые пороги предупреждений (`warn_load_percent`, `warn_temp_celsius`) и симметричная раскладка без коллизий с центральным сегментом.
+- **0% CPU при скрытой панели и в полноэкранных играх (`src/monitor/sampler.rs`):** при `enable_left_segment == false` фоновый поток `MonitorSampler` не создаётся; в состояниях `Hidden` и `fullscreen_active` поток полностью засыпает на `WaitForMultipleObjects(..., INFINITE)` с мгновенным пробуждением по `SetEvent`.
+- **Раскрываемая Fluent-карточка `AuraBarMonitorFlyout` (`src/monitor/flyout.rs`, `src/monitor/details.rs`):** открывается по ЛКМ на левом сегменте; содержит 60-секундные Direct2D-графики (ring buffer без аллокаций), сетку логических ядер ЦП (`NtQuerySystemInformation`), подробности GPU/VRAM/ОЗУ/сети, топ-5 процессов по ЦП и ОЗУ с агрегацией одноимённых процессов, быстрые кнопки `Диспетчер` / `Ресурсы` / `⚙` и полную выгрузку Direct2D/DirectWrite-ресурсов при закрытии (`WM_NCDESTROY`).
+- **User-space Shared Memory мосты температур ЦП (`src/monitor/temp_bridge.rs`):** безопасное read-only чтение °C ЦП из `HWiNFO64` (`HWiNFO_SENS_SM2`), `MSI Afterburner` (`MAHMSharedMemory`) и `RTSS` (`RTSSSharedMemoryV2`) с проверкой границ `VirtualQuery`, лимитом буфера `16 MiB` и разбором байтовых срезов без alignment UB.
+- **Новая вкладка «Мониторинг» в `SettingsUi` и диагностика `--check-env` (`src/settings_ui/`, `src/main.rs`):** левая навигация окна настроек расширена до 6 разделов; добавлены live-настройка метрик, стилей, интервала, перестановка порядка блоков (`ЦП` / `GPU` / `ОЗУ` / `Сеть`), пороги подсветки, выбор источника температуры ЦП, карточка статуса датчиков с кнопкой «Обновить статус» без фонового поллинга, целевой переход сразу в раздел «Мониторинг» по кнопке `⚙` из flyout и пункту «Настройки мониторинга» в ПКМ-меню левого сегмента, а также диагностика датчиков в `--check-env`.
+
 ## Этап 4B.3 — Полноэкранная защита, динамический `rcWork`, скругления и окна на мониторах
 
 - **Полноэкранные игры и динамическая рабочая область (`src/shyness/occlusion.rs`, `src/win32/failsafe.rs`, `src/taskbar/mod.rs`):** автоматическое скрытие `SegmentWindow` и `EdgeTriggerWindow` на полноэкранных мониторах без вызовов `HWND_TOPMOST`/`SPI_SETWORKAREA`; при выключенном автоскрытии (`shyness.enabled = false`) `rcWork.bottom` динамически резервируется выше панели с мягкой подгонкой `IsZoomed`-окон.

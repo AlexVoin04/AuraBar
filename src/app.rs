@@ -25,6 +25,7 @@ use crate::monitor::flyout::{
     open_monitor_flyout, update_monitor_flyout, MonitorFlyoutGuard,
 };
 use crate::render::RenderContext;
+use crate::settings_ui::controls::SettingsSection;
 use crate::settings_ui::{
     close_settings_window, open_or_focus_settings_window, sync_external_config_to_settings_window,
     take_pending_settings_update, SettingsUi,
@@ -532,7 +533,7 @@ unsafe fn present_popup_outside_borrow(
         }
     };
     let mut should_exit = false;
-    let mut open_settings_hmon: Option<isize> = None;
+    let mut open_settings_req: Option<(isize, Option<SettingsSection>)> = None;
     let mut launch_task_mgr = false;
     let mut launch_resmon = false;
     let mut toggle_flyout_hmon: Option<isize> = None;
@@ -574,8 +575,8 @@ unsafe fn present_popup_outside_borrow(
                     next_cfg.taskbar.enable_left_segment = false;
                     disable_left_cfg = Some((next_cfg, st.config_path.clone()));
                 }
-                MenuCommandOutcome::OpenSettings => {
-                    open_settings_hmon = Some(hmon);
+                MenuCommandOutcome::OpenSettings(section) => {
+                    open_settings_req = Some((hmon, section));
                 }
                 MenuCommandOutcome::Exit => {
                     should_exit = true;
@@ -628,12 +629,12 @@ unsafe fn present_popup_outside_borrow(
     }
     // Defer opening the settings window to the next message-loop tick strictly AFTER
     // AuraBarPopupMenuWindow has finished tearing down and outside any RefCell borrow.
-    if let Some(target_hmon) = open_settings_hmon {
+    if let Some((target_hmon, initial_section)) = open_settings_req {
         let _ = PostMessageW(
             Some(hwnd),
             WM_APP_OPEN_SETTINGS,
             WPARAM(target_hmon as usize),
-            LPARAM(0),
+            SettingsSection::to_lparam(initial_section),
         );
     }
     if should_exit {
@@ -844,6 +845,7 @@ unsafe extern "system" fn coordinator_wnd_proc(
         }
         WM_APP_OPEN_SETTINGS => {
             let target_hmon = wparam.0 as isize;
+            let initial_section = SettingsSection::from_lparam(lparam);
             let open_args = ptr
                 .as_ref()
                 .and_then(|cell| cell.try_borrow().ok())
@@ -858,7 +860,14 @@ unsafe extern "system" fn coordinator_wnd_proc(
                     )
                 });
             if let Some((render_ctx, cfg, config_path, target_mon)) = open_args {
-                open_or_focus_settings_window(hwnd, render_ctx, cfg, config_path, target_mon);
+                open_or_focus_settings_window(
+                    hwnd,
+                    render_ctx,
+                    cfg,
+                    config_path,
+                    target_mon,
+                    initial_section,
+                );
             }
             LRESULT(0)
         }
@@ -1010,7 +1019,7 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         Some(hwnd),
                         WM_APP_OPEN_SETTINGS,
                         WPARAM(hmon as usize),
-                        LPARAM(0),
+                        SettingsSection::to_lparam(Some(SettingsSection::Monitor)),
                     );
                 }
                 _ => {}

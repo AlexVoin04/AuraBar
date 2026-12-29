@@ -64,12 +64,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 
-use crate::config::{log_file_path, AuraConfig, ColorRgba};
+use crate::config::{log_file_path, AuraConfig, ColorRgba, MonitorTempSource};
+use crate::monitor::{probe_monitor_diagnostics, MonitorDiagnosticsSnapshot};
 use crate::render::RenderContext;
 use crate::settings_ui::controls::{
-    apply_color_preset, apply_segment_select, apply_slider_value, apply_stepper_delta,
-    apply_toggle, build_section_items, ContentItem, ControlKind, ResetClickOutcome,
-    ResetConfirmState, SettingId, SettingsSection, SystemDiagnosticsSnapshot,
+    apply_color_preset, apply_order_move, apply_segment_select, apply_slider_value,
+    apply_stepper_delta, apply_toggle, build_section_items, ContentItem, ControlKind,
+    ResetClickOutcome, ResetConfirmState, SettingId, SettingsSection, SystemDiagnosticsSnapshot,
     RESET_CONFIRM_TIMEOUT_MS,
 };
 use crate::settings_ui::layout::{
@@ -187,7 +188,7 @@ impl Drop for SettingsUi {
 }
 
 /// Opens the single-instance settings window centered on `target_monitor` (or brings the
-/// existing window to the foreground if already open).
+/// existing window to the foreground if already open, optionally switching to `initial_section`).
 ///
 /// Must be called OUTSIDE any `RefCell::borrow_mut()` on `CoordinatorState`.
 pub fn open_or_focus_settings_window(
@@ -196,6 +197,7 @@ pub fn open_or_focus_settings_window(
     config: AuraConfig,
     config_path: PathBuf,
     target_monitor: Option<MonitorInfo>,
+    initial_section: Option<SettingsSection>,
 ) {
     open_or_focus_settings_window_impl(
         coordinator_hwnd,
@@ -203,6 +205,7 @@ pub fn open_or_focus_settings_window(
         config,
         config_path,
         target_monitor,
+        initial_section,
         true,
     );
 }
@@ -213,12 +216,48 @@ fn open_or_focus_settings_window_impl(
     config: AuraConfig,
     config_path: PathBuf,
     target_monitor: Option<MonitorInfo>,
+    initial_section: Option<SettingsSection>,
     show_on_screen: bool,
 ) {
     let existing_raw = ACTIVE_SETTINGS_HWND.with(Cell::get);
     if existing_raw != 0 {
         let hwnd = HWND(existing_raw as *mut _);
         if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            if let Some(sec) = initial_section {
+                // Probe hardware sensors strictly OUTSIDE any RefCell::borrow_mut().
+                let fresh_diag = if sec == SettingsSection::Monitor {
+                    Some(probe_monitor_diagnostics(config.monitor.temp_source))
+                } else {
+                    None
+                };
+                let fresh_autostart = if sec == SettingsSection::System {
+                    Some(get_autostart_status())
+                } else {
+                    None
+                };
+                let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
+                    as *const RefCell<SettingsWindowState>;
+                if let Some(cell) = unsafe { ptr.as_ref() } {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        st.active_section = sec;
+                        st.scroll_offset_dip = 0.0;
+                        st.reset_confirm.disarm();
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_RESET_CONFIRM);
+                        }
+                        if let Some(diag) = fresh_diag {
+                            st.monitor_diag = diag;
+                        }
+                        if let Some(auto) = fresh_autostart {
+                            st.sys_snapshot.autostart = auto;
+                        }
+                        st.rebuild_content();
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                }
+            }
             if show_on_screen {
                 unsafe {
                     if IsIconic(hwnd).as_bool() {
@@ -231,6 +270,7 @@ fn open_or_focus_settings_window_impl(
             }
             info!(
                 hwnd = format_args!("0x{:X}", hwnd.0 as usize),
+                section = ?initial_section,
                 "Focused existing native AuraBar Settings window"
             );
             return;
@@ -239,6 +279,14 @@ fn open_or_focus_settings_window_impl(
     }
 
     ensure_settings_class_registered();
+
+    let active_section = initial_section.unwrap_or(SettingsSection::Taskbar);
+    // Probe hardware sensors strictly OUTSIDE any RefCell::borrow_mut().
+    let initial_monitor_diag = if active_section == SettingsSection::Monitor {
+        probe_monitor_diagnostics(config.monitor.temp_source)
+    } else {
+        MonitorDiagnosticsSnapshot::default()
+    };
 
     let (dpi, monitor_area) = match target_monitor {
         Some(mon) => {
@@ -318,6 +366,8 @@ fn open_or_focus_settings_window_impl(
         dpi,
         actual_w_px,
         actual_h_px,
+        active_section,
+        initial_monitor_diag,
     )));
 
     unsafe {
@@ -514,8 +564,12 @@ enum DeferredUiAction {
         config: AuraConfig,
         should_save: bool,
         is_slider_drag: bool,
+        refresh_monitor_diag: bool,
     },
     ToggleAutostart,
+    RefreshMonitorDiagnostics {
+        temp_source: MonitorTempSource,
+    },
     OpenPath(PathBuf),
 }
 
@@ -545,6 +599,7 @@ struct SettingsWindowState {
     active_section: SettingsSection,
     scroll_offset_dip: f32,
     sys_snapshot: SystemDiagnosticsSnapshot,
+    monitor_diag: MonitorDiagnosticsSnapshot,
     reset_confirm: ResetConfirmState,
     items: Vec<ContentItem>,
     layout: SettingsLayout,
@@ -567,6 +622,8 @@ impl SettingsWindowState {
         dpi: u32,
         width_px: u32,
         height_px: u32,
+        active_section: SettingsSection,
+        monitor_diag: MonitorDiagnosticsSnapshot,
     ) -> Self {
         let log_path = log_file_path();
         let sys_snapshot = SystemDiagnosticsSnapshot {
@@ -576,8 +633,13 @@ impl SettingsWindowState {
             log_path_display: log_path.display().to_string(),
             version: env!("CARGO_PKG_VERSION"),
         };
-        let active_section = SettingsSection::Taskbar;
-        let items = build_section_items(active_section, &config, &sys_snapshot, false);
+        let items = build_section_items(
+            active_section,
+            &config,
+            &sys_snapshot,
+            &monitor_diag,
+            false,
+        );
         let scale = dpi_to_scale(dpi);
         let w_dip = px_to_dip(width_px as i32, scale);
         let h_dip = px_to_dip(height_px as i32, scale);
@@ -595,6 +657,7 @@ impl SettingsWindowState {
             active_section,
             scroll_offset_dip: 0.0,
             sys_snapshot,
+            monitor_diag,
             reset_confirm: ResetConfirmState::new(),
             items,
             layout,
@@ -625,6 +688,7 @@ impl SettingsWindowState {
             self.active_section,
             &self.config,
             &self.sys_snapshot,
+            &self.monitor_diag,
             armed,
         );
         self.layout = compute_settings_layout(self.width_dip(), self.height_dip(), &self.items);
@@ -1583,13 +1647,104 @@ impl SettingsWindowState {
                                             if let Some(ab) = b_accent.as_ref() {
                                                 rt.DrawRoundedRectangle(&srr, ab, 1.4, None);
                                             }
-                                        } else if let Some(br) = b_border.as_ref() {
-                                            rt.DrawRoundedRectangle(&srr, br, 1.0, None);
+                                            } else if let Some(br) = b_border.as_ref() {
+                                                rt.DrawRoundedRectangle(&srr, br, 1.0, None);
+                                            }
                                         }
                                     }
-                                }
-                                (
-                                    ControlLayout::ActionButton { button },
+                                    (
+                                        ControlLayout::OrderList { chips },
+                                        ControlKind::OrderList { items: order_items },
+                                    ) => {
+                                        let count = order_items.len();
+                                        for (idx, (chip, label)) in
+                                            chips.iter().zip(order_items.iter()).enumerate()
+                                        {
+                                            let cr = chip.chip_rect.offset_y(dy);
+                                            let lb = chip.left_btn.offset_y(dy);
+                                            let lr = chip.label_rect.offset_y(dy);
+                                            let rb = chip.right_btn.offset_y(dy);
+                                            let crr = D2D1_ROUNDED_RECT {
+                                                rect: to_d2d_rect(cr),
+                                                radiusX: 6.0,
+                                                radiusY: 6.0,
+                                            };
+                                            if let Some(bg) = b_recessed.as_ref() {
+                                                rt.FillRoundedRectangle(&crr, bg);
+                                            }
+                                            if let Some(br) = b_border.as_ref() {
+                                                rt.DrawRoundedRectangle(&crr, br, 1.0, None);
+                                            }
+
+                                            let can_left = *enabled && idx > 0;
+                                            let can_right = *enabled && idx + 1 < count;
+                                            let left_hov = can_left
+                                                && hovered_key
+                                                    == Some(
+                                                        HitTarget::OrderMoveLeft {
+                                                            id: *id,
+                                                            index: idx,
+                                                        }
+                                                        .hover_key(),
+                                                    );
+                                            let right_hov = can_right
+                                                && hovered_key
+                                                    == Some(
+                                                        HitTarget::OrderMoveRight {
+                                                            id: *id,
+                                                            index: idx,
+                                                        }
+                                                        .hover_key(),
+                                                    );
+
+                                            if left_hov {
+                                                if let Some(hb) = b_hover.as_ref() {
+                                                    let lrr = D2D1_ROUNDED_RECT {
+                                                        rect: to_d2d_rect(lb),
+                                                        radiusX: 4.5,
+                                                        radiusY: 4.5,
+                                                    };
+                                                    rt.FillRoundedRectangle(&lrr, hb);
+                                                }
+                                            }
+                                            if right_hov {
+                                                if let Some(hb) = b_hover.as_ref() {
+                                                    let rrr = D2D1_ROUNDED_RECT {
+                                                        rect: to_d2d_rect(rb),
+                                                        radiusX: 4.5,
+                                                        radiusY: 4.5,
+                                                    };
+                                                    rt.FillRoundedRectangle(&rrr, hb);
+                                                }
+                                            }
+
+                                            if let Some(fmt) = d2d.center_bold_fmt.as_ref() {
+                                                if let Some(lfg) = if can_left {
+                                                    b_text.as_ref()
+                                                } else {
+                                                    b_disabled.as_ref()
+                                                } {
+                                                    draw_text(rt, "←", fmt, &to_d2d_rect(lb), lfg);
+                                                }
+                                                if let Some(rfg) = if can_right {
+                                                    b_text.as_ref()
+                                                } else {
+                                                    b_disabled.as_ref()
+                                                } {
+                                                    draw_text(rt, "→", fmt, &to_d2d_rect(rb), rfg);
+                                                }
+                                                if let Some(tfg) = if *enabled {
+                                                    b_text.as_ref()
+                                                } else {
+                                                    b_disabled.as_ref()
+                                                } {
+                                                    draw_text(rt, label, fmt, &to_d2d_rect(lr), tfg);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    (
+                                        ControlLayout::ActionButton { button },
                                     ControlKind::ActionButton {
                                         button_label,
                                         danger,
@@ -1860,6 +2015,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     config: st.config.clone(),
                                     should_save: false,
                                     is_slider_drag: true,
+                                    refresh_monitor_diag: false,
                                 };
                             }
                         }
@@ -1880,6 +2036,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 config,
                 should_save,
                 is_slider_drag,
+                ..
             } = deferred
             {
                 enqueue_settings_update(coordinator_hwnd, config, should_save, is_slider_drag);
@@ -1922,6 +2079,11 @@ unsafe extern "system" fn settings_wnd_proc(
                                     if sec == SettingsSection::System {
                                         st.sys_snapshot.autostart = get_autostart_status();
                                     }
+                                    if sec == SettingsSection::Monitor {
+                                        deferred = DeferredUiAction::RefreshMonitorDiagnostics {
+                                            temp_source: st.config.monitor.temp_source,
+                                        };
+                                    }
                                     st.rebuild_content();
                                     let _ = InvalidateRect(Some(hwnd), None, false);
                                 }
@@ -1937,6 +2099,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                         config: st.config.clone(),
                                         should_save: true,
                                         is_slider_drag: false,
+                                        refresh_monitor_diag: false,
                                     };
                                 }
                             }
@@ -1948,6 +2111,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                         config: st.config.clone(),
                                         should_save: true,
                                         is_slider_drag: false,
+                                        refresh_monitor_diag: false,
                                     };
                                 }
                             }
@@ -1959,6 +2123,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                         config: st.config.clone(),
                                         should_save: true,
                                         is_slider_drag: false,
+                                        refresh_monitor_diag: id == SettingId::MonitorTempSource,
                                     };
                                 }
                             }
@@ -1970,6 +2135,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                         config: st.config.clone(),
                                         should_save: true,
                                         is_slider_drag: false,
+                                        refresh_monitor_diag: id == SettingId::MonitorTempSource,
                                     };
                                 }
                             }
@@ -1988,6 +2154,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                         config: st.config.clone(),
                                         should_save: true,
                                         is_slider_drag: false,
+                                        refresh_monitor_diag: false,
                                     };
                                 }
                             }
@@ -2006,6 +2173,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                         config: st.config.clone(),
                                         should_save: true,
                                         is_slider_drag: false,
+                                        refresh_monitor_diag: false,
                                     };
                                 }
                             }
@@ -2049,6 +2217,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                         config: st.config.clone(),
                                         should_save: false,
                                         is_slider_drag: true,
+                                        refresh_monitor_diag: false,
                                     };
                                 }
                             }
@@ -2060,8 +2229,38 @@ unsafe extern "system" fn settings_wnd_proc(
                                         config: st.config.clone(),
                                         should_save: true,
                                         is_slider_drag: false,
+                                        refresh_monitor_diag: false,
                                     };
                                 }
+                            }
+                            HitTarget::OrderMoveLeft { id, index } => {
+                                if apply_order_move(&mut st.config, id, index, -1) {
+                                    st.rebuild_content();
+                                    let _ = InvalidateRect(Some(hwnd), None, false);
+                                    deferred = DeferredUiAction::EmitConfig {
+                                        config: st.config.clone(),
+                                        should_save: true,
+                                        is_slider_drag: false,
+                                        refresh_monitor_diag: false,
+                                    };
+                                }
+                            }
+                            HitTarget::OrderMoveRight { id, index } => {
+                                if apply_order_move(&mut st.config, id, index, 1) {
+                                    st.rebuild_content();
+                                    let _ = InvalidateRect(Some(hwnd), None, false);
+                                    deferred = DeferredUiAction::EmitConfig {
+                                        config: st.config.clone(),
+                                        should_save: true,
+                                        is_slider_drag: false,
+                                        refresh_monitor_diag: false,
+                                    };
+                                }
+                            }
+                            HitTarget::ActionButton(SettingId::MonitorRefreshDiagnostics) => {
+                                deferred = DeferredUiAction::RefreshMonitorDiagnostics {
+                                    temp_source: st.config.monitor.temp_source,
+                                };
                             }
                             HitTarget::ActionButton(SettingId::OpenConfigFile) => {
                                 deferred = DeferredUiAction::OpenPath(st.config_path.clone());
@@ -2101,6 +2300,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                             config: fresh,
                                             should_save: true,
                                             is_slider_drag: false,
+                                            refresh_monitor_diag: false,
                                         };
                                     }
                                 }
@@ -2122,8 +2322,30 @@ unsafe extern "system" fn settings_wnd_proc(
                     config,
                     should_save,
                     is_slider_drag,
+                    refresh_monitor_diag,
                 } => {
+                    let temp_source = config.monitor.temp_source;
                     enqueue_settings_update(coordinator_hwnd, config, should_save, is_slider_drag);
+                    if refresh_monitor_diag {
+                        let diag = probe_monitor_diagnostics(temp_source);
+                        if let Some(cell) = ptr.as_ref() {
+                            if let Ok(mut st) = cell.try_borrow_mut() {
+                                st.monitor_diag = diag;
+                                st.rebuild_content();
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                        }
+                    }
+                }
+                DeferredUiAction::RefreshMonitorDiagnostics { temp_source } => {
+                    let diag = probe_monitor_diagnostics(temp_source);
+                    if let Some(cell) = ptr.as_ref() {
+                        if let Ok(mut st) = cell.try_borrow_mut() {
+                            st.monitor_diag = diag;
+                            st.rebuild_content();
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
                 }
                 DeferredUiAction::ToggleAutostart => {
                     let current = get_autostart_status();
@@ -2269,7 +2491,12 @@ unsafe extern "system" fn settings_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{BackdropMode, CombineMode, MonitorWindowFilter, OverflowStyle, PowerAction, SizePreset};
+    use crate::config::{
+        BackdropMode, CombineMode, MonitorLayoutStyle, MonitorMetricGroup, MonitorTempSource,
+        MonitorWindowFilter, OverflowStyle, PowerAction, RamDisplayMode, SizePreset,
+    };
+    use crate::monitor::gpu::GpuBackendKind;
+    use crate::monitor::temp_bridge::TempBridgeStatus;
     use crate::win32::autostart::AutostartStatus;
 
     fn sample_sys() -> SystemDiagnosticsSnapshot {
@@ -2286,6 +2513,32 @@ mod tests {
         }
     }
 
+    fn sample_monitor_diag() -> MonitorDiagnosticsSnapshot {
+        MonitorDiagnosticsSnapshot {
+            probed: true,
+            gpu_backend: GpuBackendKind::Nvml,
+            gpu_name: Some("NVIDIA GeForce RTX 4070".to_string()),
+            temp_bridge_status: TempBridgeStatus::None,
+            cpu_temp_c: None,
+            hwinfo_alive: false,
+            afterburner_alive: false,
+            rtss_alive: false,
+        }
+    }
+
+    fn active_section_for_test() -> Option<SettingsSection> {
+        let raw = ACTIVE_SETTINGS_HWND.with(Cell::get);
+        if raw == 0 {
+            return None;
+        }
+        let hwnd = HWND(raw as *mut _);
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
+            as *const RefCell<SettingsWindowState>;
+        unsafe { ptr.as_ref() }
+            .and_then(|cell| cell.try_borrow().ok())
+            .map(|st| st.active_section)
+    }
+
     #[test]
     fn settings_window_is_marked_available() {
         assert!(is_settings_available());
@@ -2295,15 +2548,17 @@ mod tests {
     fn layout_and_hit_test_cover_navigation_scroll_and_controls() {
         let cfg = AuraConfig::default();
         let sys = sample_sys();
-        let items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, false);
+        let mdiag = sample_monitor_diag();
+        let items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, &mdiag, false);
         let lay = compute_settings_layout(
             SETTINGS_CLIENT_WIDTH_DIP,
             SETTINGS_CLIENT_HEIGHT_DIP,
             &items,
         );
 
-        // Sidebar navigation hits all 5 sections.
-        assert_eq!(lay.nav_items.len(), 5);
+        // Sidebar navigation hits all 6 sections (including Monitor).
+        assert_eq!(lay.nav_items.len(), 6);
+        assert_eq!(lay.nav_items[3].section, SettingsSection::Monitor);
         for nav in &lay.nav_items {
             let cx = (nav.rect.left + nav.rect.right) * 0.5;
             let cy = (nav.rect.top + nav.rect.bottom) * 0.5;
@@ -2413,7 +2668,8 @@ mod tests {
     fn start_menu_stepper_hit_test_and_disabled_stage4a_toggles() {
         let cfg = AuraConfig::default();
         let sys = sample_sys();
-        let items = build_section_items(SettingsSection::StartMenu, &cfg, &sys, false);
+        let mdiag = sample_monitor_diag();
+        let items = build_section_items(SettingsSection::StartMenu, &cfg, &sys, &mdiag, false);
         let lay = compute_settings_layout(
             SETTINGS_CLIENT_WIDTH_DIP,
             SETTINGS_CLIENT_HEIGHT_DIP,
@@ -2586,10 +2842,11 @@ mod tests {
     fn system_section_actions_armed_reset_label_and_conditional_disabling() {
         let mut cfg = AuraConfig::default();
         let sys = sample_sys();
+        let mdiag = sample_monitor_diag();
 
         // System section: idle vs armed reset button and action hit-testing.
-        let idle_items = build_section_items(SettingsSection::System, &cfg, &sys, false);
-        let armed_items = build_section_items(SettingsSection::System, &cfg, &sys, true);
+        let idle_items = build_section_items(SettingsSection::System, &cfg, &sys, &mdiag, false);
+        let armed_items = build_section_items(SettingsSection::System, &cfg, &sys, &mdiag, true);
         let armed_lay = compute_settings_layout(
             SETTINGS_CLIENT_WIDTH_DIP,
             SETTINGS_CLIENT_HEIGHT_DIP,
@@ -2689,7 +2946,7 @@ mod tests {
 
         // Disabling shyness disables its dependent timing sliders.
         cfg.shyness.enabled = false;
-        let shy_items = build_section_items(SettingsSection::Shyness, &cfg, &sys, false);
+        let shy_items = build_section_items(SettingsSection::Shyness, &cfg, &sys, &mdiag, false);
         assert!(shy_items.iter().any(|it| matches!(
             it,
             ContentItem::SettingCard {
@@ -2750,12 +3007,14 @@ mod tests {
             cfg.clone(),
             cfg_path.clone(),
             None,
+            None,
             false,
         );
         assert!(
             is_settings_window_open(),
             "settings window must remain alive after open_or_focus_settings_window returns"
         );
+        assert_eq!(active_section_for_test(), Some(SettingsSection::Taskbar));
         let first_hwnd = ACTIVE_SETTINGS_HWND.with(Cell::get);
         assert_ne!(first_hwnd, 0);
 
@@ -2766,35 +3025,68 @@ mod tests {
         assert!(is_settings_window_open());
         assert_eq!(ACTIVE_SETTINGS_HWND.with(Cell::get), first_hwnd);
 
-        // Single-instance check: re-opening reuses the exact same HWND.
+        // Single-instance check with targeted section: re-opening reuses the exact same HWND
+        // and switches active section directly to SettingsSection::Monitor.
+        open_or_focus_settings_window_impl(
+            HWND::default(),
+            Rc::clone(&render_ctx),
+            updated.clone(),
+            cfg_path.clone(),
+            None,
+            Some(SettingsSection::Monitor),
+            false,
+        );
+        assert!(is_settings_window_open());
+        assert_eq!(ACTIVE_SETTINGS_HWND.with(Cell::get), first_hwnd);
+        assert_eq!(active_section_for_test(), Some(SettingsSection::Monitor));
+
+        // Re-opening with None keeps the current section without changing HWND.
+        open_or_focus_settings_window_impl(
+            HWND::default(),
+            Rc::clone(&render_ctx),
+            updated.clone(),
+            cfg_path.clone(),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(ACTIVE_SETTINGS_HWND.with(Cell::get), first_hwnd);
+        assert_eq!(active_section_for_test(), Some(SettingsSection::Monitor));
+
+        // Dropping the coordinator shutdown guard cleanly destroys the window and clears state.
+        drop(guard);
+        assert!(!is_settings_window_open());
+        assert_eq!(ACTIVE_SETTINGS_HWND.with(Cell::get), 0);
+
+        // Fresh open directly targeting SettingsSection::Monitor starts on Monitor.
+        let guard2 = SettingsUi::new();
         open_or_focus_settings_window_impl(
             HWND::default(),
             render_ctx,
             updated,
             cfg_path,
             None,
+            Some(SettingsSection::Monitor),
             false,
         );
         assert!(is_settings_window_open());
-        assert_eq!(ACTIVE_SETTINGS_HWND.with(Cell::get), first_hwnd);
-
-        // Dropping the coordinator shutdown guard cleanly destroys the window and clears state.
-        drop(guard);
+        assert_eq!(active_section_for_test(), Some(SettingsSection::Monitor));
+        drop(guard2);
         assert!(!is_settings_window_open());
-        assert_eq!(ACTIVE_SETTINGS_HWND.with(Cell::get), 0);
     }
 
     #[test]
     fn corner_radius_control_adapts_to_backdrop_and_preserves_solid_radius() {
         let mut cfg = AuraConfig::default();
         let sys = sample_sys();
+        let mdiag = sample_monitor_diag();
 
         // 1. Solid mode -> Slider 0..=24, and setting 20.0 works.
         cfg.appearance.backdrop = BackdropMode::Solid;
         assert!(apply_slider_value(&mut cfg, SettingId::CornerRadiusDip, 20.0));
         assert_eq!(cfg.appearance.corner_radius_dip, 20.0);
 
-        let solid_items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, false);
+        let solid_items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, &mdiag, false);
         let solid_corner = solid_items.iter().find_map(|it| match it {
             ContentItem::SettingCard {
                 id: SettingId::CornerRadiusDip,
@@ -2829,7 +3121,7 @@ mod tests {
             BackdropMode::SwcaAcrylic,
         ] {
             cfg.appearance.backdrop = backdrop;
-            let blur_items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, false);
+            let blur_items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, &mdiag, false);
             let blur_corner = blur_items.iter().find_map(|it| match it {
                 ContentItem::SettingCard {
                     id: SettingId::CornerRadiusDip,
@@ -2867,6 +3159,7 @@ mod tests {
                 ControlLayout::Stepper { frame, .. } => frame.left,
                 ControlLayout::Slider { value_rect, .. } => value_rect.left,
                 ControlLayout::ColorPicker { hex_rect, .. } => hex_rect.left,
+                ControlLayout::OrderList { .. } => continue,
                 ControlLayout::ActionButton { button } => button.left,
             };
             assert!(
@@ -2888,7 +3181,7 @@ mod tests {
         );
 
         // Verify card copy, segmented options, hit-testing, and 16 DIP text-to-control gap.
-        let items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, false);
+        let items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, &sample_monitor_diag(), false);
         let lay = compute_settings_layout(
             SETTINGS_CLIENT_WIDTH_DIP,
             SETTINGS_CLIENT_HEIGHT_DIP,
@@ -2988,5 +3281,362 @@ mod tests {
         let mut validated_back = cfg.clone();
         validated_back.validate();
         assert_eq!(cfg, validated_back);
+    }
+
+    #[test]
+    fn monitor_section_layout_scroll_hit_test_and_diagnostics_hint() {
+        let cfg = AuraConfig::default();
+        let sys = sample_sys();
+        let mdiag = sample_monitor_diag();
+        let items = build_section_items(SettingsSection::Monitor, &cfg, &sys, &mdiag, false);
+        let lay = compute_settings_layout(
+            SETTINGS_CLIENT_WIDTH_DIP,
+            SETTINGS_CLIENT_HEIGHT_DIP,
+            &items,
+        );
+
+        assert_eq!(lay.nav_items.len(), 6);
+        assert!(
+            lay.max_scroll_dip() > 0.0,
+            "Monitor section has enough cards to scroll cleanly inside 560 DIP viewport"
+        );
+
+        let mut saw_toggles = 0usize;
+        let mut saw_layout_seg = false;
+        let mut saw_ram_seg = false;
+        let mut saw_interval_slider = false;
+        let mut saw_warn_load_slider = false;
+        let mut saw_warn_temp_slider = false;
+        let mut saw_temp_stepper = false;
+        let mut saw_order_list = false;
+        let mut saw_diag_card = false;
+        let mut saw_hint_banner = false;
+        let mut saw_refresh_btn = false;
+
+        for placed in &lay.placed_items {
+            let scroll = clamp_scroll_offset(
+                (placed.rect.top - 16.0).max(0.0),
+                lay.content_height_dip,
+                lay.viewport_height_dip(),
+            );
+            let dy = lay.viewport_rect.top - scroll;
+
+            match items.get(placed.index) {
+                Some(ContentItem::DiagnosticsCard { rows, .. }) => {
+                    assert!(rows.iter().any(|(k, v)| k == "GPU" && v.contains("NVML") && v.contains("RTX 4070")));
+                    assert!(rows.iter().any(|(k, v)| k == "Мост °C ЦП" && v == "Не найден"));
+                    saw_diag_card = true;
+                }
+                Some(ContentItem::InfoBanner { body, .. }) => {
+                    assert!(body.contains("HWiNFO64") && body.contains("MSI Afterburner"));
+                    saw_hint_banner = true;
+                }
+                Some(ContentItem::SettingCard { id, .. }) => {
+                    match (&placed.control_layout, *id) {
+                        (Some(ControlLayout::Toggle { track }), tid) => {
+                            let t = track.offset_y(dy);
+                            assert_eq!(
+                                lay.hit_test(&items, scroll, (t.left + t.right) * 0.5, (t.top + t.bottom) * 0.5),
+                                Some(HitTarget::Toggle(tid))
+                            );
+                            saw_toggles += 1;
+                        }
+                        (Some(ControlLayout::Segmented { frame, segments }), SettingId::MonitorLayoutStyle) => {
+                            assert_eq!(segments.len(), 3);
+                            assert!(frame.left - placed.text_rect.right >= layout::CARD_TEXT_CONTROL_GAP_DIP - 1e-4);
+                            for (idx, seg) in segments.iter().enumerate() {
+                                let s = seg.offset_y(dy);
+                                assert_eq!(
+                                    lay.hit_test(&items, scroll, (s.left + s.right) * 0.5, (s.top + s.bottom) * 0.5),
+                                    Some(HitTarget::SegmentOption {
+                                        id: SettingId::MonitorLayoutStyle,
+                                        index: idx,
+                                    })
+                                );
+                            }
+                            saw_layout_seg = true;
+                        }
+                        (Some(ControlLayout::Segmented { frame, segments }), SettingId::MonitorRamDisplayMode) => {
+                            assert_eq!(segments.len(), 3);
+                            assert!(frame.left - placed.text_rect.right >= layout::CARD_TEXT_CONTROL_GAP_DIP - 1e-4);
+                            for (idx, seg) in segments.iter().enumerate() {
+                                let s = seg.offset_y(dy);
+                                assert_eq!(
+                                    lay.hit_test(&items, scroll, (s.left + s.right) * 0.5, (s.top + s.bottom) * 0.5),
+                                    Some(HitTarget::SegmentOption {
+                                        id: SettingId::MonitorRamDisplayMode,
+                                        index: idx,
+                                    })
+                                );
+                            }
+                            saw_ram_seg = true;
+                        }
+                        (
+                            Some(ControlLayout::Slider {
+                                minus_btn,
+                                track_rect,
+                                plus_btn,
+                                ..
+                            }),
+                            sid @ (SettingId::MonitorRefreshIntervalMs
+                            | SettingId::MonitorWarnLoadPercent
+                            | SettingId::MonitorWarnTempCelsius),
+                        ) => {
+                            let mb = minus_btn.offset_y(dy);
+                            let pb = plus_btn.offset_y(dy);
+                            let tr = track_rect.offset_y(dy);
+                            assert!(matches!(
+                                lay.hit_test(&items, scroll, (mb.left + mb.right) * 0.5, (mb.top + mb.bottom) * 0.5),
+                                Some(HitTarget::SliderMinus { id, .. }) if id == sid
+                            ));
+                            assert!(matches!(
+                                lay.hit_test(&items, scroll, (pb.left + pb.right) * 0.5, (pb.top + pb.bottom) * 0.5),
+                                Some(HitTarget::SliderPlus { id, .. }) if id == sid
+                            ));
+                            assert!(matches!(
+                                lay.hit_test(&items, scroll, (tr.left + tr.right) * 0.5, (tr.top + tr.bottom) * 0.5),
+                                Some(HitTarget::SliderTrack { id, .. }) if id == sid
+                            ));
+                            match sid {
+                                SettingId::MonitorRefreshIntervalMs => saw_interval_slider = true,
+                                SettingId::MonitorWarnLoadPercent => saw_warn_load_slider = true,
+                                SettingId::MonitorWarnTempCelsius => saw_warn_temp_slider = true,
+                                _ => {}
+                            }
+                        }
+                        (
+                            Some(ControlLayout::Stepper {
+                                prev_btn, next_btn, ..
+                            }),
+                            SettingId::MonitorTempSource,
+                        ) => {
+                            let pb = prev_btn.offset_y(dy);
+                            let nb = next_btn.offset_y(dy);
+                            assert_eq!(
+                                lay.hit_test(&items, scroll, (pb.left + pb.right) * 0.5, (pb.top + pb.bottom) * 0.5),
+                                Some(HitTarget::StepperPrev(SettingId::MonitorTempSource))
+                            );
+                            assert_eq!(
+                                lay.hit_test(&items, scroll, (nb.left + nb.right) * 0.5, (nb.top + nb.bottom) * 0.5),
+                                Some(HitTarget::StepperNext(SettingId::MonitorTempSource))
+                            );
+                            saw_temp_stepper = true;
+                        }
+                        (Some(ControlLayout::OrderList { chips }), SettingId::MonitorMetricOrder) => {
+                            assert_eq!(chips.len(), 4);
+                            // Leftmost chip's left button and rightmost chip's right button are inactive.
+                            let c0_left = chips[0].left_btn.offset_y(dy);
+                            assert_eq!(
+                                lay.hit_test(&items, scroll, (c0_left.left + c0_left.right) * 0.5, (c0_left.top + c0_left.bottom) * 0.5),
+                                None
+                            );
+                            let c0_right = chips[0].right_btn.offset_y(dy);
+                            assert_eq!(
+                                lay.hit_test(&items, scroll, (c0_right.left + c0_right.right) * 0.5, (c0_right.top + c0_right.bottom) * 0.5),
+                                Some(HitTarget::OrderMoveRight {
+                                    id: SettingId::MonitorMetricOrder,
+                                    index: 0,
+                                })
+                            );
+                            let c2_left = chips[2].left_btn.offset_y(dy);
+                            assert_eq!(
+                                lay.hit_test(&items, scroll, (c2_left.left + c2_left.right) * 0.5, (c2_left.top + c2_left.bottom) * 0.5),
+                                Some(HitTarget::OrderMoveLeft {
+                                    id: SettingId::MonitorMetricOrder,
+                                    index: 2,
+                                })
+                            );
+                            let c3_right = chips[3].right_btn.offset_y(dy);
+                            assert_eq!(
+                                lay.hit_test(&items, scroll, (c3_right.left + c3_right.right) * 0.5, (c3_right.top + c3_right.bottom) * 0.5),
+                                None
+                            );
+                            saw_order_list = true;
+                        }
+                        (Some(ControlLayout::ActionButton { button }), SettingId::MonitorRefreshDiagnostics) => {
+                            let b = button.offset_y(dy);
+                            assert_eq!(
+                                lay.hit_test(&items, scroll, (b.left + b.right) * 0.5, (b.top + b.bottom) * 0.5),
+                                Some(HitTarget::ActionButton(SettingId::MonitorRefreshDiagnostics))
+                            );
+                            saw_refresh_btn = true;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2 main toggles (EnableLeftSegment, MonitorShowOnSecondary) + 7 metric toggles = 9 toggles.
+        assert_eq!(saw_toggles, 9);
+        assert!(saw_layout_seg);
+        assert!(saw_ram_seg);
+        assert!(saw_interval_slider);
+        assert!(saw_warn_load_slider);
+        assert!(saw_warn_temp_slider);
+        assert!(saw_temp_stepper);
+        assert!(saw_order_list);
+        assert!(saw_diag_card);
+        assert!(saw_hint_banner);
+        assert!(saw_refresh_btn);
+
+        // When CPU temperature is actively reported by HWiNFO64, hint banner is omitted.
+        let active_diag = MonitorDiagnosticsSnapshot {
+            probed: true,
+            gpu_backend: GpuBackendKind::Dxgi,
+            gpu_name: Some("AMD Radeon RX 7800 XT".to_string()),
+            temp_bridge_status: TempBridgeStatus::Hwinfo,
+            cpu_temp_c: Some(54.0),
+            hwinfo_alive: true,
+            afterburner_alive: false,
+            rtss_alive: false,
+        };
+        let active_items = build_section_items(SettingsSection::Monitor, &cfg, &sys, &active_diag, false);
+        assert!(
+            !active_items
+                .iter()
+                .any(|it| matches!(it, ContentItem::InfoBanner { .. }))
+        );
+        assert!(active_items.iter().any(|it| matches!(
+            it,
+            ContentItem::DiagnosticsCard { rows, .. }
+                if rows.iter().any(|(k, v)| k == "GPU" && v.contains("DXGI fallback"))
+                    && rows.iter().any(|(k, v)| k == "Мост °C ЦП" && v.contains("HWiNFO64") && v.contains("54°C"))
+        )));
+    }
+
+    #[test]
+    fn monitor_section_config_mutations_clamping_order_swap_and_validate() {
+        let mut cfg = AuraConfig::default();
+
+        // Toggles.
+        assert!(!cfg.taskbar.enable_left_segment);
+        assert!(apply_toggle(&mut cfg, SettingId::EnableLeftSegment));
+        assert!(cfg.taskbar.enable_left_segment);
+
+        assert!(apply_toggle(&mut cfg, SettingId::MonitorShowOnSecondary));
+        assert!(cfg.monitor.show_on_secondary_monitors);
+        assert!(apply_toggle(&mut cfg, SettingId::MonitorShowCpuTemp));
+        assert!(cfg.monitor.show_cpu_temp);
+        assert!(apply_toggle(&mut cfg, SettingId::MonitorShowVram));
+        assert!(cfg.monitor.show_vram);
+        assert!(apply_toggle(&mut cfg, SettingId::MonitorShowNetworkSpeed));
+        assert!(cfg.monitor.show_network_speed);
+        assert!(apply_toggle(&mut cfg, SettingId::MonitorShowCpuLoad));
+        assert!(!cfg.monitor.show_cpu_load);
+        assert!(apply_toggle(&mut cfg, SettingId::MonitorShowGpuLoad));
+        assert!(!cfg.monitor.show_gpu_load);
+        assert!(apply_toggle(&mut cfg, SettingId::MonitorShowGpuTemp));
+        assert!(!cfg.monitor.show_gpu_temp);
+        assert!(apply_toggle(&mut cfg, SettingId::MonitorShowRam));
+        assert!(!cfg.monitor.show_ram);
+
+        // Segmented controls.
+        assert!(apply_segment_select(&mut cfg, SettingId::MonitorLayoutStyle, 1));
+        assert_eq!(cfg.monitor.layout_style, MonitorLayoutStyle::TwoLine);
+        assert!(apply_segment_select(&mut cfg, SettingId::MonitorLayoutStyle, 2));
+        assert_eq!(cfg.monitor.layout_style, MonitorLayoutStyle::Bars);
+
+        assert!(apply_segment_select(&mut cfg, SettingId::MonitorRamDisplayMode, 1));
+        assert_eq!(cfg.monitor.ram_display_mode, RamDisplayMode::UsedGb);
+        assert!(apply_segment_select(&mut cfg, SettingId::MonitorRamDisplayMode, 2));
+        assert_eq!(cfg.monitor.ram_display_mode, RamDisplayMode::UsedTotalGb);
+
+        // Temp source stepper cycles through all 5 options cleanly.
+        assert_eq!(cfg.monitor.temp_source, MonitorTempSource::Auto);
+        assert!(apply_stepper_delta(&mut cfg, SettingId::MonitorTempSource, 1));
+        assert_eq!(cfg.monitor.temp_source, MonitorTempSource::BuiltinOnly);
+        assert!(apply_stepper_delta(&mut cfg, SettingId::MonitorTempSource, 1));
+        assert_eq!(cfg.monitor.temp_source, MonitorTempSource::Hwinfo);
+        assert!(apply_stepper_delta(&mut cfg, SettingId::MonitorTempSource, 1));
+        assert_eq!(cfg.monitor.temp_source, MonitorTempSource::Afterburner);
+        assert!(apply_stepper_delta(&mut cfg, SettingId::MonitorTempSource, 1));
+        assert_eq!(cfg.monitor.temp_source, MonitorTempSource::Rtss);
+        assert!(apply_stepper_delta(&mut cfg, SettingId::MonitorTempSource, 1));
+        assert_eq!(cfg.monitor.temp_source, MonitorTempSource::Auto);
+        assert!(apply_stepper_delta(&mut cfg, SettingId::MonitorTempSource, -1));
+        assert_eq!(cfg.monitor.temp_source, MonitorTempSource::Rtss);
+
+        // Metric order swap + boundary guards.
+        assert_eq!(
+            cfg.monitor.metric_order,
+            vec![
+                MonitorMetricGroup::Cpu,
+                MonitorMetricGroup::Gpu,
+                MonitorMetricGroup::Ram,
+                MonitorMetricGroup::Net,
+            ]
+        );
+        assert!(!apply_order_move(&mut cfg, SettingId::MonitorMetricOrder, 0, -1));
+        assert!(!apply_order_move(&mut cfg, SettingId::MonitorMetricOrder, 3, 1));
+        assert!(apply_order_move(&mut cfg, SettingId::MonitorMetricOrder, 0, 1));
+        assert_eq!(
+            cfg.monitor.metric_order,
+            vec![
+                MonitorMetricGroup::Gpu,
+                MonitorMetricGroup::Cpu,
+                MonitorMetricGroup::Ram,
+                MonitorMetricGroup::Net,
+            ]
+        );
+        assert!(apply_order_move(&mut cfg, SettingId::MonitorMetricOrder, 3, -1));
+        assert_eq!(
+            cfg.monitor.metric_order,
+            vec![
+                MonitorMetricGroup::Gpu,
+                MonitorMetricGroup::Cpu,
+                MonitorMetricGroup::Net,
+                MonitorMetricGroup::Ram,
+            ]
+        );
+
+        // Slider clamping and snapping.
+        assert!(apply_slider_value(&mut cfg, SettingId::MonitorRefreshIntervalMs, 100.0));
+        assert_eq!(cfg.monitor.refresh_interval_ms, 500);
+        assert!(apply_slider_value(&mut cfg, SettingId::MonitorRefreshIntervalMs, 99_999.0));
+        assert_eq!(cfg.monitor.refresh_interval_ms, 10_000);
+        assert!(apply_slider_value(&mut cfg, SettingId::MonitorRefreshIntervalMs, 1600.0));
+        assert_eq!(cfg.monitor.refresh_interval_ms, 1500);
+
+        assert!(apply_slider_value(&mut cfg, SettingId::MonitorWarnLoadPercent, 10.0));
+        assert_eq!(cfg.monitor.warn_load_percent, 50);
+        assert!(apply_slider_value(&mut cfg, SettingId::MonitorWarnLoadPercent, 150.0));
+        assert_eq!(cfg.monitor.warn_load_percent, 100);
+        assert!(apply_slider_value(&mut cfg, SettingId::MonitorWarnLoadPercent, 73.0));
+        assert_eq!(cfg.monitor.warn_load_percent, 75);
+
+        assert!(apply_slider_value(&mut cfg, SettingId::MonitorWarnTempCelsius, 20.0));
+        assert_eq!(cfg.monitor.warn_temp_celsius, 50);
+        assert!(apply_slider_value(&mut cfg, SettingId::MonitorWarnTempCelsius, 180.0));
+        assert_eq!(cfg.monitor.warn_temp_celsius, 105);
+        assert!(apply_slider_value(&mut cfg, SettingId::MonitorWarnTempCelsius, 88.0));
+        assert_eq!(cfg.monitor.warn_temp_celsius, 90);
+
+        // Validate + TOML roundtrip.
+        let mut validated = cfg.clone();
+        validated.validate();
+        assert_eq!(cfg, validated);
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize monitor config");
+        let reparsed = AuraConfig::load_from_str(&serialized).expect("reparse monitor config");
+        assert_eq!(cfg, reparsed);
+    }
+
+    #[test]
+    fn settings_section_lparam_roundtrip_covers_all_six_sections() {
+        assert_eq!(SettingsSection::from_lparam(SettingsSection::to_lparam(None)), None);
+        assert_eq!(SettingsSection::from_lparam(LPARAM(0)), None);
+        assert_eq!(SettingsSection::from_lparam(LPARAM(999)), None);
+        for sec in SettingsSection::ALL {
+            assert_eq!(
+                SettingsSection::from_lparam(SettingsSection::to_lparam(Some(sec))),
+                Some(sec)
+            );
+        }
+        assert_eq!(controls::format_refresh_interval_ms(500), "500 мс");
+        assert_eq!(controls::format_refresh_interval_ms(1000), "1 с");
+        assert_eq!(controls::format_refresh_interval_ms(1250), "1.25 с");
+        assert_eq!(controls::format_refresh_interval_ms(1500), "1.5 с");
+        assert_eq!(controls::format_refresh_interval_ms(10_000), "10 с");
     }
 }

@@ -16,7 +16,7 @@ pub enum MenuCommandOutcome {
     LaunchResourceMonitor,
     ToggleMonitorFlyout,
     DisableLeftSegment,
-    OpenSettings,
+    OpenSettings(Option<crate::settings_ui::controls::SettingsSection>),
     Exit,
 }
 
@@ -7146,7 +7146,10 @@ impl TaskbarManager {
                 }
                 MenuCommandOutcome::None
             }
-            PopupMenuCommand::OpenSettings => MenuCommandOutcome::OpenSettings,
+            PopupMenuCommand::OpenSettings => MenuCommandOutcome::OpenSettings(None),
+            PopupMenuCommand::OpenMonitorSettings => {
+                MenuCommandOutcome::OpenSettings(Some(crate::settings_ui::controls::SettingsSection::Monitor))
+            }
             PopupMenuCommand::ExitAuraBar => MenuCommandOutcome::Exit,
         }
     }

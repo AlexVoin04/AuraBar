@@ -106,6 +106,7 @@ pub enum PopupMenuCommand {
     InvokeOverflowIcon { index: usize, right_click: bool },
     DisableLeftSegment,
     OpenSettings,
+    OpenMonitorSettings,
     ExitAuraBar,
 }
 
@@ -1718,9 +1719,9 @@ pub fn push_left_monitor_menu_rows(rows: &mut Vec<MenuRow>) {
         enabled: true,
     });
     rows.push(MenuRow::Item {
-        label: "Настройки AuraBar".to_string(),
+        label: "Настройки мониторинга".to_string(),
         icon: MenuRowIcon::Glyph(MenuGlyph::Settings),
-        command: PopupMenuCommand::OpenSettings,
+        command: PopupMenuCommand::OpenMonitorSettings,
         checked: false,
         enabled: is_settings_available(),
     });
@@ -1875,10 +1876,10 @@ mod tests {
             &rows[4],
             MenuRow::Item {
                 label,
-                command: PopupMenuCommand::OpenSettings,
+                command: PopupMenuCommand::OpenMonitorSettings,
                 enabled: true,
                 ..
-            } if label == "Настройки AuraBar"
+            } if label == "Настройки мониторинга"
         ));
         assert!(matches!(&rows[5], MenuRow::Separator));
         assert!(matches!(

@@ -171,6 +171,42 @@ pub struct MonitorSnapshot {
     pub detailed: Option<DetailedTelemetry>,
 }
 
+/// Compact structured sensor status snapshot used by `--check-env` and on-demand Settings UI
+/// diagnostics (never polled continuously).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MonitorDiagnosticsSnapshot {
+    pub probed: bool,
+    pub gpu_backend: GpuBackendKind,
+    pub gpu_name: Option<String>,
+    pub temp_bridge_status: TempBridgeStatus,
+    pub cpu_temp_c: Option<f32>,
+    pub hwinfo_alive: bool,
+    pub afterburner_alive: bool,
+    pub rtss_alive: bool,
+}
+
+/// Runs a single read-only on-demand probe of GPU backend (`nvml.dll` / DXGI fallback) and
+/// user-space Shared Memory CPU temperature bridges (`HWiNFO64` / `Afterburner` / `RTSS`).
+///
+/// Always call strictly outside any `RefCell::borrow_mut()` and only on explicit user actions
+/// (tab open, `temp_source` change, or manual refresh button).
+pub fn probe_monitor_diagnostics(temp_source: MonitorTempSource) -> MonitorDiagnosticsSnapshot {
+    let gpu = gpu::GpuMonitor::init();
+    let gpu_sample = gpu.sample();
+    let bridges = probe_all_bridges_for_diagnostics(temp_source);
+
+    MonitorDiagnosticsSnapshot {
+        probed: true,
+        gpu_backend: gpu_sample.backend,
+        gpu_name: gpu_sample.name,
+        temp_bridge_status: bridges.effective.status,
+        cpu_temp_c: bridges.effective.cpu_temp_c,
+        hwinfo_alive: bridges.hwinfo.alive,
+        afterburner_alive: bridges.afterburner.alive,
+        rtss_alive: bridges.rtss.alive,
+    }
+}
+
 /// Read-only hardware sensor probe used ONLY by `--check-env` CLI diagnostics.
 /// Never call on the GUI UI thread.
 pub fn probe_sensors_report(temp_source: MonitorTempSource) -> (SensorAvailability, String) {

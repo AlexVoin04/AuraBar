@@ -62,6 +62,14 @@ pub struct NavItemLayout {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct OrderChipLayout {
+    pub chip_rect: RectDip,
+    pub left_btn: RectDip,
+    pub label_rect: RectDip,
+    pub right_btn: RectDip,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ControlLayout {
     Toggle {
         track: RectDip,
@@ -86,6 +94,9 @@ pub enum ControlLayout {
     ColorPicker {
         hex_rect: RectDip,
         swatches: Vec<RectDip>,
+    },
+    OrderList {
+        chips: Vec<OrderChipLayout>,
     },
     ActionButton {
         button: RectDip,
@@ -150,6 +161,14 @@ pub enum HitTarget {
         id: SettingId,
         preset_idx: usize,
     },
+    OrderMoveLeft {
+        id: SettingId,
+        index: usize,
+    },
+    OrderMoveRight {
+        id: SettingId,
+        index: usize,
+    },
     ActionButton(SettingId),
 }
 
@@ -167,6 +186,8 @@ impl HitTarget {
             Self::SliderTrack { id, .. } => (8, id as usize),
             Self::ColorSwatch { id, preset_idx } => (9, (id as usize) * 32 + preset_idx),
             Self::ActionButton(id) => (10, id as usize),
+            Self::OrderMoveLeft { id, index } => (11, (id as usize) * 16 + index),
+            Self::OrderMoveRight { id, index } => (12, (id as usize) * 16 + index),
         }
     }
 }
@@ -294,7 +315,7 @@ pub fn compute_settings_layout(
                 y += h + 4.0;
             }
             ContentItem::InfoBanner { .. } => {
-                let h = 68.0;
+                let h = 72.0;
                 let rect = RectDip::new(card_left, y, card_right, y + h);
                 let text_rect = RectDip::new(
                     rect.left + 16.0,
@@ -331,6 +352,7 @@ pub fn compute_settings_layout(
                 subtitle, control, ..
             } => {
                 let h = match control {
+                    ControlKind::OrderList { .. } => 100.0,
                     ControlKind::ColorPicker { .. } => 70.0,
                     ControlKind::Slider { .. } => 62.0,
                     _ if subtitle.is_some() => 60.0,
@@ -340,7 +362,7 @@ pub fn compute_settings_layout(
                 let cy = rect.top + h * 0.5;
                 let right_edge = rect.right - CARD_PAD_X_DIP;
 
-                let (ctrl_left, ctrl_layout) = match control {
+                let (full_width_text, ctrl_left, ctrl_layout) = match control {
                     ControlKind::Toggle { .. } => {
                         let tw = 42.0;
                         let th = 22.0;
@@ -350,16 +372,24 @@ pub fn compute_settings_layout(
                             right_edge,
                             cy + th * 0.5,
                         );
-                        (track.left, ControlLayout::Toggle { track })
+                        (false, track.left, ControlLayout::Toggle { track })
                     }
                     ControlKind::Segmented { options, .. } => {
                         let count = options.len().max(1);
-                        let seg_w = match count {
+                        let max_chars = options
+                            .iter()
+                            .map(|s| s.chars().count())
+                            .max()
+                            .unwrap_or(1);
+                        let text_seg_w = (max_chars as f32 * 6.8 + 14.0).ceil();
+                        let base_seg_w: f32 = match count {
                             2 => 84.0,
                             3 => 62.0,
                             _ => 56.0,
                         };
-                        let total_w = (seg_w * count as f32 + 4.0).min((card_width * 0.52).max(120.0));
+                        let seg_w = base_seg_w.max(text_seg_w);
+                        let total_w = (seg_w * count as f32 + 4.0)
+                            .min((card_width * 0.56).max(120.0));
                         let frame_h = 30.0;
                         let frame = RectDip::new(
                             right_edge - total_w,
@@ -378,7 +408,7 @@ pub fn compute_settings_layout(
                                 frame.bottom - 2.0,
                             ));
                         }
-                        (frame.left, ControlLayout::Segmented { frame, segments })
+                        (false, frame.left, ControlLayout::Segmented { frame, segments })
                     }
                     ControlKind::Stepper { .. } => {
                         let total_w = 212.0_f32.min((card_width * 0.48).max(160.0));
@@ -394,6 +424,7 @@ pub fn compute_settings_layout(
                         let next_btn = RectDip::new(frame.right - btn_w, frame.top, frame.right, frame.bottom);
                         let label_rect = RectDip::new(prev_btn.right + 4.0, frame.top, next_btn.left - 4.0, frame.bottom);
                         (
+                            false,
                             frame.left,
                             ControlLayout::Stepper {
                                 frame,
@@ -436,6 +467,7 @@ pub fn compute_settings_layout(
                             cy + 11.0,
                         );
                         (
+                            false,
                             value_rect.left,
                             ControlLayout::Slider {
                                 value_rect,
@@ -471,9 +503,37 @@ pub fn compute_settings_layout(
                             ));
                         }
                         (
+                            false,
                             group_left,
                             ControlLayout::ColorPicker { hex_rect, swatches },
                         )
+                    }
+                    ControlKind::OrderList { items: order_items } => {
+                        let count = order_items.len().max(1);
+                        let row_left = rect.left + CARD_PAD_X_DIP;
+                        let row_right = right_edge;
+                        let chip_gap = 8.0;
+                        let chip_top = rect.top + 54.0;
+                        let chip_bottom = rect.bottom - 12.0;
+                        let avail_w = (row_right - row_left - chip_gap * (count.saturating_sub(1) as f32)).max(40.0);
+                        let chip_w = avail_w / count as f32;
+                        let btn_w = (chip_w * 0.24).clamp(22.0, 28.0);
+                        let mut chips = Vec::with_capacity(count);
+                        for i in 0..count {
+                            let cl = row_left + i as f32 * (chip_w + chip_gap);
+                            let cr = cl + chip_w;
+                            let chip_rect = RectDip::new(cl, chip_top, cr, chip_bottom);
+                            let left_btn = RectDip::new(cl + 2.0, chip_top + 2.0, cl + 2.0 + btn_w, chip_bottom - 2.0);
+                            let right_btn = RectDip::new(cr - 2.0 - btn_w, chip_top + 2.0, cr - 2.0, chip_bottom - 2.0);
+                            let label_rect = RectDip::new(left_btn.right + 2.0, chip_top + 2.0, right_btn.left - 2.0, chip_bottom - 2.0);
+                            chips.push(OrderChipLayout {
+                                chip_rect,
+                                left_btn,
+                                label_rect,
+                                right_btn,
+                            });
+                        }
+                        (true, row_left, ControlLayout::OrderList { chips })
                     }
                     ControlKind::ActionButton { button_label, .. } => {
                         let est_w = (button_label.chars().count() as f32 * 7.2 + 28.0)
@@ -485,16 +545,25 @@ pub fn compute_settings_layout(
                             right_edge,
                             cy + btn_h * 0.5,
                         );
-                        (button.left, ControlLayout::ActionButton { button })
+                        (false, button.left, ControlLayout::ActionButton { button })
                     }
                 };
 
-                let text_rect = RectDip::new(
-                    rect.left + CARD_PAD_X_DIP,
-                    rect.top + 8.0,
-                    (ctrl_left - CARD_TEXT_CONTROL_GAP_DIP).max(rect.left + CARD_PAD_X_DIP + 40.0),
-                    rect.bottom - 8.0,
-                );
+                let text_rect = if full_width_text {
+                    RectDip::new(
+                        rect.left + CARD_PAD_X_DIP,
+                        rect.top + 8.0,
+                        right_edge,
+                        rect.top + 50.0,
+                    )
+                } else {
+                    RectDip::new(
+                        rect.left + CARD_PAD_X_DIP,
+                        rect.top + 8.0,
+                        (ctrl_left - CARD_TEXT_CONTROL_GAP_DIP).max(rect.left + CARD_PAD_X_DIP + 40.0),
+                        rect.bottom - 8.0,
+                    )
+                };
                 placed_items.push(PlacedItem {
                     index,
                     rect,
@@ -660,6 +729,23 @@ impl SettingsLayout {
                             return Some(HitTarget::ColorSwatch {
                                 id: *id,
                                 preset_idx,
+                            });
+                        }
+                    }
+                }
+                (ControlLayout::OrderList { chips }, ControlKind::OrderList { items: order_items }) => {
+                    let count = order_items.len();
+                    for (idx, chip) in chips.iter().enumerate() {
+                        if idx > 0 && chip.left_btn.contains(x_dip, doc_y) {
+                            return Some(HitTarget::OrderMoveLeft {
+                                id: *id,
+                                index: idx,
+                            });
+                        }
+                        if idx + 1 < count && chip.right_btn.contains(x_dip, doc_y) {
+                            return Some(HitTarget::OrderMoveRight {
+                                id: *id,
+                                index: idx,
                             });
                         }
                     }

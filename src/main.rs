@@ -249,7 +249,7 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
     let autostart = get_autostart_status();
     let log_path = log_file_path();
 
-    println!("AuraBar Stage 4B environment check: OK");
+    println!("AuraBar {} environment check: OK", env!("CARGO_PKG_VERSION"));
     println!("  DPI awareness : Per-Monitor DPI v2 requested");
     println!("  UIAccess: {}", uiaccess_status_text(uiaccess));
     println!("  Config path   : {}", cfg_path.display());
