@@ -30,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{AppearanceConfig, BackdropMode, SizePreset};
+use crate::monitor::items::{hit_test_monitor_item, MonitorItemLayout, MonitorVisualSnapshot};
 use crate::render::icons::IconCache;
 use crate::render::surface::SegmentSurface;
 use crate::render::RenderContext;
@@ -156,12 +157,13 @@ struct SegmentState {
     hmonitor_raw: isize,
     coordinator_hwnd: HWND,
     dpi: u32,
-    label: String,
     appearance: AppearanceConfig,
     preset: SizePreset,
     render_ctx: Rc<RenderContext>,
     icon_cache: Rc<RefCell<IconCache>>,
     surface: SegmentSurface,
+    left_items: Vec<MonitorItemLayout>,
+    monitor_snapshot: MonitorVisualSnapshot,
     items: Vec<CenterItemLayout>,
     right_items: Vec<TrayItemLayout>,
     tray_snapshot: TrayVisualSnapshot,
@@ -242,19 +244,23 @@ impl SegmentState {
             SegmentKind::Left => {
                 let SegmentState {
                     render_ctx,
-                    kind,
                     appearance,
                     preset,
-                    label,
+                    left_items,
+                    monitor_snapshot,
+                    hovered_idx,
+                    pressed_idx,
                     surface,
                     ..
                 } = self;
-                surface.paint_stage1_placeholder(
+                surface.paint_left_segment(
                     render_ctx,
-                    *kind,
                     appearance,
                     *preset,
-                    label,
+                    left_items,
+                    monitor_snapshot,
+                    *hovered_idx,
+                    *pressed_idx,
                 );
             }
         }
@@ -320,7 +326,6 @@ impl SegmentWindow {
         coordinator_hwnd: HWND,
         rect: RectPx,
         dpi: u32,
-        label: String,
         appearance: AppearanceConfig,
         preset: SizePreset,
         render_ctx: Rc<RenderContext>,
@@ -332,7 +337,6 @@ impl SegmentWindow {
             coordinator_hwnd,
             rect,
             dpi,
-            label,
             appearance,
             preset,
             render_ctx,
@@ -348,7 +352,6 @@ impl SegmentWindow {
         coordinator_hwnd: HWND,
         rect: RectPx,
         dpi: u32,
-        label: String,
         appearance: AppearanceConfig,
         preset: SizePreset,
         render_ctx: Rc<RenderContext>,
@@ -394,12 +397,13 @@ impl SegmentWindow {
             hmonitor_raw,
             coordinator_hwnd,
             dpi: dpi.max(96),
-            label,
             appearance: appearance.clone(),
             preset,
             render_ctx,
             icon_cache,
             surface,
+            left_items: Vec::new(),
+            monitor_snapshot: MonitorVisualSnapshot::default(),
             items: Vec::new(),
             right_items: Vec::new(),
             tray_snapshot: TrayVisualSnapshot::default(),
@@ -764,6 +768,61 @@ impl SegmentWindow {
         }
     }
 
+    pub fn set_left_model(
+        &mut self,
+        items: Vec<MonitorItemLayout>,
+        snapshot: MonitorVisualSnapshot,
+    ) {
+        let changed = unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    let diff = state.left_items != items || state.monitor_snapshot != snapshot;
+                    state.left_items = items;
+                    state.monitor_snapshot = snapshot;
+                    if let Some(h) = state.hovered_idx {
+                        if h >= state.left_items.len() {
+                            state.hovered_idx = None;
+                        }
+                    }
+                    if let Some(p) = state.pressed_idx {
+                        if p >= state.left_items.len() {
+                            state.pressed_idx = None;
+                        }
+                    }
+                    diff
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.invalidate();
+        }
+    }
+
+    pub fn set_monitor_snapshot(&mut self, snapshot: MonitorVisualSnapshot) {
+        let changed = unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    let diff = state.monitor_snapshot != snapshot;
+                    state.monitor_snapshot = snapshot;
+                    diff
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.invalidate();
+        }
+    }
+
     pub fn update_style(&mut self, appearance: &AppearanceConfig, preset: SizePreset) {
         let shape_transition = unsafe {
             let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
@@ -1010,7 +1069,7 @@ fn hit_test_segment_item(st: &SegmentState, cx: i32, cy: i32) -> Option<usize> {
     match st.kind {
         SegmentKind::Center => hit_test_center_item(&st.items, x_dip, y_dip),
         SegmentKind::Right => hit_test_tray_item(&st.right_items, x_dip, y_dip),
-        SegmentKind::Left => None,
+        SegmentKind::Left => hit_test_monitor_item(&st.left_items, x_dip, y_dip),
     }
 }
 
@@ -1075,21 +1134,19 @@ unsafe extern "system" fn segment_wnd_proc(
                         }
                         let mut repaint = false;
                         let mut hover = None;
-                        if matches!(st.kind, SegmentKind::Center | SegmentKind::Right) {
-                            let hit = hit_test_segment_item(&st, cx, cy);
-                            if hit != st.hovered_idx {
-                                st.hovered_idx = hit;
-                                repaint = true;
-                                if st.kind == SegmentKind::Right {
-                                    hover = Some((
-                                        st.coordinator_hwnd,
-                                        SegmentUiEvent::HoverItemChanged {
-                                            hmonitor_raw: st.hmonitor_raw,
-                                            kind: st.kind,
-                                            item_index: hit,
-                                        },
-                                    ));
-                                }
+                        let hit = hit_test_segment_item(&st, cx, cy);
+                        if hit != st.hovered_idx {
+                            st.hovered_idx = hit;
+                            repaint = true;
+                            if matches!(st.kind, SegmentKind::Left | SegmentKind::Right) {
+                                hover = Some((
+                                    st.coordinator_hwnd,
+                                    SegmentUiEvent::HoverItemChanged {
+                                        hmonitor_raw: st.hmonitor_raw,
+                                        kind: st.kind,
+                                        item_index: hit,
+                                    },
+                                ));
                             }
                         }
                         (enter, hover, repaint)
@@ -1123,18 +1180,20 @@ unsafe extern "system" fn segment_wnd_proc(
                         st.mouse_tracking = false;
                         let had_hover = st.hovered_idx.take().is_some();
                         let had_press = st.pressed_idx.take().is_some();
-                        let hover_clear = if st.kind == SegmentKind::Right && had_hover {
-                            Some((
-                                st.coordinator_hwnd,
-                                SegmentUiEvent::HoverItemChanged {
-                                    hmonitor_raw: st.hmonitor_raw,
-                                    kind: st.kind,
-                                    item_index: None,
-                                },
-                            ))
-                        } else {
-                            None
-                        };
+                        let hover_clear =
+                            if matches!(st.kind, SegmentKind::Left | SegmentKind::Right) && had_hover
+                            {
+                                Some((
+                                    st.coordinator_hwnd,
+                                    SegmentUiEvent::HoverItemChanged {
+                                        hmonitor_raw: st.hmonitor_raw,
+                                        kind: st.kind,
+                                        item_index: None,
+                                    },
+                                ))
+                            } else {
+                                None
+                            };
                         (
                             Some((st.coordinator_hwnd, st.hmonitor_raw, st.kind)),
                             hover_clear,
@@ -1173,29 +1232,27 @@ unsafe extern "system" fn segment_wnd_proc(
             let mut down_event = None;
             if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut st) = cell.try_borrow_mut() {
-                        if matches!(st.kind, SegmentKind::Center | SegmentKind::Right) {
-                            let hit = hit_test_segment_item(&st, cx, cy);
-                            debug!(
-                                hmonitor = st.hmonitor_raw,
-                                kind = ?st.kind,
-                                cx,
-                                cy,
-                                dpi = st.dpi,
-                                ?hit,
-                                "Segment WM_LBUTTONDOWN"
-                            );
-                            repaint = hit != st.pressed_idx;
-                            st.pressed_idx = hit;
-                            captured = hit.is_some();
-                            down_event = Some((
-                                st.coordinator_hwnd,
-                                SegmentUiEvent::LeftButtonDown {
-                                    hmonitor_raw: st.hmonitor_raw,
-                                    kind: st.kind,
-                                    item_index: hit,
-                                },
-                            ));
-                        }
+                    let hit = hit_test_segment_item(&st, cx, cy);
+                    debug!(
+                        hmonitor = st.hmonitor_raw,
+                        kind = ?st.kind,
+                        cx,
+                        cy,
+                        dpi = st.dpi,
+                        ?hit,
+                        "Segment WM_LBUTTONDOWN"
+                    );
+                    repaint = hit != st.pressed_idx;
+                    st.pressed_idx = hit;
+                    captured = hit.is_some();
+                    down_event = Some((
+                        st.coordinator_hwnd,
+                        SegmentUiEvent::LeftButtonDown {
+                            hmonitor_raw: st.hmonitor_raw,
+                            kind: st.kind,
+                            item_index: hit,
+                        },
+                    ));
                 }
             }
             if captured {
@@ -1222,7 +1279,7 @@ unsafe extern "system" fn segment_wnd_proc(
                     Ok(mut st) => {
                         let prev_pressed = st.pressed_idx.take();
                         let repaint = prev_pressed.is_some();
-                        let click = if matches!(st.kind, SegmentKind::Center | SegmentKind::Right) {
+                        let click = {
                             let hit = hit_test_segment_item(&st, cx, cy);
                             debug!(
                                 hmonitor = st.hmonitor_raw,
@@ -1253,8 +1310,6 @@ unsafe extern "system" fn segment_wnd_proc(
                             } else {
                                 None
                             }
-                        } else {
-                            None
                         };
                         (click, repaint)
                     }
@@ -1300,39 +1355,37 @@ unsafe extern "system" fn segment_wnd_proc(
             let mut emit_event: Option<(HWND, SegmentUiEvent)> = None;
             if let Some(cell) = ptr.as_ref() {
                 if let Ok(mut st) = cell.try_borrow_mut() {
-                    if matches!(st.kind, SegmentKind::Center | SegmentKind::Right) {
-                        let hit = hit_test_segment_item(&st, cx, cy);
-                        let is_pinned_tray = st.kind == SegmentKind::Right
-                            && hit
-                                .and_then(|i| st.right_items.get(i))
-                                .is_some_and(|it| matches!(it.kind, TrayItemKind::PinnedIcon(_)));
-                        if is_pinned_tray {
-                            let idx = hit.expect("checked Some");
-                            repaint = st.pressed_idx.take().is_some();
-                            emit_event = Some((
-                                st.coordinator_hwnd,
-                                SegmentUiEvent::LeftDoubleClick {
-                                    hmonitor_raw: st.hmonitor_raw,
-                                    kind: st.kind,
-                                    item_index: idx,
-                                    screen_x: sx,
-                                    screen_y: sy,
-                                },
-                            ));
-                        } else {
-                            // Treat rapid clicks on non-pinned items identically to WM_LBUTTONDOWN.
-                            repaint = hit != st.pressed_idx;
-                            st.pressed_idx = hit;
-                            captured = hit.is_some();
-                            emit_event = Some((
-                                st.coordinator_hwnd,
-                                SegmentUiEvent::LeftButtonDown {
-                                    hmonitor_raw: st.hmonitor_raw,
-                                    kind: st.kind,
-                                    item_index: hit,
-                                },
-                            ));
-                        }
+                    let hit = hit_test_segment_item(&st, cx, cy);
+                    let is_pinned_tray = st.kind == SegmentKind::Right
+                        && hit
+                            .and_then(|i| st.right_items.get(i))
+                            .is_some_and(|it| matches!(it.kind, TrayItemKind::PinnedIcon(_)));
+                    if is_pinned_tray {
+                        let idx = hit.expect("checked Some");
+                        repaint = st.pressed_idx.take().is_some();
+                        emit_event = Some((
+                            st.coordinator_hwnd,
+                            SegmentUiEvent::LeftDoubleClick {
+                                hmonitor_raw: st.hmonitor_raw,
+                                kind: st.kind,
+                                item_index: idx,
+                                screen_x: sx,
+                                screen_y: sy,
+                            },
+                        ));
+                    } else {
+                        // Treat rapid clicks on non-pinned items identically to WM_LBUTTONDOWN.
+                        repaint = hit != st.pressed_idx;
+                        st.pressed_idx = hit;
+                        captured = hit.is_some();
+                        emit_event = Some((
+                            st.coordinator_hwnd,
+                            SegmentUiEvent::LeftButtonDown {
+                                hmonitor_raw: st.hmonitor_raw,
+                                kind: st.kind,
+                                item_index: hit,
+                            },
+                        ));
                     }
                 }
             }
@@ -1383,7 +1436,7 @@ unsafe extern "system" fn segment_wnd_proc(
                 Some(cell) => match cell.try_borrow_mut() {
                     Ok(mut st) => {
                         let item_index = hit_test_segment_item(&st, cx, cy);
-                        let repaint = if st.kind == SegmentKind::Right {
+                        let repaint = if matches!(st.kind, SegmentKind::Left | SegmentKind::Right) {
                             st.hovered_idx.take().is_some()
                         } else {
                             false

@@ -34,6 +34,7 @@ pub struct AuraConfig {
     pub appearance: AppearanceConfig,
     pub shyness: ShynessConfig,
     pub tray: TrayConfig,
+    pub monitor: MonitorConfig,
     pub start_menu: StartMenuConfig,
 }
 
@@ -88,6 +89,11 @@ impl AuraConfig {
                 "Ignoring deprecated [tray].overflow_mode; AuraBar overflow grid is always used"
             );
         }
+
+        self.monitor.refresh_interval_ms = self.monitor.refresh_interval_ms.clamp(500, 10_000);
+        self.monitor.warn_load_percent = self.monitor.warn_load_percent.clamp(50, 100);
+        self.monitor.warn_temp_celsius = self.monitor.warn_temp_celsius.clamp(50, 105);
+        self.monitor.normalize_metric_order();
 
         self.start_menu.pinned_limit = self.start_menu.pinned_limit.clamp(1, 24);
     }
@@ -487,6 +493,116 @@ impl TrayConfig {
             || self.show_keyboard_layout
             || self.show_clock
             || self.show_notifications
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorLayoutStyle {
+    #[default]
+    Inline,
+    TwoLine,
+    Bars,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RamDisplayMode {
+    #[default]
+    Percent,
+    UsedGb,
+    UsedTotalGb,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorMetricGroup {
+    Cpu,
+    Gpu,
+    Ram,
+    Net,
+}
+
+impl MonitorMetricGroup {
+    pub const ALL: [Self; 4] = [Self::Cpu, Self::Gpu, Self::Ram, Self::Net];
+}
+
+fn default_monitor_metric_order() -> Vec<MonitorMetricGroup> {
+    MonitorMetricGroup::ALL.to_vec()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorConfig {
+    pub show_on_secondary_monitors: bool,
+    pub refresh_interval_ms: u32,
+    pub layout_style: MonitorLayoutStyle,
+    pub show_cpu_load: bool,
+    pub show_cpu_temp: bool,
+    pub show_gpu_load: bool,
+    pub show_gpu_temp: bool,
+    pub show_vram: bool,
+    pub show_ram: bool,
+    pub ram_display_mode: RamDisplayMode,
+    pub show_network_speed: bool,
+    #[serde(default = "default_monitor_metric_order")]
+    pub metric_order: Vec<MonitorMetricGroup>,
+    pub warn_load_percent: u8,
+    pub warn_temp_celsius: u8,
+}
+
+impl Default for MonitorConfig {
+    fn default() -> Self {
+        Self {
+            show_on_secondary_monitors: false,
+            refresh_interval_ms: 1500,
+            layout_style: MonitorLayoutStyle::Inline,
+            show_cpu_load: true,
+            show_cpu_temp: false,
+            show_gpu_load: true,
+            show_gpu_temp: true,
+            show_vram: false,
+            show_ram: true,
+            ram_display_mode: RamDisplayMode::Percent,
+            show_network_speed: false,
+            metric_order: default_monitor_metric_order(),
+            warn_load_percent: 85,
+            warn_temp_celsius: 80,
+        }
+    }
+}
+
+impl MonitorConfig {
+    pub fn any_cpu_metric_enabled(&self) -> bool {
+        self.show_cpu_load || self.show_cpu_temp
+    }
+
+    pub fn any_gpu_metric_enabled(&self) -> bool {
+        self.show_gpu_load || self.show_gpu_temp || self.show_vram
+    }
+
+    pub fn any_metric_enabled(&self) -> bool {
+        self.any_cpu_metric_enabled()
+            || self.any_gpu_metric_enabled()
+            || self.show_ram
+            || self.show_network_speed
+    }
+
+    /// Deduplicates `metric_order` preserving first-seen positions and appends any missing groups
+    /// from [`MonitorMetricGroup::ALL`] so every group is represented exactly once.
+    pub fn normalize_metric_order(&mut self) {
+        let mut normalized = Vec::with_capacity(MonitorMetricGroup::ALL.len());
+        for &group in &self.metric_order {
+            if !normalized.contains(&group) {
+                normalized.push(group);
+            }
+        }
+        for group in MonitorMetricGroup::ALL {
+            if !normalized.contains(&group) {
+                normalized.push(group);
+            }
+        }
+        self.metric_order = normalized;
     }
 }
 
@@ -957,5 +1073,90 @@ right_column_items = ["user_profile", "downloads"]
             reparsed.taskbar.secondary_monitor_filter,
             MonitorWindowFilter::AllMonitors
         );
+    }
+
+    #[test]
+    fn monitor_config_legacy_defaults_clamping_and_metric_order_normalization() {
+        // Legacy config without [monitor] loads cleanly with Inline style and valid defaults.
+        let legacy = r#"
+[general]
+hide_native_taskbar = true
+
+[taskbar]
+size_preset = "M"
+"#;
+        let parsed = AuraConfig::load_from_str(legacy).expect("parse legacy config without [monitor]");
+        assert_eq!(parsed.monitor, MonitorConfig::default());
+        assert!(!parsed.taskbar.enable_left_segment);
+        assert_eq!(parsed.monitor.layout_style, MonitorLayoutStyle::Inline);
+        assert_eq!(parsed.monitor.refresh_interval_ms, 1500);
+        assert!(!parsed.monitor.show_on_secondary_monitors);
+        assert!(parsed.monitor.show_cpu_load);
+        assert!(!parsed.monitor.show_cpu_temp);
+        assert!(parsed.monitor.show_gpu_load);
+        assert!(parsed.monitor.show_gpu_temp);
+        assert!(!parsed.monitor.show_vram);
+        assert!(parsed.monitor.show_ram);
+        assert_eq!(parsed.monitor.ram_display_mode, RamDisplayMode::Percent);
+        assert!(!parsed.monitor.show_network_speed);
+        assert_eq!(
+            parsed.monitor.metric_order,
+            vec![
+                MonitorMetricGroup::Cpu,
+                MonitorMetricGroup::Gpu,
+                MonitorMetricGroup::Ram,
+                MonitorMetricGroup::Net,
+            ]
+        );
+        assert_eq!(parsed.monitor.warn_load_percent, 85);
+        assert_eq!(parsed.monitor.warn_temp_celsius, 80);
+
+        // Out-of-range values clamp, duplicate metric_order entries deduplicate, missing append.
+        let messy = r#"
+[monitor]
+show_on_secondary_monitors = true
+refresh_interval_ms = 50
+layout_style = "bars"
+ram_display_mode = "used_total_gb"
+metric_order = ["gpu", "ram", "gpu"]
+warn_load_percent = 10
+warn_temp_celsius = 200
+"#;
+        let clamped = AuraConfig::load_from_str(messy).expect("parse clamped [monitor]");
+        assert!(clamped.monitor.show_on_secondary_monitors);
+        assert_eq!(clamped.monitor.refresh_interval_ms, 500);
+        assert_eq!(clamped.monitor.layout_style, MonitorLayoutStyle::Bars);
+        assert_eq!(clamped.monitor.ram_display_mode, RamDisplayMode::UsedTotalGb);
+        assert_eq!(clamped.monitor.warn_load_percent, 50);
+        assert_eq!(clamped.monitor.warn_temp_celsius, 105);
+        assert_eq!(
+            clamped.monitor.metric_order,
+            vec![
+                MonitorMetricGroup::Gpu,
+                MonitorMetricGroup::Ram,
+                MonitorMetricGroup::Cpu,
+                MonitorMetricGroup::Net,
+            ]
+        );
+
+        // Upper refresh_interval_ms / lower warn_temp / upper warn_load and empty metric_order.
+        let extremes = r#"
+[monitor]
+refresh_interval_ms = 999999
+warn_load_percent = 250
+warn_temp_celsius = 1
+metric_order = []
+"#;
+        let ext = AuraConfig::load_from_str(extremes).expect("parse extreme [monitor]");
+        assert_eq!(ext.monitor.refresh_interval_ms, 10_000);
+        assert_eq!(ext.monitor.warn_load_percent, 100);
+        assert_eq!(ext.monitor.warn_temp_celsius, 50);
+        assert_eq!(ext.monitor.metric_order, MonitorMetricGroup::ALL.to_vec());
+
+        // Round-trip serialization preserves all fields.
+        let ser = toml::to_string_pretty(&clamped).expect("serialize monitor config");
+        assert!(ser.contains("[monitor]"));
+        let reparsed = AuraConfig::load_from_str(&ser).expect("reparse monitor config");
+        assert_eq!(reparsed.monitor, clamped.monitor);
     }
 }

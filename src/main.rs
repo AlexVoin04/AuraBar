@@ -14,6 +14,8 @@ use aurabar::app::AppCoordinator;
 use aurabar::config::{
     default_config_path, log_file_path, rotate_log_if_needed, AuraConfig, LOG_MAX_BYTES,
 };
+use aurabar::monitor::items::build_left_items;
+use aurabar::monitor::probe_sensors_report;
 use aurabar::render::RenderContext;
 use aurabar::taskbar::layout::compute_monitor_layout;
 use aurabar::taskbar::{precompute_target_work_areas_for_monitors, stage1_desired_widths};
@@ -272,16 +274,20 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
     println!("  Direct2D      : ID2D1Factory OK");
     println!("  DirectWrite   : IDWriteFactory OK");
     println!("  WIC           : IWICImagingFactory OK");
+    let (sensor_avail, monitor_report) = probe_sensors_report();
+    print!("{monitor_report}");
     println!("  Monitors      : {}", monitors.len());
 
     for (idx, mon) in monitors.iter().enumerate() {
-        let (lw, cw, rw) = stage1_desired_widths(mon.is_primary);
+        let (_, cw, rw) = stage1_desired_widths(mon.is_primary);
+        let eff_lw = build_left_items(&config.monitor, &config.taskbar, mon.is_primary, sensor_avail)
+            .map_or(0.0, |p| p.desired_left_dip);
         let eff_rw = if !mon.is_primary && !config.tray.show_on_secondary_monitors {
             0.0
         } else {
             rw
         };
-        let layout = compute_monitor_layout(mon, &config.taskbar, lw, cw, eff_rw);
+        let layout = compute_monitor_layout(mon, &config.taskbar, eff_lw, cw, eff_rw);
         println!(
             "    [{}] {} {} ({}x{} @ ({},{}) | {}x{} DPI {:.0}% | {} Hz)",
             idx,

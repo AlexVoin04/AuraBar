@@ -102,6 +102,7 @@ pub enum PopupMenuCommand {
     OpenSettingsUri(String),
     SelectKeyboardLayout { hkl_raw: isize, target_hwnd_raw: isize },
     InvokeOverflowIcon { index: usize, right_click: bool },
+    DisableLeftSegment,
     OpenSettings,
     ExitAuraBar,
 }
@@ -1638,6 +1639,32 @@ pub fn push_standard_taskbar_menu_rows(rows: &mut Vec<MenuRow>) {
     });
 }
 
+/// Appends the left monitoring segment context menu entries.
+pub fn push_left_monitor_menu_rows(rows: &mut Vec<MenuRow>) {
+    rows.push(MenuRow::Item {
+        label: "Диспетчер задач".to_string(),
+        icon: MenuRowIcon::Glyph(MenuGlyph::TaskManager),
+        command: PopupMenuCommand::LaunchTaskManager,
+        checked: false,
+        enabled: true,
+    });
+    rows.push(MenuRow::Item {
+        label: "Настройки AuraBar".to_string(),
+        icon: MenuRowIcon::Glyph(MenuGlyph::Settings),
+        command: PopupMenuCommand::OpenSettings,
+        checked: false,
+        enabled: is_settings_available(),
+    });
+    rows.push(MenuRow::Separator);
+    rows.push(MenuRow::Item {
+        label: "Отключить левый сегмент".to_string(),
+        icon: MenuRowIcon::Glyph(MenuGlyph::Close),
+        command: PopupMenuCommand::DisableLeftSegment,
+        checked: false,
+        enabled: true,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1740,5 +1767,40 @@ mod tests {
             _ => None,
         });
         assert_eq!(settings_row, Some(("Настройки AuraBar", true)));
+    }
+
+    #[test]
+    fn left_monitor_menu_contains_expected_entries() {
+        let mut rows = Vec::new();
+        push_left_monitor_menu_rows(&mut rows);
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(
+            &rows[0],
+            MenuRow::Item {
+                label,
+                command: PopupMenuCommand::LaunchTaskManager,
+                enabled: true,
+                ..
+            } if label == "Диспетчер задач"
+        ));
+        assert!(matches!(
+            &rows[1],
+            MenuRow::Item {
+                label,
+                command: PopupMenuCommand::OpenSettings,
+                enabled: true,
+                ..
+            } if label == "Настройки AuraBar"
+        ));
+        assert!(matches!(&rows[2], MenuRow::Separator));
+        assert!(matches!(
+            &rows[3],
+            MenuRow::Item {
+                label,
+                command: PopupMenuCommand::DisableLeftSegment,
+                enabled: true,
+                ..
+            } if label == "Отключить левый сегмент"
+        ));
     }
 }

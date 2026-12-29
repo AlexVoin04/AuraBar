@@ -49,11 +49,12 @@ use crate::win32::failsafe::{
     should_reapply_work_area_on_setting_change, unregister_emergency_hotkey,
     verify_and_reapply_work_areas, EMERGENCY_HOTKEY_ID,
 };
+use crate::win32::window_util::launch_command;
 use crate::win32::{
     WM_APP_CONFIG_RELOADED, WM_APP_DPI_CHANGED, WM_APP_EMERGENCY_EXIT,
-    WM_APP_LAUNCHER_VISIBILITY, WM_APP_OPEN_SETTINGS, WM_APP_PINNED_MENU_EVENT,
-    WM_APP_SEGMENT_EVENT, WM_APP_SETTINGS_APPLIED, WM_APP_TRAY_EVENT, WM_APP_TRAY_HOST_INIT,
-    WM_APP_TRIGGER_EVENT, WM_APP_WIN_EVENT, WM_APP_WORK_AREA_VERIFY,
+    WM_APP_LAUNCHER_VISIBILITY, WM_APP_MONITOR_UPDATED, WM_APP_OPEN_SETTINGS,
+    WM_APP_PINNED_MENU_EVENT, WM_APP_SEGMENT_EVENT, WM_APP_SETTINGS_APPLIED, WM_APP_TRAY_EVENT,
+    WM_APP_TRAY_HOST_INIT, WM_APP_TRIGGER_EVENT, WM_APP_WIN_EVENT, WM_APP_WORK_AREA_VERIFY,
 };
 
 const COORDINATOR_CLASS_NAME: PCWSTR = w!("AuraBarCoordinatorWindow");
@@ -473,6 +474,8 @@ unsafe fn present_popup_outside_borrow(
     };
     let mut should_exit = false;
     let mut open_settings_hmon: Option<isize> = None;
+    let mut launch_task_mgr = false;
+    let mut disable_left_cfg: Option<(AuraConfig, PathBuf)> = None;
     if let Ok(mut state) = cell.try_borrow_mut() {
         state.popup_menu_open = false;
         if is_overflow {
@@ -496,6 +499,14 @@ unsafe fn present_popup_outside_borrow(
                 st.window_tracker.windows(),
             ) {
                 MenuCommandOutcome::None => {}
+                MenuCommandOutcome::LaunchTaskManager => {
+                    launch_task_mgr = true;
+                }
+                MenuCommandOutcome::DisableLeftSegment => {
+                    let mut next_cfg = st.taskbar_manager.config().clone();
+                    next_cfg.taskbar.enable_left_segment = false;
+                    disable_left_cfg = Some((next_cfg, st.config_path.clone()));
+                }
                 MenuCommandOutcome::OpenSettings => {
                     open_settings_hmon = Some(hmon);
                 }
@@ -507,6 +518,38 @@ unsafe fn present_popup_outside_borrow(
             state.taskbar_manager.mark_fallback_overflow_closed(hmon);
         } else if is_language_menu {
             state.taskbar_manager.mark_language_menu_closed(hmon);
+        }
+    }
+    // Execute external process launch, config save, and Settings UI sync strictly OUTSIDE
+    // any RefCell::borrow_mut().
+    if launch_task_mgr {
+        launch_command("taskmgr.exe");
+    }
+    if let Some((next_cfg, path)) = disable_left_cfg {
+        let mut saved_now = false;
+        match next_cfg.save(&path) {
+            Ok(()) => {
+                saved_now = true;
+                info!(path = %path.display(), "Disabled left segment and saved config.toml");
+            }
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Failed to save config.toml after disabling left segment"
+                );
+            }
+        }
+        sync_external_config_to_settings_window(&next_cfg);
+        if let Ok(mut state) = cell.try_borrow_mut() {
+            if saved_now {
+                state.last_self_config_save = Some(Instant::now());
+            }
+            let st = &mut *state;
+            st.taskbar_manager
+                .apply_config(next_cfg, st.window_tracker.windows());
+            st.taskbar_manager.evaluate_occlusions();
+            st.last_sync_occlusion_eval = Some(Instant::now());
         }
     }
     // Defer opening the settings window to the next message-loop tick strictly AFTER
@@ -846,6 +889,16 @@ unsafe extern "system" fn coordinator_wnd_proc(
                     let st = &mut *state;
                     st.taskbar_manager
                         .handle_tray_event(wparam.0, st.window_tracker.windows());
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_MONITOR_UPDATED => {
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    let st = &mut *state;
+                    st.taskbar_manager
+                        .handle_monitor_updated(st.window_tracker.windows());
                 }
             }
             LRESULT(0)

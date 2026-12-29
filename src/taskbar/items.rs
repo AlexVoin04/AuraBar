@@ -101,11 +101,13 @@ pub fn compute_available_center_dip(
         None
     };
 
-    let right_edge_limit = right_left_opt.unwrap_or(inner_right + gap);
-    let left_right = if config.enable_left_segment {
+    let right_edge_limit = match right_left_opt {
+        Some(right_left) => right_left - gap,
+        None => inner_right,
+    };
+    let left_right = if config.enable_left_segment && desired_left_dip > 0.0 {
         let raw_left_w = dip_to_px(desired_left_dip, scale).max(1);
-        let extra_gap = if right_left_opt.is_some() { gap * 2 } else { gap };
-        let max_left_w = (right_edge_limit - inner_left - min_center_w - extra_gap).max(0);
+        let max_left_w = (right_edge_limit - inner_left - min_center_w - gap).max(0);
         let left_w = raw_left_w.min(max_left_w);
         if left_w > 0 {
             inner_left + left_w
@@ -116,7 +118,7 @@ pub fn compute_available_center_dip(
         inner_left
     };
 
-    let center_min_left = if config.enable_left_segment && left_right > inner_left {
+    let center_min_left = if config.enable_left_segment && desired_left_dip > 0.0 && left_right > inner_left {
         left_right + gap
     } else {
         inner_left

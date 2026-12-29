@@ -102,6 +102,9 @@ pub const WM_APP_SETTINGS_APPLIED: u32 = WM_APP + 12;
 /// `AuraBarSettingsWindow` on the next message-loop tick outside any popup or `RefCell` borrow.
 pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 13;
 
+/// Posted by background `MonitorSampler` when visible left-segment metrics or sensor availability changed.
+pub const WM_APP_MONITOR_UPDATED: u32 = WM_APP + 14;
+
 /// `WM_APP_TRAY_EVENT` payload: default endpoint volume level or mute state changed.
 pub const TRAY_EVENT_VOLUME_CHANGED: usize = 1;
 

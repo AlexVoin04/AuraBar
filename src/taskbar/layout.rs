@@ -60,14 +60,13 @@ pub fn compute_monitor_layout(
     };
 
     let right_edge_limit = match right {
-        Some(r) => r.left,
-        None => inner_right + gap,
+        Some(r) => r.left - gap,
+        None => inner_right,
     };
 
-    let left = if config.enable_left_segment {
+    let left = if config.enable_left_segment && desired_left_dip > 0.0 {
         let raw_left_w = dip_to_px(desired_left_dip, scale).max(1);
-        let extra_gap = if right.is_some() { gap * 2 } else { gap };
-        let max_left_w = (right_edge_limit - inner_left - min_center_w - extra_gap).max(0);
+        let max_left_w = (right_edge_limit - inner_left - min_center_w - gap).max(0);
         let left_w = raw_left_w.min(max_left_w);
         if left_w > 0 {
             Some(RectPx::new(inner_left, top, inner_left + left_w, bottom))
@@ -215,5 +214,64 @@ mod tests {
         let m = SizePreset::M.metrics().bar_height_dip;
         let l = SizePreset::L.metrics().bar_height_dip;
         assert!(s < m && m < l);
+    }
+
+    #[test]
+    fn layout_zero_desired_left_hides_left_even_when_enabled() {
+        let mon = make_monitor(RectPx::new(0, 0, 1920, 1080), 96, true);
+        let cfg = TaskbarConfig {
+            enable_left_segment: true,
+            ..TaskbarConfig::default()
+        };
+        let layout = compute_monitor_layout(&mon, &cfg, 0.0, 320.0, 210.0);
+        assert!(layout.left.is_none());
+        assert_eq!(layout.center.width(), 320);
+        assert!(layout.right.is_some());
+    }
+
+    #[test]
+    fn layout_three_segments_symmetric_gaps_across_dpis_and_negative_origin() {
+        let cfg = TaskbarConfig {
+            enable_left_segment: true,
+            segment_gap_dip: 8.0,
+            edge_margin_dip: 12.0,
+            ..TaskbarConfig::default()
+        };
+
+        for dpi in [96u32, 120, 144, 192] {
+            let scale = dpi as f32 / 96.0;
+            let gap_px = dip_to_px(cfg.segment_gap_dip, scale);
+            let mon = make_monitor(RectPx::new(0, 0, 1920, 1080), dpi, true);
+            let layout = compute_monitor_layout(&mon, &cfg, 240.0, 620.0, 260.0);
+            let left = layout.left.expect("left present");
+            let right = layout.right.expect("right present");
+            assert!(
+                left.right + gap_px <= layout.center.left,
+                "left/center gap violated at dpi={dpi}"
+            );
+            assert!(
+                layout.center.right + gap_px <= right.left,
+                "center/right gap violated at dpi={dpi}"
+            );
+            assert!(!left.intersects(&layout.center));
+            assert!(!layout.center.intersects(&right));
+        }
+
+        // Secondary monitor with negative X coordinates.
+        let sec = make_monitor(RectPx::new(-1920, 0, 0, 1080), 120, false);
+        let sec_gap = dip_to_px(cfg.segment_gap_dip, sec.scale);
+        let sec_layout = compute_monitor_layout(&sec, &cfg, 220.0, 500.0, 210.0);
+        let left = sec_layout.left.expect("secondary left present");
+        let right = sec_layout.right.expect("secondary right present");
+        assert!(left.left >= sec.bounds.left);
+        assert!(right.right <= sec.bounds.right);
+        assert!(left.right + sec_gap <= sec_layout.center.left);
+        assert!(sec_layout.center.right + sec_gap <= right.left);
+        assert!(!left.intersects(&sec_layout.center));
+        assert!(!sec_layout.center.intersects(&right));
+
+        // Secondary monitor with zero desired_left (e.g. show_on_secondary_monitors = false).
+        let sec_no_left = compute_monitor_layout(&sec, &cfg, 0.0, 500.0, 210.0);
+        assert!(sec_no_left.left.is_none());
     }
 }
