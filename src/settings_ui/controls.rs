@@ -2,10 +2,15 @@
 
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::LPARAM;
+
 use crate::config::{
-    AuraConfig, BackdropMode, CombineMode, MonitorWindowFilter, OverflowStyle, PowerAction,
-    SizePreset,
+    AuraConfig, BackdropMode, CombineMode, MonitorLayoutStyle, MonitorMetricGroup,
+    MonitorTempSource, MonitorWindowFilter, OverflowStyle, PowerAction, RamDisplayMode, SizePreset,
 };
+use crate::monitor::gpu::GpuBackendKind;
+use crate::monitor::temp_bridge::TempBridgeStatus;
+use crate::monitor::MonitorDiagnosticsSnapshot;
 use crate::win32::autostart::AutostartStatus;
 use crate::win32::dwm::{native_dwm_corner_mode_and_radius, CornerClipMode};
 use crate::win32::uiaccess_status_text;
@@ -19,15 +24,17 @@ pub enum SettingsSection {
     Taskbar,
     Shyness,
     Tray,
+    Monitor,
     StartMenu,
     System,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Taskbar,
         Self::Shyness,
         Self::Tray,
+        Self::Monitor,
         Self::StartMenu,
         Self::System,
     ];
@@ -37,6 +44,7 @@ impl SettingsSection {
             Self::Taskbar => "Панель задач",
             Self::Shyness => "Автоскрытие",
             Self::Tray => "Системный трей",
+            Self::Monitor => "Мониторинг",
             Self::StartMenu => "Меню Пуск",
             Self::System => "Система",
         }
@@ -47,8 +55,36 @@ impl SettingsSection {
             Self::Taskbar => "Размер, фон, цвета, окна и мониторы",
             Self::Shyness => "Задержки, анимация и зона срабатывания Intelli-Hide",
             Self::Tray => "Виджеты правого сегмента, закреплённые значки и меню ^",
+            Self::Monitor => "Левый сегмент телеметрии, метрики, пороги и датчики",
             Self::StartMenu => "Преднастройки фирменного меню «Пуск» (Этап 4A)",
             Self::System => "Автозапуск Windows, файлы конфигурации, сброс и диагностика",
+        }
+    }
+
+    /// Encodes an optional target section into `WM_APP_OPEN_SETTINGS`'s `LPARAM`.
+    pub fn to_lparam(section: Option<Self>) -> LPARAM {
+        let code = match section {
+            None => 0,
+            Some(Self::Taskbar) => 1,
+            Some(Self::Shyness) => 2,
+            Some(Self::Tray) => 3,
+            Some(Self::Monitor) => 4,
+            Some(Self::StartMenu) => 5,
+            Some(Self::System) => 6,
+        };
+        LPARAM(code)
+    }
+
+    /// Decodes `WM_APP_OPEN_SETTINGS`'s `LPARAM` back into an optional target section.
+    pub fn from_lparam(lparam: LPARAM) -> Option<Self> {
+        match lparam.0 {
+            1 => Some(Self::Taskbar),
+            2 => Some(Self::Shyness),
+            3 => Some(Self::Tray),
+            4 => Some(Self::Monitor),
+            5 => Some(Self::StartMenu),
+            6 => Some(Self::System),
+            _ => None,
         }
     }
 }
@@ -123,7 +159,25 @@ pub enum SettingId {
     TrayOverflowIconSizeDip,
     TrayOverflowTileSizeDip,
 
-    // Section 4: Start Menu (Stage 4A scaffold)
+    // Section 4: System Monitoring
+    MonitorShowOnSecondary,
+    MonitorLayoutStyle,
+    MonitorRefreshIntervalMs,
+    MonitorShowCpuLoad,
+    MonitorShowCpuTemp,
+    MonitorShowGpuLoad,
+    MonitorShowGpuTemp,
+    MonitorShowVram,
+    MonitorShowRam,
+    MonitorRamDisplayMode,
+    MonitorShowNetworkSpeed,
+    MonitorMetricOrder,
+    MonitorWarnLoadPercent,
+    MonitorWarnTempCelsius,
+    MonitorTempSource,
+    MonitorRefreshDiagnostics,
+
+    // Section 5: Start Menu (Stage 4A scaffold)
     StartMenuEnabled,
     StartMenuInterceptWinKey,
     StartMenuPinnedLimit,
@@ -133,7 +187,7 @@ pub enum SettingId {
     StartMenuShowRecentDocuments,
     StartMenuPowerDefaultAction,
 
-    // Section 5: System
+    // Section 6: System
     AutostartToggle,
     OpenConfigFile,
     OpenLogFile,
@@ -165,6 +219,9 @@ pub enum ControlKind {
     ColorPicker {
         current_hex: String,
         presets: &'static [(&'static str, &'static str)],
+    },
+    OrderList {
+        items: Vec<&'static str>,
     },
     ActionButton {
         button_label: String,
@@ -259,6 +316,15 @@ const CORNER_PRESET_LABELS: &[&str] = &["0 px", "4 px", "8 px"];
 const COMBINE_LABELS: &[&str] = &["Никогда", "Авто", "Всегда"];
 const MONITOR_FILTER_LABELS: &[&str] = &["На этом", "На всех"];
 const OVERFLOW_STYLE_LABELS: &[&str] = &["Сетка", "Список"];
+const MONITOR_LAYOUT_LABELS: &[&str] = &["В строку", "В две строки", "С полосками"];
+const RAM_DISPLAY_LABELS: &[&str] = &["%", "Занято ГБ", "ГБ / Всего"];
+const TEMP_SOURCES: [MonitorTempSource; 5] = [
+    MonitorTempSource::Auto,
+    MonitorTempSource::BuiltinOnly,
+    MonitorTempSource::Hwinfo,
+    MonitorTempSource::Afterburner,
+    MonitorTempSource::Rtss,
+];
 const POWER_ACTIONS: [PowerAction; 6] = [
     PowerAction::Shutdown,
     PowerAction::Restart,
@@ -377,17 +443,87 @@ fn power_action_label(p: PowerAction) -> &'static str {
     }
 }
 
+fn monitor_layout_to_index(s: MonitorLayoutStyle) -> usize {
+    match s {
+        MonitorLayoutStyle::Inline => 0,
+        MonitorLayoutStyle::TwoLine => 1,
+        MonitorLayoutStyle::Bars => 2,
+    }
+}
+
+fn index_to_monitor_layout(idx: usize) -> MonitorLayoutStyle {
+    match idx {
+        1 => MonitorLayoutStyle::TwoLine,
+        2 => MonitorLayoutStyle::Bars,
+        _ => MonitorLayoutStyle::Inline,
+    }
+}
+
+fn ram_display_to_index(m: RamDisplayMode) -> usize {
+    match m {
+        RamDisplayMode::Percent => 0,
+        RamDisplayMode::UsedGb => 1,
+        RamDisplayMode::UsedTotalGb => 2,
+    }
+}
+
+fn index_to_ram_display(idx: usize) -> RamDisplayMode {
+    match idx {
+        1 => RamDisplayMode::UsedGb,
+        2 => RamDisplayMode::UsedTotalGb,
+        _ => RamDisplayMode::Percent,
+    }
+}
+
+fn temp_source_to_index(s: MonitorTempSource) -> usize {
+    TEMP_SOURCES.iter().position(|&x| x == s).unwrap_or(0)
+}
+
+fn temp_source_label(s: MonitorTempSource) -> &'static str {
+    match s {
+        MonitorTempSource::Auto => "Авто",
+        MonitorTempSource::BuiltinOnly => "Встроенные",
+        MonitorTempSource::Hwinfo => "HWiNFO64",
+        MonitorTempSource::Afterburner => "Afterburner",
+        MonitorTempSource::Rtss => "RTSS",
+    }
+}
+
+fn metric_group_label(g: MonitorMetricGroup) -> &'static str {
+    match g {
+        MonitorMetricGroup::Cpu => "ЦП",
+        MonitorMetricGroup::Gpu => "GPU",
+        MonitorMetricGroup::Ram => "ОЗУ",
+        MonitorMetricGroup::Net => "Сеть",
+    }
+}
+
+/// Formats `monitor.refresh_interval_ms` concisely (`500 мс`, `1.5 с`, `2 с`).
+pub fn format_refresh_interval_ms(ms: u32) -> String {
+    if ms < 1000 {
+        format!("{ms} мс")
+    } else if ms % 1000 == 0 {
+        format!("{} с", ms / 1000)
+    } else if ms % 100 == 0 {
+        format!("{:.1} с", ms as f32 / 1000.0)
+    } else {
+        format!("{:.2} с", ms as f32 / 1000.0)
+    }
+}
+
 /// Builds the list of content items for the currently selected section.
 pub fn build_section_items(
     section: SettingsSection,
     config: &AuraConfig,
     sys: &SystemDiagnosticsSnapshot,
+    monitor_diag: &MonitorDiagnosticsSnapshot,
     reset_armed: bool,
 ) -> Vec<ContentItem> {
     match section {
         SettingsSection::Taskbar => build_taskbar_section(config),
         SettingsSection::Shyness => build_shyness_section(config),
         SettingsSection::Tray => build_tray_section(config),
+        SettingsSection::Monitor => build_monitor_section(config, monitor_diag),
         SettingsSection::StartMenu => build_start_menu_section(config),
         SettingsSection::System => build_system_section(sys, reset_armed),
     }
@@ -893,6 +1029,279 @@ fn build_tray_section(config: &AuraConfig) -> Vec<ContentItem> {
     ]
 }
 
+fn build_monitor_section(
+    config: &AuraConfig,
+    diag: &MonitorDiagnosticsSnapshot,
+) -> Vec<ContentItem> {
+    let tb = &config.taskbar;
+    let mon = &config.monitor;
+    let mut normalized_order = mon.clone();
+    normalized_order.normalize_metric_order();
+    let order_labels: Vec<&'static str> = normalized_order
+        .metric_order
+        .iter()
+        .copied()
+        .map(metric_group_label)
+        .collect();
+
+    let gpu_status = match diag.gpu_backend {
+        GpuBackendKind::Nvml => format!(
+            "NVML — {}",
+            diag.gpu_name.as_deref().unwrap_or("NVIDIA GPU")
+        ),
+        GpuBackendKind::Dxgi => format!(
+            "DXGI fallback — {}",
+            diag.gpu_name.as_deref().unwrap_or("GPU")
+        ),
+        GpuBackendKind::None => {
+            if diag.probed {
+                "Не найден".to_string()
+            } else {
+                "Не проверено".to_string()
+            }
+        }
+    };
+
+    let bridge_status = match diag.temp_bridge_status {
+        TempBridgeStatus::Disabled => "Отключён (только встроенные)".to_string(),
+        TempBridgeStatus::Hwinfo => match diag.cpu_temp_c {
+            Some(t) => format!("HWiNFO64 • {t:.0}°C"),
+            None => "HWiNFO64 (активен, без °C ЦП)".to_string(),
+        },
+        TempBridgeStatus::Afterburner => match diag.cpu_temp_c {
+            Some(t) => format!("Afterburner • {t:.0}°C"),
+            None => "Afterburner (активен, без °C ЦП)".to_string(),
+        },
+        TempBridgeStatus::Rtss => match diag.cpu_temp_c {
+            Some(t) => format!("RTSS • {t:.0}°C"),
+            None => "RTSS (активен, без °C ЦП)".to_string(),
+        },
+        TempBridgeStatus::None => {
+            if diag.probed {
+                "Не найден".to_string()
+            } else {
+                "Не проверено".to_string()
+            }
+        }
+    };
+
+    let show_temp_hint = diag.temp_bridge_status != TempBridgeStatus::Disabled
+        && diag.cpu_temp_c.is_none();
+
+    let mut items = vec![
+        ContentItem::SectionHeading("Основные".to_string()),
+        ContentItem::SettingCard {
+            id: SettingId::EnableLeftSegment,
+            title: "Левый сегмент мониторинга".to_string(),
+            subtitle: Some("Показывать компактный сегмент телеметрии слева от панели задач".to_string()),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Toggle {
+                checked: tb.enable_left_segment,
+            },
+        },
+        ContentItem::SettingCard {
+            id: SettingId::MonitorShowOnSecondary,
+            title: "Показывать на доп. мониторах".to_string(),
+            subtitle: Some("Отображать сегмент мониторинга на вторичных экранах".to_string()),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Toggle {
+                checked: mon.show_on_secondary_monitors,
+            },
+        },
+        ContentItem::SettingCard {
+            id: SettingId::MonitorLayoutStyle,
+            title: "Стиль панели".to_string(),
+            subtitle: Some("Компоновка метрик на левом сегменте".to_string()),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Segmented {
+                options: MONITOR_LAYOUT_LABELS,
+                selected: monitor_layout_to_index(mon.layout_style),
+            },
+        },
+        ContentItem::SettingCard {
+            id: SettingId::MonitorRefreshIntervalMs,
+            title: "Интервал обновления".to_string(),
+            subtitle: Some("Пауза между замерами при видимой панели (0.5..10 с)".to_string()),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Slider {
+                value: mon.refresh_interval_ms as f32,
+                min: 500.0,
+                max: 10_000.0,
+                step: 250.0,
+                value_text: format_refresh_interval_ms(mon.refresh_interval_ms),
+            },
+        },
+        ContentItem::SectionHeading("Отображаемые метрики".to_string()),
+        ContentItem::SettingCard {
+            id: SettingId::MonitorShowCpuLoad,
+            title: "Загрузка ЦП (%)".to_string(),
+            subtitle: Some("Общая загрузка процессора (GetSystemTimes)".to_string()),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Toggle {
+                checked: mon.show_cpu_load,
+            },
+        },
+        ContentItem::SettingCard {
+            id: SettingId::MonitorShowCpuTemp,
+            title: "Температура ЦП (°C)".to_string(),
+            subtitle: Some("Показывается при активном SHM-мосте температуры ЦП".to_string()),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Toggle {
+                checked: mon.show_cpu_temp,
+            },
+        },
+        ContentItem::SettingCard {
+            id: SettingId::MonitorShowGpuLoad,
+            title: "Загрузка GPU (%)".to_string(),
+            subtitle: Some("Нагрузка графического процессора (через nvml.dll)".to_string()),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Toggle {
+                checked: mon.show_gpu_load,
+            },
+        },
+        ContentItem::SettingCard {
+            id: SettingId::MonitorShowGpuTemp,
+            title: "Температура GPU (°C)".to_string(),
+            subtitle: Some("Температура видеоядра (через nvml.dll)".to_string()),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Toggle {
+                checked: mon.show_gpu_temp,
+            },
+        },
+        ContentItem::SettingCard {
+            id: SettingId::MonitorShowVram,
+            title: "Видеопамять (VRAM)".to_string(),
+            subtitle: Some("Занятый объём видеопамяти (NVML или DXGI fallback)".to_string()),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Toggle {
+                checked: mon.show_vram,
+            },
+        },
+        ContentItem::SettingCard {
+            id: SettingId::MonitorShowRam,
+            title: "Память (ОЗУ)".to_string(),
+            subtitle: Some("Использование оперативной памяти (GlobalMemoryStatusEx)".to_string()),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Toggle {
+                checked: mon.show_ram,
+            },
+        },
+        ContentItem::SettingCard {
+            id: SettingId::MonitorRamDisplayMode,
+            title: "Формат ОЗУ".to_string(),
+            subtitle: Some("Отображение памяти на левом сегменте".to_string()),
+            badge: None,
+            enabled: mon.show_ram,
+            control: ControlKind::Segmented {
+                options: RAM_DISPLAY_LABELS,
+                selected: ram_display_to_index(mon.ram_display_mode),
+            },
+        },
+        ContentItem::SettingCard {
+            id: SettingId::MonitorShowNetworkSpeed,
+            title: "Скорость сети (↓ / ↑)".to_string(),
+            subtitle: Some("Суммарная скорость приёма и отдачи (GetIfTable2)".to_string()),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Toggle {
+                checked: mon.show_network_speed,
+            },
+        },
+        ContentItem::SectionHeading("Порядок блоков".to_string()),
+        ContentItem::SettingCard {
+            id: SettingId::MonitorMetricOrder,
+            title: "Порядок групп на панели".to_string(),
+            subtitle: Some("Переставляйте блоки стрелками ← / → — порядок применяется мгновенно".to_string()),
+            badge: None,
+            enabled: true,
+            control: ControlKind::OrderList {
+                items: order_labels,
+            },
+        },
+        ContentItem::SectionHeading("Пороги подсветки".to_string()),
+        ContentItem::SettingCard {
+            id: SettingId::MonitorWarnLoadPercent,
+            title: "Порог предупреждения нагрузки (%)".to_string(),
+            subtitle: Some("Подсветка высокой загрузки ЦП, GPU и ОЗУ (50..100%)".to_string()),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Slider {
+                value: mon.warn_load_percent as f32,
+                min: 50.0,
+                max: 100.0,
+                step: 5.0,
+                value_text: format!("{}%", mon.warn_load_percent),
+            },
+        },
+        ContentItem::SettingCard {
+            id: SettingId::MonitorWarnTempCelsius,
+            title: "Порог предупреждения температуры (°C)".to_string(),
+            subtitle: Some("Подсветка высокой температуры ЦП и GPU (50..105°C)".to_string()),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Slider {
+                value: mon.warn_temp_celsius as f32,
+                min: 50.0,
+                max: 105.0,
+                step: 5.0,
+                value_text: format!("{}°C", mon.warn_temp_celsius),
+            },
+        },
+        ContentItem::SectionHeading("Температура ЦП и диагностика датчиков".to_string()),
+        ContentItem::SettingCard {
+            id: SettingId::MonitorTempSource,
+            title: "Источник температуры ЦП".to_string(),
+            subtitle: Some("User-space Shared Memory мост без драйверов ядра и WMI".to_string()),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Stepper {
+                current_label: temp_source_label(mon.temp_source),
+                index: temp_source_to_index(mon.temp_source),
+                count: TEMP_SOURCES.len(),
+            },
+        },
+        ContentItem::DiagnosticsCard {
+            title: "Статус датчиков".to_string(),
+            rows: vec![
+                ("GPU".to_string(), gpu_status),
+                ("Мост °C ЦП".to_string(), bridge_status),
+            ],
+        },
+    ];
+
+    if show_temp_hint {
+        items.push(ContentItem::InfoBanner {
+            title: "Как получить °C ЦП без драйвера".to_string(),
+            body: "Для °C ЦП без драйвера включите Shared Memory в HWiNFO64 или запустите MSI Afterburner.".to_string(),
+        });
+    }
+
+    items.push(ContentItem::SettingCard {
+        id: SettingId::MonitorRefreshDiagnostics,
+        title: "Проверка датчиков".to_string(),
+        subtitle: Some("Разовая проверка GPU и мостов Shared Memory (без фонового опроса)".to_string()),
+        badge: None,
+        enabled: true,
+        control: ControlKind::ActionButton {
+            button_label: "Обновить статус".to_string(),
+            danger: false,
+            armed: false,
+        },
+    });
+
+    items
+}
+
 fn build_start_menu_section(config: &AuraConfig) -> Vec<ContentItem> {
     let sm = &config.start_menu;
     let power_idx = power_action_to_index(sm.power_default_action);
@@ -1156,6 +1565,38 @@ pub fn apply_toggle(config: &mut AuraConfig, id: SettingId) -> bool {
             config.tray.show_notifications = !config.tray.show_notifications;
             true
         }
+        SettingId::MonitorShowOnSecondary => {
+            config.monitor.show_on_secondary_monitors = !config.monitor.show_on_secondary_monitors;
+            true
+        }
+        SettingId::MonitorShowCpuLoad => {
+            config.monitor.show_cpu_load = !config.monitor.show_cpu_load;
+            true
+        }
+        SettingId::MonitorShowCpuTemp => {
+            config.monitor.show_cpu_temp = !config.monitor.show_cpu_temp;
+            true
+        }
+        SettingId::MonitorShowGpuLoad => {
+            config.monitor.show_gpu_load = !config.monitor.show_gpu_load;
+            true
+        }
+        SettingId::MonitorShowGpuTemp => {
+            config.monitor.show_gpu_temp = !config.monitor.show_gpu_temp;
+            true
+        }
+        SettingId::MonitorShowVram => {
+            config.monitor.show_vram = !config.monitor.show_vram;
+            true
+        }
+        SettingId::MonitorShowRam => {
+            config.monitor.show_ram = !config.monitor.show_ram;
+            true
+        }
+        SettingId::MonitorShowNetworkSpeed => {
+            config.monitor.show_network_speed = !config.monitor.show_network_speed;
+            true
+        }
         SettingId::StartMenuShowUwpFolder => {
             config.start_menu.show_uwp_folder = !config.start_menu.show_uwp_folder;
             true
@@ -1210,6 +1651,12 @@ pub fn apply_segment_select(config: &mut AuraConfig, id: SettingId, index: usize
         SettingId::TrayOverflowStyle => {
             config.tray.overflow_style = index_to_overflow_style(index);
         }
+        SettingId::MonitorLayoutStyle => {
+            config.monitor.layout_style = index_to_monitor_layout(index);
+        }
+        SettingId::MonitorRamDisplayMode => {
+            config.monitor.ram_display_mode = index_to_ram_display(index);
+        }
         _ => return false,
     }
     config.validate();
@@ -1220,11 +1667,42 @@ pub fn apply_segment_select(config: &mut AuraConfig, id: SettingId, index: usize
 pub fn apply_stepper_delta(config: &mut AuraConfig, id: SettingId, delta: i32) -> bool {
     let before = config.clone();
     match id {
+        SettingId::MonitorTempSource => {
+            let len = TEMP_SOURCES.len() as i32;
+            let cur = temp_source_to_index(config.monitor.temp_source) as i32;
+            let next = (cur + delta).rem_euclid(len) as usize;
+            config.monitor.temp_source = TEMP_SOURCES[next];
+        }
         SettingId::StartMenuPowerDefaultAction => {
             let len = POWER_ACTIONS.len() as i32;
             let cur = power_action_to_index(config.start_menu.power_default_action) as i32;
             let next = (cur + delta).rem_euclid(len) as usize;
             config.start_menu.power_default_action = POWER_ACTIONS[next];
+        }
+        _ => return false,
+    }
+    config.validate();
+    *config != before
+}
+
+/// Moves an item inside an ordered list (`delta < 0` moves left/earlier, `delta > 0` moves right/later).
+pub fn apply_order_move(config: &mut AuraConfig, id: SettingId, index: usize, delta: i32) -> bool {
+    if delta == 0 {
+        return false;
+    }
+    let before = config.clone();
+    match id {
+        SettingId::MonitorMetricOrder => {
+            config.monitor.normalize_metric_order();
+            let len = config.monitor.metric_order.len();
+            if index >= len {
+                return false;
+            }
+            let target = index as isize + delta.signum() as isize;
+            if target < 0 || target as usize >= len {
+                return false;
+            }
+            config.monitor.metric_order.swap(index, target as usize);
         }
         _ => return false,
     }
@@ -1285,6 +1763,18 @@ pub fn apply_slider_value(config: &mut AuraConfig, id: SettingId, raw_value: f32
         }
         SettingId::TrayOverflowTileSizeDip => {
             config.tray.overflow_tile_size_dip = raw_value.clamp(24.0, 48.0).round();
+        }
+        SettingId::MonitorRefreshIntervalMs => {
+            let snapped = ((raw_value / 250.0).round() * 250.0).clamp(500.0, 10_000.0);
+            config.monitor.refresh_interval_ms = snapped as u32;
+        }
+        SettingId::MonitorWarnLoadPercent => {
+            let snapped = ((raw_value / 5.0).round() * 5.0).clamp(50.0, 100.0);
+            config.monitor.warn_load_percent = snapped as u8;
+        }
+        SettingId::MonitorWarnTempCelsius => {
+            let snapped = ((raw_value / 5.0).round() * 5.0).clamp(50.0, 105.0);
+            config.monitor.warn_temp_celsius = snapped as u8;
         }
         SettingId::StartMenuPinnedLimit => {
             config.start_menu.pinned_limit = raw_value.clamp(1.0, 24.0).round() as usize;

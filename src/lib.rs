@@ -1,5 +1,6 @@
 pub mod app;
 pub mod config;
+pub mod monitor;
 pub mod render;
 pub mod settings_ui;
 pub mod shyness;

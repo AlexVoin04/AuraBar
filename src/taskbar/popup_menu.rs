@@ -96,13 +96,17 @@ pub enum PopupMenuCommand {
     LaunchApp(String),
     LaunchJumpListItem(JumpListLaunchTarget),
     LaunchTaskManager,
+    LaunchResourceMonitor,
+    ToggleMonitorFlyout,
     TogglePin(String),
     CloseWindows(Vec<isize>),
     ToggleMute,
     OpenSettingsUri(String),
     SelectKeyboardLayout { hkl_raw: isize, target_hwnd_raw: isize },
     InvokeOverflowIcon { index: usize, right_click: bool },
+    DisableLeftSegment,
     OpenSettings,
+    OpenMonitorSettings,
     ExitAuraBar,
 }
 
@@ -112,6 +116,8 @@ pub enum MenuGlyph {
     Unpin,
     Close,
     TaskManager,
+    MonitorChart,
+    ResourceMonitor,
     Settings,
     Exit,
     AppFallback,
@@ -1394,6 +1400,56 @@ unsafe fn draw_menu_glyph(
                 None,
             );
         }
+        MenuGlyph::MonitorChart => {
+            let base_y = rect.bottom - s * 0.14;
+            rt.DrawLine(
+                pt2!(rect.left + s * 0.12, rect.top + s * 0.14),
+                pt2!(rect.left + s * 0.12, base_y),
+                fg,
+                1.2,
+                None,
+            );
+            rt.DrawLine(
+                pt2!(rect.left + s * 0.12, base_y),
+                pt2!(rect.right - s * 0.12, base_y),
+                fg,
+                1.2,
+                None,
+            );
+            for (i, h_frac) in [0.28_f32, 0.56, 0.42, 0.70].into_iter().enumerate() {
+                let x = rect.left + s * (0.26 + i as f32 * 0.16);
+                let bar = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x,
+                        top: base_y - s * h_frac,
+                        right: x + s * 0.10,
+                        bottom: base_y - 1.0,
+                    },
+                    radiusX: 1.0,
+                    radiusY: 1.0,
+                };
+                rt.FillRoundedRectangle(&bar, if i == 3 { accent } else { fg });
+            }
+        }
+        MenuGlyph::ResourceMonitor => {
+            let mut ring = D2D1_ELLIPSE::default();
+            ring.point = pt2!(cx, cy);
+            ring.radiusX = s * 0.36;
+            ring.radiusY = s * 0.36;
+            rt.DrawEllipse(&ring, fg, 1.25, None);
+            rt.DrawLine(
+                pt2!(cx, cy),
+                pt2!(cx + s * 0.22, cy - s * 0.18),
+                accent,
+                1.4,
+                None,
+            );
+            let mut hub = D2D1_ELLIPSE::default();
+            hub.point = pt2!(cx, cy);
+            hub.radiusX = s * 0.08;
+            hub.radiusY = s * 0.08;
+            rt.FillEllipse(&hub, fg);
+        }
         MenuGlyph::Settings => {
             let mut outer = D2D1_ELLIPSE::default();
             outer.point = pt2!(cx, cy);
@@ -1638,6 +1694,47 @@ pub fn push_standard_taskbar_menu_rows(rows: &mut Vec<MenuRow>) {
     });
 }
 
+/// Appends the left monitoring segment context menu entries.
+pub fn push_left_monitor_menu_rows(rows: &mut Vec<MenuRow>) {
+    rows.push(MenuRow::Item {
+        label: "Подробный мониторинг".to_string(),
+        icon: MenuRowIcon::Glyph(MenuGlyph::MonitorChart),
+        command: PopupMenuCommand::ToggleMonitorFlyout,
+        checked: false,
+        enabled: true,
+    });
+    rows.push(MenuRow::Separator);
+    rows.push(MenuRow::Item {
+        label: "Диспетчер задач".to_string(),
+        icon: MenuRowIcon::Glyph(MenuGlyph::TaskManager),
+        command: PopupMenuCommand::LaunchTaskManager,
+        checked: false,
+        enabled: true,
+    });
+    rows.push(MenuRow::Item {
+        label: "Монитор ресурсов".to_string(),
+        icon: MenuRowIcon::Glyph(MenuGlyph::ResourceMonitor),
+        command: PopupMenuCommand::LaunchResourceMonitor,
+        checked: false,
+        enabled: true,
+    });
+    rows.push(MenuRow::Item {
+        label: "Настройки мониторинга".to_string(),
+        icon: MenuRowIcon::Glyph(MenuGlyph::Settings),
+        command: PopupMenuCommand::OpenMonitorSettings,
+        checked: false,
+        enabled: is_settings_available(),
+    });
+    rows.push(MenuRow::Separator);
+    rows.push(MenuRow::Item {
+        label: "Отключить левый сегмент".to_string(),
+        icon: MenuRowIcon::Glyph(MenuGlyph::Close),
+        command: PopupMenuCommand::DisableLeftSegment,
+        checked: false,
+        enabled: true,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1740,5 +1837,59 @@ mod tests {
             _ => None,
         });
         assert_eq!(settings_row, Some(("Настройки AuraBar", true)));
+    }
+
+    #[test]
+    fn left_monitor_menu_contains_expected_entries() {
+        let mut rows = Vec::new();
+        push_left_monitor_menu_rows(&mut rows);
+        assert_eq!(rows.len(), 7);
+        assert!(matches!(
+            &rows[0],
+            MenuRow::Item {
+                label,
+                command: PopupMenuCommand::ToggleMonitorFlyout,
+                enabled: true,
+                ..
+            } if label == "Подробный мониторинг"
+        ));
+        assert!(matches!(&rows[1], MenuRow::Separator));
+        assert!(matches!(
+            &rows[2],
+            MenuRow::Item {
+                label,
+                command: PopupMenuCommand::LaunchTaskManager,
+                enabled: true,
+                ..
+            } if label == "Диспетчер задач"
+        ));
+        assert!(matches!(
+            &rows[3],
+            MenuRow::Item {
+                label,
+                command: PopupMenuCommand::LaunchResourceMonitor,
+                enabled: true,
+                ..
+            } if label == "Монитор ресурсов"
+        ));
+        assert!(matches!(
+            &rows[4],
+            MenuRow::Item {
+                label,
+                command: PopupMenuCommand::OpenMonitorSettings,
+                enabled: true,
+                ..
+            } if label == "Настройки мониторинга"
+        ));
+        assert!(matches!(&rows[5], MenuRow::Separator));
+        assert!(matches!(
+            &rows[6],
+            MenuRow::Item {
+                label,
+                command: PopupMenuCommand::DisableLeftSegment,
+                enabled: true,
+                ..
+            } if label == "Отключить левый сегмент"
+        ));
     }
 }

@@ -66,6 +66,13 @@
 - **Тултипы (`src/tray/tooltip.rs`):** немедленное скрытие и сброс на `WM_RBUTTONDOWN` / `WM_LBUTTONDOWN`; строгий запрет показа/перемещения (`is_tooltip_blocked`) при открытом меню, сетке `^` или зажатой кнопке мыши.
 - **Скругление сегментов (`CornerClipMode`, `src/win32/dwm.rs`, `src/render/surface.rs`, `src/taskbar/segment.rs`):** на Windows 11 25H2 композитор DWM игнорирует `SetWindowRgn` как для `DWMWA_SYSTEMBACKDROP_TYPE`, так и для `ACCENT_ENABLE_ACRYLICBLURBEHIND`. Поэтому для всех сегментов внешняя рамка DWM отключена (`DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE`, 1.0 DIP рамку рисует Direct2D), для режимов с размытием (`DwmAcrylic`/`Mica`/`SwcaAcrylic`) используются строго нативные пресеты `DWMWCP_DONOTROUND`/`ROUNDSMALL`/`ROUND` (`0 / 4 / 8 DIP`, без `SetWindowRgn`), а для `Solid` — `CornerClipMode::LayeredSolid` (попиксельно-сглаженный `UpdateLayeredWindow` + `WS_EX_LAYERED` + `ID2D1DCRenderTarget` + RAII 32bpp DIB для плавного радиуса `0..=24 DIP` до капсулы с чистым переключением `WS_EX_LAYERED` без `SWP_SHOWWINDOW`).
 
+### Системный мониторинг (`src/monitor/`)
+- **Строгий user-space:** запрещены драйверы ядра (`WinRing0`), WMI и требования прав администратора. Используются только `GetSystemTimes`, `GlobalMemoryStatusEx`, динамическая загрузка `nvml.dll` + `DXGI` fallback, `GetIfTable2`, `NtQuerySystemInformation` и read-only Shared Memory.
+- **Жизненный цикл `MonitorSampler` (`src/monitor/sampler.rs`):** при `taskbar.enable_left_segment == false` (или при выключенных метриках) фоновый поток **не создаётся**; когда все мониторы в `Hidden` или `fullscreen_active` (и flyout закрыт), поток обязан спать в `WaitForMultipleObjects(..., INFINITE)` с пробуждением через `SetEvent` (0% CPU).
+- **`DetailedTelemetry` (`src/monitor/details.rs`):** по-ядерная загрузка ЦП и агрегация топ-5 процессов опрашиваются строго пока открыт `AuraBarMonitorFlyout` (`detailed_mode == true`).
+- **Карточка `AuraBarMonitorFlyout` (`src/monitor/flyout.rs`):** ленивое создание и полная выгрузка `ID2D1HwndRenderTarget`/`ID2D1DCRenderTarget`, GDI DIB, `IDWriteTextFormat` и состояния при закрытии (`WM_NCDESTROY`); класс окна исключён в `occlusion.rs` и `window_tracker.rs`; открытие, закрытие, обновление и проба датчиков (`probe_monitor_diagnostics`) выполняются строго **вне** `RefCell::borrow_mut()`.
+- **Безопасный SHM-ридер (`src/monitor/temp_bridge.rs`):** строго read-only (`FILE_MAP_READ`), проверка размера региона через `VirtualQuery` с жёстким лимитом `16 MiB`, копирование в буфер и чтение только через checked little-endian срезы без alignment UB; в `Drop` всегда `UnmapViewOfFile` до `CloseHandle`.
+
 ---
 
 ## 3. Карта модулей `src/`
@@ -106,8 +113,11 @@
 | `src/tray/clock.rs`, `volume.rs`, `network.rs` | Часы/дата (минутный/секундный таймер), CoreAudio громкость/mute, `INetworkListManager` + `GetIfEntry2` + `wlanapi` |
 | `src/tray/layout_lang.rs` | Индикатор раскладки (с UWP `CoreWindow`) и Fluent-меню переключения через TSF |
 | `src/tray/items.rs`, `tooltip.rs` | Чистая DIP-раскладка/hit-testing правого сегмента и `AuraBarTooltipWindow` с защитой от кликов/меню |
+| `src/monitor/mod.rs`, `sampler.rs`, `items.rs` | Ядро мониторинга (`MonitorSnapshot`, `HistoryRing`, `probe_monitor_diagnostics`), паузируемый поток `MonitorSampler`, anti-jitter раскладка левого сегмента |
+| `src/monitor/cpu_ram.rs`, `gpu.rs`, `net.rs`, `details.rs` | User-space датчики ЦП/ОЗУ, динамический `nvml.dll` + `DXGI` fallback, сеть (`GetIfTable2`), по-ядерная загрузка и топ-5 процессов (только при открытом flyout) |
+| `src/monitor/temp_bridge.rs`, `flyout.rs` | Read-only SHM-мосты °C ЦП (`HWiNFO64`/`Afterburner`/`RTSS`, `VirtualQuery` + cap `16 MiB`) и ленивая Fluent-карточка `AuraBarMonitorFlyout` |
 | `src/start_menu/mod.rs` | Заготовка Этапа 4A (фирменное двухколоночное меню «Пуск») |
-| `src/settings_ui/{mod,controls,layout}.rs` | Нативное Fluent-окно настроек `AuraBarSettingsWindow` (Direct2D + DirectWrite, live-применение, автозапуск, полная выгрузка ресурсов при закрытии) |
+| `src/settings_ui/{mod,controls,layout}.rs` | Нативное Fluent-окно настроек `AuraBarSettingsWindow` (Direct2D + DirectWrite, 6 разделов включая «Мониторинг», live-применение, автозапуск, полная выгрузка ресурсов при закрытии) |
 
 ---
 

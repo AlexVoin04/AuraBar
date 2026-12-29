@@ -23,7 +23,12 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteTextFormat, DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+    IDWriteTextFormat, IDWriteTypography, DWRITE_FONT_FEATURE,
+    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -33,13 +38,15 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
-use crate::config::{AppearanceConfig, BackdropMode, ColorRgba, SizePreset};
+use crate::config::{AppearanceConfig, BackdropMode, ColorRgba, MonitorLayoutStyle, MonitorMetricGroup, SizePreset};
+use crate::monitor::items::{
+    inline_slot_layout_metrics, AlertLevel, MonitorItemLayout, MonitorVisualSnapshot, SpanTone,
+};
 use crate::render::icons::{CachedIcon, IconCache, IconKey};
 use crate::render::RenderContext;
 use crate::taskbar::items::{
     is_center_item_active, CenterItemKind, CenterItemLayout, SystemButtonKind,
 };
-use crate::taskbar::layout::SegmentKind;
 use crate::tray::items::{TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
 use crate::tray::network::NetworkKind;
 use crate::tray::overflow_popup::snap_icon_rect_dip;
@@ -173,6 +180,12 @@ pub struct SegmentSurface {
     clock_time_fmt: Option<IDWriteTextFormat>,
     clock_date_fmt: Option<IDWriteTextFormat>,
     tray_lang_fmt: Option<IDWriteTextFormat>,
+    monitor_label_fmt: Option<IDWriteTextFormat>,
+    monitor_value_trailing_fmt: Option<IDWriteTextFormat>,
+    monitor_value_leading_fmt: Option<IDWriteTextFormat>,
+    monitor_two_line_top_fmt: Option<IDWriteTextFormat>,
+    monitor_two_line_muted_fmt: Option<IDWriteTextFormat>,
+    tabular_typography: Option<IDWriteTypography>,
     round_stroke: Option<ID2D1StrokeStyle>,
     width_px: u32,
     height_px: u32,
@@ -192,6 +205,12 @@ impl SegmentSurface {
             clock_time_fmt: None,
             clock_date_fmt: None,
             tray_lang_fmt: None,
+            monitor_label_fmt: None,
+            monitor_value_trailing_fmt: None,
+            monitor_value_leading_fmt: None,
+            monitor_two_line_top_fmt: None,
+            monitor_two_line_muted_fmt: None,
+            tabular_typography: None,
             round_stroke: None,
             width_px: width_px.max(1),
             height_px: height_px.max(1),
@@ -346,6 +365,11 @@ impl SegmentSurface {
             && self.clock_time_fmt.is_some()
             && self.clock_date_fmt.is_some()
             && self.tray_lang_fmt.is_some()
+            && self.monitor_label_fmt.is_some()
+            && self.monitor_value_trailing_fmt.is_some()
+            && self.monitor_value_leading_fmt.is_some()
+            && self.monitor_two_line_top_fmt.is_some()
+            && self.monitor_two_line_muted_fmt.is_some()
         {
             return;
         }
@@ -370,6 +394,52 @@ impl SegmentSurface {
         self.tray_lang_fmt = ctx
             .create_badge_text_format((font_size_dip - 1.2).max(10.0))
             .ok();
+
+        let mon_inline_size = (font_size_dip - 1.2).max(10.0);
+        let mon_top_size = (font_size_dip - 1.0).max(10.0);
+        let mon_sub_size = (font_size_dip - 2.4).max(9.0);
+        self.monitor_label_fmt = create_monitor_text_format(
+            ctx,
+            mon_inline_size,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+        self.monitor_value_trailing_fmt = create_monitor_text_format(
+            ctx,
+            mon_inline_size,
+            true,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        );
+        self.monitor_value_leading_fmt = create_monitor_text_format(
+            ctx,
+            mon_inline_size,
+            true,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+        self.monitor_two_line_top_fmt = create_monitor_text_format(
+            ctx,
+            mon_top_size,
+            true,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+        self.monitor_two_line_muted_fmt = create_monitor_text_format(
+            ctx,
+            mon_sub_size,
+            false,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+        if self.tabular_typography.is_none() {
+            self.tabular_typography = unsafe {
+                ctx.dwrite_factory.CreateTypography().ok().and_then(|typo| {
+                    let feat = DWRITE_FONT_FEATURE {
+                        nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                        parameter: 1,
+                    };
+                    typo.AddFontFeature(feat).ok()?;
+                    Some(typo)
+                })
+            };
+        }
     }
 
     fn ensure_round_stroke(&mut self, ctx: &RenderContext) -> Option<ID2D1StrokeStyle> {
@@ -1240,14 +1310,19 @@ impl SegmentSurface {
         }
     }
 
-    /// Stage 1 placeholder renderer retained for the Left segment until Stage 4.
-    pub fn paint_stage1_placeholder(
+    /// Renders the interactive left system monitoring segment supporting all 3 styles
+    /// (`Inline`, `TwoLine`, `Bars`), OpenType tabular figures (`tnum`), alert color thresholds,
+    /// and all AuraBar backgrounds (DWM Acrylic / Mica / SWCA / `LayeredSolid`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_left_segment(
         &mut self,
         ctx: &RenderContext,
-        kind: SegmentKind,
         appearance: &AppearanceConfig,
         preset: SizePreset,
-        label: &str,
+        items: &[MonitorItemLayout],
+        snapshot: &MonitorVisualSnapshot,
+        hovered_idx: Option<usize>,
+        pressed_idx: Option<usize>,
     ) {
         let layered = appearance.backdrop == BackdropMode::Solid;
         let (rt, layered_dc) = match self.acquire_render_target(ctx, layered) {
@@ -1258,72 +1333,367 @@ impl SegmentSurface {
             }
         };
 
+        let metrics = preset.metrics();
+        self.ensure_text_formats(ctx, metrics.font_size_dip);
+
         let scale = dpi_to_scale(self.dpi as u32);
         let width_dip = self.width_px as f32 / scale;
         let height_dip = self.height_px as f32 / scale;
-        let metrics = preset.metrics();
+        let dark = appearance.dark_mode;
 
-        let text_color = if appearance.dark_mode {
-            rgba_f(0.94, 0.95, 0.98, 0.95)
+        let text_primary = if dark {
+            rgba_f(0.95, 0.96, 0.99, 0.96)
         } else {
-            rgba_f(0.10, 0.11, 0.14, 0.95)
+            rgba_f(0.09, 0.10, 0.14, 0.96)
         };
-
-        let accent = ColorRgba::parse_hex(&appearance.accent_color, Some(0.95))
+        let text_label = if dark {
+            rgba_f(0.76, 0.80, 0.88, 0.66)
+        } else {
+            rgba_f(0.24, 0.27, 0.34, 0.72)
+        };
+        let text_sep = if dark {
+            rgba_f(0.84, 0.86, 0.91, 0.42)
+        } else {
+            rgba_f(0.20, 0.22, 0.28, 0.42)
+        };
+        let accent = ColorRgba::parse_hex(&appearance.accent_color, Some(0.92))
             .unwrap_or(ColorRgba {
                 r: 0x60,
                 g: 0xCD,
                 b: 0xFF,
-                a: 0xF2,
+                a: 0xEB,
             })
             .to_d2d_straight();
+        let warn_color = if dark {
+            rgba_f(0.99, 0.75, 0.26, 0.98)
+        } else {
+            rgba_f(0.76, 0.48, 0.04, 0.98)
+        };
+        let crit_color = if dark {
+            rgba_f(0.96, 0.42, 0.42, 0.98)
+        } else {
+            rgba_f(0.78, 0.18, 0.18, 0.98)
+        };
+        let capsule_bg = if dark {
+            rgba_f(1.0, 1.0, 1.0, 0.05)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.045)
+        };
+        let hover_bg = if dark {
+            rgba_f(1.0, 1.0, 1.0, 0.11)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.08)
+        };
+        let press_bg = if dark {
+            rgba_f(1.0, 1.0, 1.0, 0.17)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.13)
+        };
+        let track_bg = if dark {
+            rgba_f(1.0, 1.0, 1.0, 0.14)
+        } else {
+            rgba_f(0.0, 0.0, 0.0, 0.12)
+        };
 
-        let text_format = ctx.create_text_format(metrics.font_size_dip).ok();
-        let label_utf16: Vec<u16> = label.encode_utf16().collect();
+        let (block_pad_x, label_gap_dip, font_scale) = inline_slot_layout_metrics(preset);
+        let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
 
         unsafe {
             rt.BeginDraw();
             paint_segment_background_and_border(&rt, appearance, width_dip, height_dip);
 
-            let text_left_pad = if kind == SegmentKind::Center {
-                if let Ok(accent_brush) = rt.CreateSolidColorBrush(&accent, None) {
-                    let glyph = D2D_RECT_F {
-                        left: metrics.padding_x_dip + 4.0,
-                        top: (height_dip - 18.0) * 0.5,
-                        right: metrics.padding_x_dip + 22.0,
-                        bottom: (height_dip + 18.0) * 0.5,
-                    };
-                    draw_start_glyph(&rt, glyph, &accent_brush);
-                    glyph.right + 6.0
-                } else {
-                    metrics.padding_x_dip
+            let brush_fg = rt.CreateSolidColorBrush(&text_primary, None).ok();
+            let brush_label = rt.CreateSolidColorBrush(&text_label, None).ok();
+            let brush_sep = rt.CreateSolidColorBrush(&text_sep, None).ok();
+            let brush_accent = rt.CreateSolidColorBrush(&accent, None).ok();
+            let brush_warn = rt.CreateSolidColorBrush(&warn_color, None).ok();
+            let brush_crit = rt.CreateSolidColorBrush(&crit_color, None).ok();
+            let brush_capsule = rt.CreateSolidColorBrush(&capsule_bg, None).ok();
+            let brush_hover = rt.CreateSolidColorBrush(&hover_bg, None).ok();
+            let brush_press = rt.CreateSolidColorBrush(&press_bg, None).ok();
+            let brush_track = rt.CreateSolidColorBrush(&track_bg, None).ok();
+
+            let pick_tone_brush = |tone: SpanTone| -> Option<&ID2D1SolidColorBrush> {
+                match tone {
+                    SpanTone::Label => brush_label.as_ref(),
+                    SpanTone::Separator => brush_sep.as_ref(),
+                    SpanTone::Value(AlertLevel::Normal) => brush_fg.as_ref(),
+                    SpanTone::Value(AlertLevel::Warning) => brush_warn.as_ref(),
+                    SpanTone::Value(AlertLevel::Critical) => brush_crit.as_ref(),
                 }
-            } else {
-                metrics.padding_x_dip
             };
 
-            if let (Some(fmt), Ok(brush)) =
-                (text_format, rt.CreateSolidColorBrush(&text_color, None))
-            {
-                let text_rect = D2D_RECT_F {
-                    left: text_left_pad,
-                    top: 0.0,
-                    right: (width_dip - metrics.padding_x_dip).max(text_left_pad),
-                    bottom: height_dip,
+            let pick_alert_brush = |alert: AlertLevel| -> Option<&ID2D1SolidColorBrush> {
+                match alert {
+                    AlertLevel::Normal => brush_accent.as_ref(),
+                    AlertLevel::Warning => brush_warn.as_ref(),
+                    AlertLevel::Critical => brush_crit.as_ref(),
+                }
+            };
+
+            for (idx, item) in items.iter().enumerate() {
+                let [l, t, r, b] = item.rect_dip;
+                let item_w = (r - l).max(1.0);
+                let item_h = (b - t).max(1.0);
+                let is_hovered = hovered_idx == Some(idx);
+                let is_pressed = pressed_idx == Some(idx);
+
+                let bg_brush = if is_pressed {
+                    brush_press.as_ref()
+                } else if is_hovered {
+                    brush_hover.as_ref()
+                } else {
+                    brush_capsule.as_ref()
                 };
-                rt.DrawText(
-                    &label_utf16,
-                    &fmt,
-                    &text_rect,
-                    &brush,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
+                if let Some(bg) = bg_brush {
+                    let pill = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: l,
+                            top: t,
+                            right: r,
+                            bottom: b,
+                        },
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    rt.FillRoundedRectangle(&pill, bg);
+                }
+
+                let Some(block) = snapshot.blocks.iter().find(|bk| bk.group == item.group) else {
+                    continue;
+                };
+
+                match snapshot.layout_style {
+                    MonitorLayoutStyle::Inline | MonitorLayoutStyle::Bars => {
+                        let is_bars = snapshot.layout_style == MonitorLayoutStyle::Bars;
+                        let text_top = t;
+                        let text_bottom = if is_bars { (b - 5.0).max(t + 10.0) } else { b };
+                        let inner_left = l + block_pad_x;
+                        let inner_w = (item_w - block_pad_x * 2.0).max(1.0);
+
+                        let mut raw_slots_w = 0.0_f32;
+                        let mut total_gaps = 0.0_f32;
+                        for (sidx, slot) in block.inline_slots.iter().enumerate() {
+                            if sidx > 0 {
+                                let prev = &block.inline_slots[sidx - 1];
+                                if prev.tone == SpanTone::Label {
+                                    total_gaps += label_gap_dip;
+                                } else if item.group == MonitorMetricGroup::Net {
+                                    total_gaps += 6.0;
+                                }
+                            }
+                            raw_slots_w += (slot.width_dip * font_scale).max(4.0);
+                        }
+                        let avail_for_slots = (inner_w - total_gaps).max(1.0);
+                        let fit_ratio = if raw_slots_w > 0.0 {
+                            (avail_for_slots / raw_slots_w).min(1.0)
+                        } else {
+                            1.0
+                        };
+
+                        let mut cursor_x = inner_left;
+                        for (sidx, slot) in block.inline_slots.iter().enumerate() {
+                            if sidx > 0 {
+                                let prev = &block.inline_slots[sidx - 1];
+                                if prev.tone == SpanTone::Label {
+                                    cursor_x += label_gap_dip;
+                                } else if item.group == MonitorMetricGroup::Net {
+                                    cursor_x += 6.0;
+                                }
+                            }
+                            let sw = ((slot.width_dip * font_scale).max(4.0)) * fit_ratio;
+                            let slot_rect = D2D_RECT_F {
+                                left: cursor_x,
+                                top: text_top,
+                                right: (cursor_x + sw).min(r - block_pad_x).max(cursor_x + 1.0),
+                                bottom: text_bottom,
+                            };
+                            let fmt_opt = match slot.tone {
+                                SpanTone::Label => self.monitor_label_fmt.as_ref(),
+                                SpanTone::Separator => self.monitor_two_line_muted_fmt.as_ref(),
+                                SpanTone::Value(_) if slot.trailing_align => {
+                                    self.monitor_value_trailing_fmt.as_ref()
+                                }
+                                SpanTone::Value(_) => self.monitor_value_leading_fmt.as_ref(),
+                            };
+                            if let (Some(fmt), Some(brush)) = (fmt_opt, pick_tone_brush(slot.tone))
+                            {
+                                let use_tabular = matches!(slot.tone, SpanTone::Value(_));
+                                draw_text_tabular(
+                                    ctx,
+                                    &rt,
+                                    &slot.text,
+                                    fmt,
+                                    slot_rect,
+                                    brush,
+                                    text_opts,
+                                    if use_tabular {
+                                        self.tabular_typography.as_ref()
+                                    } else {
+                                        None
+                                    },
+                                );
+                            }
+                            cursor_x += sw;
+                        }
+
+                        if is_bars {
+                            if let (Some(ratio), Some(track_b), Some(fill_b)) = (
+                                block.bar_ratio,
+                                brush_track.as_ref(),
+                                pick_alert_brush(block.bar_alert),
+                            ) {
+                                let bar_h = 2.0;
+                                let bar_left = l + block_pad_x;
+                                let bar_right = (r - block_pad_x).max(bar_left + 4.0);
+                                let bar_top = (b - 4.0).max(t + 2.0);
+                                let track_rect = D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: bar_left,
+                                        top: bar_top,
+                                        right: bar_right,
+                                        bottom: bar_top + bar_h,
+                                    },
+                                    radiusX: 1.0,
+                                    radiusY: 1.0,
+                                };
+                                rt.FillRoundedRectangle(&track_rect, track_b);
+
+                                let fill_w = ((bar_right - bar_left) * ratio.clamp(0.0, 1.0))
+                                    .max(if ratio > 0.0 { 2.0 } else { 0.0 });
+                                if fill_w > 0.0 {
+                                    let fill_rect = D2D1_ROUNDED_RECT {
+                                        rect: D2D_RECT_F {
+                                            left: bar_left,
+                                            top: bar_top,
+                                            right: (bar_left + fill_w).min(bar_right),
+                                            bottom: bar_top + bar_h,
+                                        },
+                                        radiusX: 1.0,
+                                        radiusY: 1.0,
+                                    };
+                                    rt.FillRoundedRectangle(&fill_rect, fill_b);
+                                }
+                            }
+                        }
+                    }
+                    MonitorLayoutStyle::TwoLine => {
+                        let mid_y = t + item_h * 0.50;
+                        if let (Some(fmt_t), Some(brush_t)) = (
+                            self.monitor_two_line_top_fmt.as_ref(),
+                            pick_tone_brush(block.two_line_top_tone),
+                        ) {
+                            let top_rect = D2D_RECT_F {
+                                left: l + 2.0,
+                                top: t + 1.0,
+                                right: (r - 2.0).max(l + 3.0),
+                                bottom: mid_y + 2.0,
+                            };
+                            draw_text_tabular(
+                                ctx,
+                                &rt,
+                                &block.two_line_top,
+                                fmt_t,
+                                top_rect,
+                                brush_t,
+                                text_opts,
+                                self.tabular_typography.as_ref(),
+                            );
+                        }
+                        if let (Some(fmt_b), Some(brush_b)) = (
+                            self.monitor_two_line_muted_fmt.as_ref(),
+                            pick_tone_brush(block.two_line_bottom_tone),
+                        ) {
+                            let bot_rect = D2D_RECT_F {
+                                left: l + 2.0,
+                                top: mid_y - 2.0,
+                                right: (r - 2.0).max(l + 3.0),
+                                bottom: (b - 1.0).max(mid_y),
+                            };
+                            draw_text_tabular(
+                                ctx,
+                                &rt,
+                                &block.two_line_bottom,
+                                fmt_b,
+                                bot_rect,
+                                brush_b,
+                                text_opts,
+                                self.tabular_typography.as_ref(),
+                            );
+                        }
+                    }
+                }
             }
 
             self.finish_frame(&rt, layered_dc, "left");
         }
     }
+}
+
+fn create_monitor_text_format(
+    ctx: &RenderContext,
+    font_size_dip: f32,
+    semi_bold: bool,
+    alignment: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+) -> Option<IDWriteTextFormat> {
+    let weight = if semi_bold {
+        DWRITE_FONT_WEIGHT_SEMI_BOLD
+    } else {
+        DWRITE_FONT_WEIGHT_NORMAL
+    };
+    let fmt = unsafe {
+        ctx.dwrite_factory
+            .CreateTextFormat(
+                windows::core::w!("Segoe UI Variable"),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_size_dip.max(8.5),
+                windows::core::w!(""),
+            )
+            .ok()?
+    };
+    unsafe {
+        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = fmt.SetTextAlignment(alignment);
+        let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+    Some(fmt)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_text_tabular(
+    ctx: &RenderContext,
+    rt: &ID2D1RenderTarget,
+    text: &str,
+    fmt: &IDWriteTextFormat,
+    rect: D2D_RECT_F,
+    brush: &ID2D1SolidColorBrush,
+    options: windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS,
+    typography: Option<&IDWriteTypography>,
+) {
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    if utf16.is_empty() {
+        return;
+    }
+    if let Some(typo) = typography {
+        let max_w = (rect.right - rect.left).max(1.0);
+        let max_h = (rect.bottom - rect.top).max(1.0);
+        if let Ok(layout) = ctx
+            .dwrite_factory
+            .CreateTextLayout(&utf16, fmt, max_w, max_h)
+        {
+            let range = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: utf16.len() as u32,
+            };
+            let _ = layout.SetTypography(typo, range);
+            rt.DrawTextLayout(pt2!(rect.left, rect.top), &layout, brush, options);
+            return;
+        }
+    }
+    rt.DrawText(&utf16, fmt, &rect, brush, options, DWRITE_MEASURING_MODE_NATURAL);
 }
 
 const fn rgba_f(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {

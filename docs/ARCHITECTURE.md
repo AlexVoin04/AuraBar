@@ -44,11 +44,11 @@
   - `Win32_Foundation`, `Win32_UI_WindowsAndMessaging`, `Win32_UI_Controls`, `Win32_UI_HiDpi`, `Win32_UI_Input_KeyboardAndMouse`
   - `Win32_System_DataExchange` (`COPYDATASTRUCT` / `WM_COPYDATA` для `TrayIconHost`)
   - `Win32_System_Diagnostics_ToolHelp` (`CreateToolhelp32Snapshot` для сопоставления процессов в `uia_fallback`)
-  - `Win32_System_LibraryLoader`, `Win32_System_Ole`, `Win32_System_Threading`, `Win32_System_Console`, `Win32_System_Power`, `Win32_System_Registry`, `Win32_System_SystemInformation`, `Win32_System_Variant`
+  - `Win32_System_Console`, `Win32_System_LibraryLoader`, `Win32_System_Memory` (`OpenFileMappingW` / `MapViewOfFile` / `VirtualQuery` для read-only SHM-мостов °C ЦП), `Win32_System_Ole`, `Win32_System_Power`, `Win32_System_ProcessStatus` (`GetProcessMemoryInfo` / `K32EnumProcesses` для топ-5 процессов в flyout), `Win32_System_Registry`, `Win32_System_SystemInformation` (`GlobalMemoryStatusEx`), `Win32_System_Threading` (`GetSystemTimes`), `Win32_System_Variant`
   - `Win32_Security` (проверка `TokenUIAccess` через `GetTokenInformation` для диагностики слоя `ZBID_UIACCESS`)
 - **Графика, DWM, текст и иконки:**
   - `Win32_Graphics_Gdi`, `Win32_Graphics_Dwm`
-  - `Win32_Graphics_Direct2D`, `Win32_Graphics_Direct2D_Common`, `Win32_Graphics_DirectWrite`, `Win32_Graphics_Dxgi_Common`
+  - `Win32_Graphics_Direct2D`, `Win32_Graphics_Direct2D_Common`, `Win32_Graphics_DirectWrite`, `Win32_Graphics_Dxgi` (`CreateDXGIFactory1` / `IDXGIAdapter3` fallback VRAM), `Win32_Graphics_Dxgi_Common`
   - `Win32_Graphics_Imaging` (WIC `IWICImagingFactory` для декодирования `HICON` -> premultiplied BGRA -> `ID2D1Bitmap`)
 - **Отслеживание окон, COM, Shell и Jump Lists:**
   - `Win32_UI_Accessibility` (`SetWinEventHook` / `UnhookWinEvent`, минимальный UIA-fallback `CUIAutomation8` / `IUIAutomation2`)
@@ -138,12 +138,22 @@ AuraBar/
     │   ├── layout_lang.rs              # GetKeyboardLayout для last_foreground_hwnd (с UWP CoreWindow) и Fluent TSF-переключатель раскладки
     │   ├── items.rs                    # Чистая DIP-раскладка ([ ^ ] [ Pinned_0..N ] [ Громкость ] ... [ Колокольчик ]) и hit-testing правого сегмента
     │   └── tooltip.rs                  # Тёмная Fluent-подсказка (Direct2D + DirectWrite + DWM Acrylic, NOACTIVATE/TRANSPARENT, защита от кликов/меню)
+    ├── monitor/
+    │   ├── mod.rs                      # MonitorSnapshot, HistoryRing (60 сэмплов без аллокаций), SensorAvailability, probe_monitor_diagnostics / probe_sensors_report
+    │   ├── cpu_ram.rs                  # User-space загрузка ЦП (GetSystemTimes) и ОЗУ/Commit (GlobalMemoryStatusEx)
+    │   ├── gpu.rs                      # Динамический nvml.dll (нагрузка, °C, VRAM, мощность, вентилятор) + DXGI IDXGIAdapter3 fallback
+    │   ├── net.rs                      # Суммарная скорость активных физических интерфейсов (GetIfTable2)
+    │   ├── temp_bridge.rs              # Read-only SHM-мосты °C ЦП (HWiNFO64 / MSI Afterburner / RTSS) с VirtualQuery + cap 16 MiB
+    │   ├── details.rs                  # Детальная телеметрия: по-ядерная загрузка ЦП (NtQuerySystemInformation) и топ-5 процессов с агрегацией
+    │   ├── sampler.rs                  # Паузируемый фоновый поток MonitorSampler (WaitForMultipleObjects(..., INFINITE) в Hidden / fullscreen_active)
+    │   ├── items.rs                    # Раскладка левого сегмента (Inline / TwoLine / Bars), табличные цифры (tnum), anti-jitter ширина, пороги и тултипы
+    │   └── flyout.rs                   # Ленивая Fluent-карточка AuraBarMonitorFlyout (графики, ядра, GPU/VRAM/ОЗУ/сеть, топ-5 процессов, выгрузка D2D)
     ├── start_menu/
     │   └── mod.rs                      # Заготовка Этапа 4A (двухколоночное меню «Пуск», .lnk/UWP, питание)
     └── settings_ui/
-        ├── mod.rs                      # Нативное single-instance Fluent-окно настроек (Win32 + D2D/DWrite, live-применение, полная выгрузка при закрытии)
-        ├── controls.rs                 # Модель 5 разделов, контролы, пресеты цветов, мутации AuraConfig и 2-шаговый сброс
-        └── layout.rs                   # Чистая DIP-раскладка, hit-testing, скролл, слайдеры и центрирование на мониторе
+        ├── mod.rs                      # Нативное single-instance Fluent-окно настроек (Win32 + D2D/DWrite, целевой переход на раздел, live-применение, выгрузка при закрытии)
+        ├── controls.rs                 # Модель 6 разделов (включая «Мониторинг»), контролы (Toggle/Segmented/Stepper/Slider/ColorPicker/OrderList/ActionButton), мутации AuraConfig
+        └── layout.rs                   # Чистая DIP-раскладка, hit-testing, скролл, слайдеры, перестановка блоков и центрирование на мониторе
 ```
 
 ---
@@ -219,6 +229,13 @@ stateDiagram-v2
 - При выходе панели из `Hidden` выполняется синхронный `refresh_keyboard_layout` + `paint_now()` **до** `ShowWindow`, исключая показ устаревшей раскладки.
 - По ЛКМ на индикатор `РУС`/`ENG` предварительно фиксируется целевое окно (`capture_layout_target_hwnd_raw`) и открывается тёмное Fluent-меню со списком установленных раскладок; после закрытия меню и возврата фокуса целевому окну выполняется переключение через COM TSF `ITfInputProcessorProfileMgr::ActivateProfile` + `WM_INPUTLANGCHANGEREQUEST`.
 
+### 4.5. Системный мониторинг, `AuraBarMonitorFlyout` и 6 разделов `SettingsUi` (`src/monitor/`, `src/settings_ui/`)
+
+- **Левый сегмент и `MonitorSampler` (`src/monitor/{mod,cpu_ram,gpu,net,sampler,items}.rs`):** чистая user-space телеметрия без драйверов ядра и WMI (ЦП `GetSystemTimes`, ОЗУ/Commit `GlobalMemoryStatusEx`, видеокарта через динамический `nvml.dll` с `DXGI` fallback, сеть через `GetIfTable2`). При `taskbar.enable_left_segment == false` поток не создаётся; в состояниях `Hidden` и `fullscreen_active` поток полностью блокируется на `WaitForMultipleObjects(..., INFINITE)` (0% CPU) и мгновенно просыпается по `SetEvent`. Левый сегмент поддерживает стили `Inline`, `TwoLine`, `Bars`, табличные цифры (`tnum`), anti-jitter ширину и цветовые пороги предупреждений.
+- **SHM-мосты температур ЦП (`src/monitor/temp_bridge.rs`):** строго read-only (`FILE_MAP_READ`) чтение Shared Memory (`HWiNFO64`, `MSI Afterburner`, `RTSS`) с проверкой региона `VirtualQuery`, лимитом `16 MiB` и безопасным байтовым декодированием без alignment UB.
+- **Раскрываемая Fluent-карточка `AuraBarMonitorFlyout` (`src/monitor/{flyout,details}.rs`):** открывается по ЛКМ на левом сегменте, включает 60-секундные Direct2D-графики, сетку логических ядер ЦП (`NtQuerySystemInformation`), подробности GPU/VRAM/ОЗУ/сети, агрегированный топ-5 процессов по ЦП/ОЗУ и быстрые кнопки `Диспетчер` / `Ресурсы` / `⚙`. Детальный опрос активен только пока открыт flyout; при закрытии (`WM_NCDESTROY`) все D2D/DWrite/DIB-ресурсы полностью выгружаются.
+- **Окно настроек (`src/settings_ui/`):** 6 разделов («Панель задач», «Автоскрытие», «Системный трей», «Мониторинг», «Меню Пуск», «Система»), поддержка целевого открытия раздела (`initial_section`), live-перестановка `metric_order` (`←` / `→`) и разовая диагностика датчиков (GPU + SHM-мост) строго вне `RefCell::borrow_mut()`.
+
 ---
 
 ## 5. План реализации по этапам
@@ -232,5 +249,6 @@ stateDiagram-v2
   - *Этап Б.2:* удаление legacy UIA-движка (`src/tray/overflow.rs`), выделение минимального изолированного `src/tray/uia_fallback.rs`, удаление устаревшего `ActiveShellOverlay::TrayOverflow`, оптимизация coalescing окклюзии (`active_overlay_affected_by_events`), актуализация документации (`AGENTS.md`, `CHANGELOG.md`, `README.md`, `docs/ARCHITECTURE.md`) и `.gitattributes`; 149/149 unit-тестов, release `--features uiaccess` = `2.19 МиБ`.
 - **Этап 4B (Окно настроек, автозапуск, установщик и тихий релиз) — завершён:**
   - *Этап 4B.1:* тихая release-сборка (`windows_subsystem = "windows"` с `AttachConsole` для CLI-флагов), файловое логирование `%APPDATA%\AuraBar\aurabar.log` с ротацией `2 MiB`, автозапуск через `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AuraBar` (`src/win32/autostart.rs`, CLI `--autostart <status|on|off>`), поддержка `-Autostart` в `scripts/install-uiaccess.ps1` и задел `[start_menu]` в `config.toml`.
-  - *Этап 4B.2:* нативное single-instance Fluent-окно настроек `AuraBarSettingsWindow` (`src/settings_ui/{mod,controls,layout}.rs`, Win32 + Direct2D + DirectWrite + `DWMWA_USE_IMMERSIVE_DARK_MODE`) с 5 разделами («Панель задач», «Автоскрытие», «Системный трей», «Меню Пуск», «Система»), live-применением (`WM_APP_SETTINGS_APPLIED`, дебаунс записи слайдеров и подавление ложного self-reload), активным пунктом «Настройки AuraBar» в меню ПКМ, переключением автозапуска, двухшаговым сбросом и полной выгрузкой Direct2D/DirectWrite-ресурсов в `WM_NCDESTROY`.
+  - *Этап 4B.2:* нативное single-instance Fluent-окно настроек `AuraBarSettingsWindow` (`src/settings_ui/{mod,controls,layout}.rs`, Win32 + Direct2D + DirectWrite + `DWMWA_USE_IMMERSIVE_DARK_MODE`) с live-применением (`WM_APP_SETTINGS_APPLIED`, дебаунс записи слайдеров и подавление ложного self-reload), активным пунктом «Настройки AuraBar» в меню ПКМ, переключением автозапуска, двухшаговым сбросом и полной выгрузкой Direct2D/DirectWrite-ресурсов в `WM_NCDESTROY`.
+- **Релиз `0.2.0` (Системный мониторинг — левый сегмент, Fluent-карточка и вкладка «Мониторинг») — завершён:** user-space ядро мониторинга (`src/monitor/`: ЦП, ОЗУ/Commit, `nvml.dll` + `DXGI`, сеть, SHM-мосты °C ЦП для `HWiNFO64` / `MSI Afterburner` / `RTSS`), паузируемый `MonitorSampler` (0% CPU в `Hidden` и полноэкранных играх), левый сегмент (`Inline` / `TwoLine` / `Bars`, `tnum`, anti-jitter), раскрываемая карточка `AuraBarMonitorFlyout` (60-секундные графики, сетка ядер ЦП, топ-5 процессов, быстрые кнопки), 6-й раздел «Мониторинг» в `SettingsUi` с диагностикой датчиков и расширение `--check-env`.
 - **Этап 4A (Фирменное меню «Пуск») — следующий:** двухколоночное меню «Пуск» (`.lnk` + UWP, поиск, правая колонка, действия питания).
