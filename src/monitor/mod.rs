@@ -4,16 +4,24 @@
 //! - `cpu_ram`: `GetSystemTimes` + `GlobalMemoryStatusEx`
 //! - `gpu`: dynamic `nvml.dll` (primary) with `DXGI` `IDXGIAdapter3` fallback
 //! - `net`: `GetIfTable2` throughput over active physical interfaces
+//! - `temp_bridge`: read-only Shared Memory CPU temperature bridges (HWiNFO64 / Afterburner / RTSS)
+//! - `details`: detailed-mode per-core CPU load & top-5 processes (active only when flyout is open)
 //! - `sampler`: pauseable Win32 event-driven background worker (`WaitForMultipleObjects`)
 //! - `items`: formatting, warning thresholds, anti-jitter fixed-width layout, tooltips
 
 pub mod cpu_ram;
+pub mod details;
+pub mod flyout;
 pub mod gpu;
 pub mod items;
 pub mod net;
 pub mod sampler;
+pub mod temp_bridge;
 
+use crate::config::MonitorTempSource;
+use crate::monitor::details::DetailedTelemetry;
 use crate::monitor::gpu::GpuBackendKind;
+use crate::monitor::temp_bridge::{probe_all_bridges_for_diagnostics, TempBridgeStatus};
 
 /// Fixed number of historical samples stored per metric (zero heap allocations).
 pub const HISTORY_CAPACITY: usize = 60;
@@ -121,7 +129,7 @@ impl Default for SensorAvailability {
 impl SensorAvailability {
     pub fn from_snapshot(snap: &MonitorSnapshot) -> Self {
         Self {
-            cpu_temp: snap.cpu_temp_celsius.is_some(),
+            cpu_temp: snap.cpu_temp_c.is_some(),
             gpu_load: snap.gpu_load_percent.is_some() || snap.gpu_backend == GpuBackendKind::Nvml,
             gpu_temp: snap.gpu_temp_celsius.is_some() || snap.gpu_backend == GpuBackendKind::Nvml,
             gpu_vram: (snap.vram_used_bytes.is_some() && snap.vram_total_bytes.is_some())
@@ -134,8 +142,9 @@ impl SensorAvailability {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MonitorSnapshot {
     pub cpu_load_percent: Option<f32>,
-    /// Reserved for Step 2 Shared Memory bridges (HWiNFO / RTSS / Afterburner).
-    pub cpu_temp_celsius: Option<f32>,
+    /// CPU temperature (°C) read from Shared Memory bridges (HWiNFO64 / Afterburner / RTSS).
+    pub cpu_temp_c: Option<f32>,
+    pub temp_bridge: TempBridgeStatus,
 
     pub gpu_available: bool,
     pub gpu_backend: GpuBackendKind,
@@ -158,19 +167,24 @@ pub struct MonitorSnapshot {
 
     pub has_initial_sample: bool,
     pub history: MonitorHistory,
+    /// Populated strictly while `AuraBarMonitorFlyout` is open (`detailed_mode == true`).
+    pub detailed: Option<DetailedTelemetry>,
 }
 
 /// Read-only hardware sensor probe used ONLY by `--check-env` CLI diagnostics.
 /// Never call on the GUI UI thread.
-pub fn probe_sensors_report() -> (SensorAvailability, String) {
+pub fn probe_sensors_report(temp_source: MonitorTempSource) -> (SensorAvailability, String) {
     let mut cpu = cpu_ram::CpuSampler::new();
     let _ = cpu.sample();
     let ram = cpu_ram::read_ram_sample();
     let gpu = gpu::GpuMonitor::init();
     let gpu_sample = gpu.sample();
     let net_info = net::read_total_octets();
+    let bridges = probe_all_bridges_for_diagnostics(temp_source);
 
     let mut snap = MonitorSnapshot::default();
+    snap.cpu_temp_c = bridges.effective.cpu_temp_c;
+    snap.temp_bridge = bridges.effective.status;
     snap.gpu_backend = gpu_sample.backend;
     snap.gpu_available = gpu_sample.backend != GpuBackendKind::None;
     snap.gpu_name = gpu_sample.name.clone();
@@ -263,6 +277,32 @@ pub fn probe_sensors_report() -> (SensorAvailability, String) {
             out.push_str("    Net         : unavailable\n");
         }
     }
+
+    let fmt_bridge = |b: temp_bridge::SingleBridgeProbe| -> String {
+        if !b.alive {
+            "not running".to_string()
+        } else if let Some(t) = b.cpu_temp_c {
+            format!("OK ({t:.1}°C)")
+        } else {
+            "active (no CPU temp reading)".to_string()
+        }
+    };
+    out.push_str(&format!(
+        "    CPU Temp    : source={:?}, effective={:?} ({})\n",
+        bridges.configured,
+        bridges.effective.status,
+        bridges
+            .effective
+            .cpu_temp_c
+            .map(|t| format!("{t:.1}°C"))
+            .unwrap_or_else(|| "none".into())
+    ));
+    out.push_str(&format!(
+        "      HWiNFO64  : {}\n      Afterburner: {}\n      RTSS      : {}\n",
+        fmt_bridge(bridges.hwinfo),
+        fmt_bridge(bridges.afterburner),
+        fmt_bridge(bridges.rtss),
+    ));
 
     (avail, out)
 }

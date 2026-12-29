@@ -20,6 +20,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::watcher::ConfigWatcher;
 use crate::config::AuraConfig;
+use crate::monitor::flyout::{
+    active_monitor_flyout_hmonitor, close_monitor_flyout, is_monitor_flyout_open,
+    open_monitor_flyout, update_monitor_flyout, MonitorFlyoutGuard,
+};
 use crate::render::RenderContext;
 use crate::settings_ui::{
     close_settings_window, open_or_focus_settings_window, sync_external_config_to_settings_window,
@@ -31,8 +35,8 @@ use crate::taskbar::segment::drain_segment_events;
 use crate::taskbar::window_tracker::WindowTracker;
 use crate::taskbar::{
     config_affects_target_work_area, show_fluent_popup_menu, show_overflow_grid_popup,
-    MenuCommandOutcome, OverflowGridAction, PendingPopup, TaskbarManager, TIMER_CLOCK,
-    TIMER_KEYBOARD_LAYOUT_POLL, TIMER_LAYOUT_SWITCH_VERIFY, TIMER_OCCLUSION_DEBOUNCE,
+    MenuCommandOutcome, MonitorFlyoutRequest, OverflowGridAction, PendingPopup, TaskbarManager,
+    TIMER_CLOCK, TIMER_KEYBOARD_LAYOUT_POLL, TIMER_LAYOUT_SWITCH_VERIFY, TIMER_OCCLUSION_DEBOUNCE,
     TIMER_OVERFLOW_DONOR_CLEANUP, TIMER_OVERFLOW_MENU_GUARD, TIMER_OVERFLOW_RMB_STAGE,
     TIMER_OVERFLOW_VERIFY, TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_PINNED_MENU_WATCHDOG,
     TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_HOST_REBROADCAST, TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN,
@@ -51,10 +55,12 @@ use crate::win32::failsafe::{
 };
 use crate::win32::window_util::launch_command;
 use crate::win32::{
+    MONITOR_FLYOUT_ACTION_RESMON, MONITOR_FLYOUT_ACTION_SETTINGS, MONITOR_FLYOUT_ACTION_TASKMGR,
     WM_APP_CONFIG_RELOADED, WM_APP_DPI_CHANGED, WM_APP_EMERGENCY_EXIT,
-    WM_APP_LAUNCHER_VISIBILITY, WM_APP_MONITOR_UPDATED, WM_APP_OPEN_SETTINGS,
-    WM_APP_PINNED_MENU_EVENT, WM_APP_SEGMENT_EVENT, WM_APP_SETTINGS_APPLIED, WM_APP_TRAY_EVENT,
-    WM_APP_TRAY_HOST_INIT, WM_APP_TRIGGER_EVENT, WM_APP_WIN_EVENT, WM_APP_WORK_AREA_VERIFY,
+    WM_APP_LAUNCHER_VISIBILITY, WM_APP_MONITOR_FLYOUT_ACTION, WM_APP_MONITOR_FLYOUT_CLOSED,
+    WM_APP_MONITOR_UPDATED, WM_APP_OPEN_SETTINGS, WM_APP_PINNED_MENU_EVENT, WM_APP_SEGMENT_EVENT,
+    WM_APP_SETTINGS_APPLIED, WM_APP_TRAY_EVENT, WM_APP_TRAY_HOST_INIT, WM_APP_TRIGGER_EVENT,
+    WM_APP_WIN_EVENT, WM_APP_WORK_AREA_VERIFY,
 };
 
 const COORDINATOR_CLASS_NAME: PCWSTR = w!("AuraBarCoordinatorWindow");
@@ -158,6 +164,7 @@ pub struct AppCoordinator {
     hwnd: HWND,
     watcher: Option<ConfigWatcher>,
     settings_ui: SettingsUi,
+    monitor_flyout: MonitorFlyoutGuard,
 }
 
 impl AppCoordinator {
@@ -257,6 +264,7 @@ impl AppCoordinator {
             hwnd,
             watcher,
             settings_ui: SettingsUi::new(),
+            monitor_flyout: MonitorFlyoutGuard::new(),
         })
     }
 
@@ -274,7 +282,8 @@ impl AppCoordinator {
 
 impl Drop for AppCoordinator {
     fn drop(&mut self) {
-        // Close settings window first so its HWND and D2D resources unload cleanly before exit.
+        // Close auxiliary flyout and settings windows first so their HWNDs and D2D resources unload cleanly before exit.
+        self.monitor_flyout.close("AppCoordinator::drop");
         self.settings_ui.close();
         // Stop watcher thread first so it never posts to a destroyed HWND.
         self.watcher.take();
@@ -370,6 +379,56 @@ fn rebuild_for_display_or_power(hwnd: HWND, state: &mut CoordinatorState, rehide
                 None,
             );
         }
+    }
+}
+
+unsafe fn toggle_monitor_flyout_outside_borrow(
+    cell: &RefCell<CoordinatorState>,
+    hmon: isize,
+) {
+    if active_monitor_flyout_hmonitor() == Some(hmon) {
+        close_monitor_flyout("toggle_close");
+        return;
+    }
+    let open_params = cell
+        .try_borrow_mut()
+        .ok()
+        .and_then(|mut state| state.taskbar_manager.prepare_open_monitor_flyout(hmon));
+    if let Some(params) = open_params {
+        if !open_monitor_flyout(params) {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.taskbar_manager.on_monitor_flyout_closed(hmon);
+            }
+        }
+    }
+}
+
+unsafe fn process_pending_monitor_flyout_request(cell: &RefCell<CoordinatorState>) {
+    let req = cell
+        .try_borrow_mut()
+        .ok()
+        .and_then(|mut state| state.taskbar_manager.take_pending_flyout_request());
+    match req {
+        Some(MonitorFlyoutRequest::Close(reason)) => {
+            close_monitor_flyout(reason);
+        }
+        Some(MonitorFlyoutRequest::Toggle(hmon)) => {
+            toggle_monitor_flyout_outside_borrow(cell, hmon);
+        }
+        None => {}
+    }
+}
+
+unsafe fn sync_open_monitor_flyout(cell: &RefCell<CoordinatorState>) {
+    if !is_monitor_flyout_open() {
+        return;
+    }
+    let payload = cell
+        .try_borrow()
+        .ok()
+        .map(|state| state.taskbar_manager.monitor_snapshot_and_config());
+    if let Some((snap, appearance, monitor_cfg)) = payload {
+        update_monitor_flyout(&snap, &appearance, &monitor_cfg);
     }
 }
 
@@ -475,6 +534,8 @@ unsafe fn present_popup_outside_borrow(
     let mut should_exit = false;
     let mut open_settings_hmon: Option<isize> = None;
     let mut launch_task_mgr = false;
+    let mut launch_resmon = false;
+    let mut toggle_flyout_hmon: Option<isize> = None;
     let mut disable_left_cfg: Option<(AuraConfig, PathBuf)> = None;
     if let Ok(mut state) = cell.try_borrow_mut() {
         state.popup_menu_open = false;
@@ -502,6 +563,12 @@ unsafe fn present_popup_outside_borrow(
                 MenuCommandOutcome::LaunchTaskManager => {
                     launch_task_mgr = true;
                 }
+                MenuCommandOutcome::LaunchResourceMonitor => {
+                    launch_resmon = true;
+                }
+                MenuCommandOutcome::ToggleMonitorFlyout => {
+                    toggle_flyout_hmon = Some(hmon);
+                }
                 MenuCommandOutcome::DisableLeftSegment => {
                     let mut next_cfg = st.taskbar_manager.config().clone();
                     next_cfg.taskbar.enable_left_segment = false;
@@ -520,10 +587,16 @@ unsafe fn present_popup_outside_borrow(
             state.taskbar_manager.mark_language_menu_closed(hmon);
         }
     }
-    // Execute external process launch, config save, and Settings UI sync strictly OUTSIDE
-    // any RefCell::borrow_mut().
+    // Execute external process launch, config save, flyout toggle, and Settings UI sync strictly
+    // OUTSIDE any RefCell::borrow_mut().
     if launch_task_mgr {
         launch_command("taskmgr.exe");
+    }
+    if launch_resmon {
+        launch_command("resmon.exe");
+    }
+    if let Some(fhmon) = toggle_flyout_hmon {
+        toggle_monitor_flyout_outside_borrow(cell, fhmon);
     }
     if let Some((next_cfg, path)) = disable_left_cfg {
         let mut saved_now = false;
@@ -551,6 +624,7 @@ unsafe fn present_popup_outside_borrow(
             st.taskbar_manager.evaluate_occlusions();
             st.last_sync_occlusion_eval = Some(Instant::now());
         }
+        process_pending_monitor_flyout_request(cell);
     }
     // Defer opening the settings window to the next message-loop tick strictly AFTER
     // AuraBarPopupMenuWindow has finished tearing down and outside any RefCell borrow.
@@ -629,6 +703,7 @@ unsafe extern "system" fn coordinator_wnd_proc(
     match msg {
         WM_HOTKEY if wparam.0 as i32 == EMERGENCY_HOTKEY_ID => {
             warn!("Emergency hotkey Ctrl+Alt+Shift+Backspace pressed — restoring native taskbar and exiting");
+            close_monitor_flyout("WM_HOTKEY emergency exit");
             close_settings_window("WM_HOTKEY emergency exit");
             restore_native_taskbar_emergency();
             PostQuitMessage(0);
@@ -636,6 +711,7 @@ unsafe extern "system" fn coordinator_wnd_proc(
         }
         WM_APP_EMERGENCY_EXIT => {
             warn!("Emergency exit requested — restoring native taskbar and exiting");
+            close_monitor_flyout("WM_APP_EMERGENCY_EXIT");
             close_settings_window("WM_APP_EMERGENCY_EXIT");
             restore_native_taskbar_emergency();
             PostQuitMessage(0);
@@ -649,6 +725,7 @@ unsafe extern "system" fn coordinator_wnd_proc(
         WM_ENDSESSION => {
             if wparam.0 != 0 {
                 info!("WM_ENDSESSION received — restoring native taskbar and exiting");
+                close_monitor_flyout("WM_ENDSESSION");
                 close_settings_window("WM_ENDSESSION");
                 restore_native_taskbar_emergency();
                 PostQuitMessage(0);
@@ -661,6 +738,7 @@ unsafe extern "system" fn coordinator_wnd_proc(
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     rebuild_for_display_or_power(hwnd, &mut state, true);
                 }
+                process_pending_monitor_flyout_request(cell);
             }
             LRESULT(0)
         }
@@ -698,6 +776,7 @@ unsafe extern "system" fn coordinator_wnd_proc(
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     rebuild_for_display_or_power(hwnd, &mut state, false);
                 }
+                process_pending_monitor_flyout_request(cell);
             }
             LRESULT(0)
         }
@@ -709,6 +788,7 @@ unsafe extern "system" fn coordinator_wnd_proc(
                     if let Ok(mut state) = cell.try_borrow_mut() {
                         rebuild_for_display_or_power(hwnd, &mut state, true);
                     }
+                    process_pending_monitor_flyout_request(cell);
                 }
             }
             LRESULT(1)
@@ -755,6 +835,10 @@ unsafe extern "system" fn coordinator_wnd_proc(
             }
             if let Some(cfg) = external_cfg_for_ui {
                 sync_external_config_to_settings_window(&cfg);
+            }
+            if let Some(cell) = ptr.as_ref() {
+                process_pending_monitor_flyout_request(cell);
+                sync_open_monitor_flyout(cell);
             }
             LRESULT(0)
         }
@@ -843,6 +927,8 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         st.taskbar_manager.evaluate_occlusions();
                         st.last_sync_occlusion_eval = Some(Instant::now());
                     }
+                    process_pending_monitor_flyout_request(cell);
+                    sync_open_monitor_flyout(cell);
                 }
             }
             LRESULT(0)
@@ -900,6 +986,34 @@ unsafe extern "system" fn coordinator_wnd_proc(
                     st.taskbar_manager
                         .handle_monitor_updated(st.window_tracker.windows());
                 }
+                sync_open_monitor_flyout(cell);
+            }
+            LRESULT(0)
+        }
+        WM_APP_MONITOR_FLYOUT_CLOSED => {
+            let closed_hmon = wparam.0 as isize;
+            if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.taskbar_manager.on_monitor_flyout_closed(closed_hmon);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_MONITOR_FLYOUT_ACTION => {
+            let action = wparam.0;
+            let hmon = lparam.0;
+            match action {
+                MONITOR_FLYOUT_ACTION_TASKMGR => launch_command("taskmgr.exe"),
+                MONITOR_FLYOUT_ACTION_RESMON => launch_command("resmon.exe"),
+                MONITOR_FLYOUT_ACTION_SETTINGS => {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_APP_OPEN_SETTINGS,
+                        WPARAM(hmon as usize),
+                        LPARAM(0),
+                    );
+                }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -1116,6 +1230,7 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         state.taskbar_manager.on_foreground_changed();
                     }
                 }
+                process_pending_monitor_flyout_request(cell);
             }
             LRESULT(0)
         }
@@ -1160,6 +1275,7 @@ unsafe extern "system" fn coordinator_wnd_proc(
                         }
                     };
 
+                    process_pending_monitor_flyout_request(cell);
                     if let Some(popup) = pending_popup {
                         if present_popup_outside_borrow(hwnd, cell, popup) {
                             break;
@@ -1299,10 +1415,12 @@ unsafe extern "system" fn coordinator_wnd_proc(
                 if let Some(popup) = pending_popup {
                     let _ = present_popup_outside_borrow(hwnd, cell, popup);
                 }
+                process_pending_monitor_flyout_request(cell);
             }
             LRESULT(0)
         }
         WM_CLOSE => {
+            close_monitor_flyout("coordinator WM_CLOSE");
             close_settings_window("coordinator WM_CLOSE");
             unregister_emergency_hotkey(hwnd);
             clear_coordinator_hwnd();
@@ -1310,6 +1428,7 @@ unsafe extern "system" fn coordinator_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            close_monitor_flyout("coordinator WM_DESTROY");
             close_settings_window("coordinator WM_DESTROY");
             unregister_emergency_hotkey(hwnd);
             clear_coordinator_hwnd();

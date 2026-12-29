@@ -274,7 +274,7 @@ fn run_check_env(custom_config: Option<PathBuf>) -> Result<(), Box<dyn std::erro
     println!("  Direct2D      : ID2D1Factory OK");
     println!("  DirectWrite   : IDWriteFactory OK");
     println!("  WIC           : IWICImagingFactory OK");
-    let (sensor_avail, monitor_report) = probe_sensors_report();
+    let (sensor_avail, monitor_report) = probe_sensors_report(config.monitor.temp_source);
     print!("{monitor_report}");
     println!("  Monitors      : {}", monitors.len());
 

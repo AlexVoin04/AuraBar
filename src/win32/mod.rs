@@ -105,6 +105,17 @@ pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 13;
 /// Posted by background `MonitorSampler` when visible left-segment metrics or sensor availability changed.
 pub const WM_APP_MONITOR_UPDATED: u32 = WM_APP + 14;
 
+/// Posted by `AuraBarMonitorFlyout` when the card closes (`wparam = hmonitor_raw`).
+pub const WM_APP_MONITOR_FLYOUT_CLOSED: u32 = WM_APP + 15;
+
+/// Posted by `AuraBarMonitorFlyout` when a header action button is clicked
+/// (`wparam = MONITOR_FLYOUT_ACTION_*`, `lparam = hmonitor_raw`).
+pub const WM_APP_MONITOR_FLYOUT_ACTION: u32 = WM_APP + 16;
+
+pub const MONITOR_FLYOUT_ACTION_TASKMGR: usize = 1;
+pub const MONITOR_FLYOUT_ACTION_RESMON: usize = 2;
+pub const MONITOR_FLYOUT_ACTION_SETTINGS: usize = 3;
+
 /// `WM_APP_TRAY_EVENT` payload: default endpoint volume level or mute state changed.
 pub const TRAY_EVENT_VOLUME_CHANGED: usize = 1;
 

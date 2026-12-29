@@ -531,12 +531,25 @@ fn default_monitor_metric_order() -> Vec<MonitorMetricGroup> {
     MonitorMetricGroup::ALL.to_vec()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorTempSource {
+    #[default]
+    Auto,
+    BuiltinOnly,
+    Hwinfo,
+    Afterburner,
+    Rtss,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MonitorConfig {
     pub show_on_secondary_monitors: bool,
     pub refresh_interval_ms: u32,
     pub layout_style: MonitorLayoutStyle,
+    #[serde(default)]
+    pub temp_source: MonitorTempSource,
     pub show_cpu_load: bool,
     pub show_cpu_temp: bool,
     pub show_gpu_load: bool,
@@ -557,6 +570,7 @@ impl Default for MonitorConfig {
             show_on_secondary_monitors: false,
             refresh_interval_ms: 1500,
             layout_style: MonitorLayoutStyle::Inline,
+            temp_source: MonitorTempSource::Auto,
             show_cpu_load: true,
             show_cpu_temp: false,
             show_gpu_load: true,
@@ -1158,5 +1172,35 @@ metric_order = []
         assert!(ser.contains("[monitor]"));
         let reparsed = AuraConfig::load_from_str(&ser).expect("reparse monitor config");
         assert_eq!(reparsed.monitor, clamped.monitor);
+    }
+
+    #[test]
+    fn monitor_temp_source_variants_roundtrip_and_legacy_compat() {
+        // Legacy [monitor] section without temp_source defaults cleanly to Auto.
+        let legacy = AuraConfig::load_from_str(
+            "[monitor]\nshow_cpu_temp = true\nlayout_style = \"inline\"\n",
+        )
+        .expect("parse legacy [monitor] without temp_source");
+        assert_eq!(legacy.monitor.temp_source, MonitorTempSource::Auto);
+        assert!(legacy.monitor.show_cpu_temp);
+
+        let cases = [
+            ("auto", MonitorTempSource::Auto),
+            ("builtin_only", MonitorTempSource::BuiltinOnly),
+            ("hwinfo", MonitorTempSource::Hwinfo),
+            ("afterburner", MonitorTempSource::Afterburner),
+            ("rtss", MonitorTempSource::Rtss),
+        ];
+
+        for (raw, expected) in cases {
+            let toml_in = format!("[monitor]\ntemp_source = \"{raw}\"\n");
+            let parsed = AuraConfig::load_from_str(&toml_in).expect("parse temp_source variant");
+            assert_eq!(parsed.monitor.temp_source, expected);
+
+            let ser = toml::to_string_pretty(&parsed).expect("serialize temp_source variant");
+            assert!(ser.contains(&format!("temp_source = \"{raw}\"")));
+            let reparsed = AuraConfig::load_from_str(&ser).expect("reparse temp_source variant");
+            assert_eq!(reparsed.monitor.temp_source, expected);
+        }
     }
 }

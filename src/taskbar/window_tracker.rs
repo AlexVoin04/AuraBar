@@ -47,6 +47,7 @@ const IGNORED_TASKBAR_CLASSES: &[&str] = &[
     "AuraBarCoordinatorWindow",
     "AuraBarEdgeTriggerWindow",
     "AuraBarPopupMenuWindow",
+    "AuraBarMonitorFlyout",
     "AuraBarTooltipWindow",
     "ControlCenterWindow",
     "TopLevelWindowForOverflowXamlIsland",

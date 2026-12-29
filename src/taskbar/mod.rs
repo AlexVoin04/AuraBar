@@ -13,9 +13,17 @@ pub use crate::tray::overflow_popup::{
 pub enum MenuCommandOutcome {
     None,
     LaunchTaskManager,
+    LaunchResourceMonitor,
+    ToggleMonitorFlyout,
     DisableLeftSegment,
     OpenSettings,
     Exit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorFlyoutRequest {
+    Toggle(isize),
+    Close(&'static str),
 }
 
 pub enum PendingPopup {
@@ -66,6 +74,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{AuraConfig, MonitorMetricGroup, OverflowStyle};
+use crate::monitor::flyout::{
+    active_monitor_flyout_hmonitor, is_monitor_flyout_open, OpenMonitorFlyoutParams,
+};
 use crate::monitor::items::{
     build_left_items, format_block_tooltip, MonitorItemLayout, MonitorVisualSnapshot,
 };
@@ -1585,6 +1596,10 @@ pub struct TaskbarManager {
     monitor_snapshot: MonitorSnapshot,
     monitor_availability: SensorAvailability,
     monitor_visual: MonitorVisualSnapshot,
+    monitor_flyout_locked_hmon: Option<isize>,
+    last_monitor_flyout_closed: Option<(isize, Instant)>,
+    monitor_flyout_was_open_on_press: bool,
+    pending_flyout_request: Option<MonitorFlyoutRequest>,
     last_fg_hwnd_raw: isize,
     active_overlay: ActiveShellOverlay,
     active_overlay_info: Option<ShellOverlayWindowInfo>,
@@ -1643,6 +1658,10 @@ impl TaskbarManager {
             monitor_snapshot,
             monitor_availability,
             monitor_visual,
+            monitor_flyout_locked_hmon: None,
+            last_monitor_flyout_closed: None,
+            monitor_flyout_was_open_on_press: false,
+            pending_flyout_request: None,
             last_fg_hwnd_raw: 0,
             active_overlay: ActiveShellOverlay::None,
             active_overlay_info: None,
@@ -2181,11 +2200,92 @@ impl TaskbarManager {
     }
 
     fn compute_should_pause_monitor_sampler(&self) -> bool {
+        if is_monitor_flyout_open() || self.monitor_flyout_locked_hmon.is_some() {
+            return false;
+        }
         let any_eligible_visible = self
             .monitors
             .iter()
             .any(MonitorTaskbar::is_left_segment_visible);
         should_pause_monitor_sampler(any_eligible_visible)
+    }
+
+    pub fn take_pending_flyout_request(&mut self) -> Option<MonitorFlyoutRequest> {
+        self.pending_flyout_request.take()
+    }
+
+    pub fn monitor_snapshot_and_config(
+        &self,
+    ) -> (
+        MonitorSnapshot,
+        crate::config::AppearanceConfig,
+        crate::config::MonitorConfig,
+    ) {
+        (
+            self.monitor_snapshot.clone(),
+            self.config.appearance.clone(),
+            self.config.monitor.clone(),
+        )
+    }
+
+    /// Prepares monitor lock, enables `detailed_mode` on `MonitorSampler`, and collects geometry
+    /// needed to lazily open `AuraBarMonitorFlyout` strictly outside any `RefCell` borrow.
+    pub fn prepare_open_monitor_flyout(
+        &mut self,
+        hmonitor_raw: isize,
+    ) -> Option<OpenMonitorFlyoutParams> {
+        let Some(tb) = self
+            .monitors
+            .iter()
+            .find(|m| m.monitor.hmonitor_raw == hmonitor_raw)
+        else {
+            return None;
+        };
+        if tb.fullscreen_active || !tb.is_left_segment_visible() {
+            return None;
+        }
+        let left_rect = tb.left.as_ref()?.rect();
+        let monitor_bounds = tb.monitor.bounds;
+        let dpi = tb.monitor.dpi_x;
+
+        if let Some(prev_hmon) = self.monitor_flyout_locked_hmon.replace(hmonitor_raw) {
+            if prev_hmon != hmonitor_raw {
+                self.set_monitor_lock(prev_hmon, false);
+            }
+        }
+        self.set_monitor_lock(hmonitor_raw, true);
+        if let Some(sampler) = &self.monitor_sampler {
+            sampler.set_detailed_mode(true);
+            sampler.set_paused(false);
+        }
+
+        Some(OpenMonitorFlyoutParams {
+            coordinator_hwnd: self.coordinator_hwnd,
+            hmonitor_raw,
+            monitor_bounds,
+            dpi,
+            anchor_left_x: left_rect.left,
+            bar_top_px: left_rect.top,
+            render_ctx: Rc::clone(&self.render_ctx),
+            appearance: self.config.appearance.clone(),
+            monitor_cfg: self.config.monitor.clone(),
+            snapshot: self.monitor_snapshot.clone(),
+        })
+    }
+
+    /// Releases flyout monitor lock and disables `detailed_mode` when `AuraBarMonitorFlyout` closes.
+    pub fn on_monitor_flyout_closed(&mut self, closed_hmon: isize) {
+        if is_monitor_flyout_open() {
+            return;
+        }
+        self.last_monitor_flyout_closed = Some((closed_hmon, Instant::now()));
+        let unlock_hmon = self.monitor_flyout_locked_hmon.take().unwrap_or(closed_hmon);
+        if let Some(sampler) = &self.monitor_sampler {
+            sampler.set_detailed_mode(false);
+        }
+        self.set_monitor_lock(unlock_hmon, false);
+        self.refresh_pointer_presence(unlock_hmon);
+        self.sync_monitor_sampler_pause();
     }
 
     fn sync_monitor_sampler_pause(&self) {
@@ -2280,7 +2380,7 @@ impl TaskbarManager {
         TooltipBlockContext {
             overflow_context_menu_active: self.overflow_context_menu_active || self.rmb_fsm.is_active(),
             pinned_menu_session_active: self.pinned_menu_session.is_some(),
-            popup_menu_open: is_popup_menu_open(),
+            popup_menu_open: is_popup_menu_open() || is_monitor_flyout_open(),
             overflow_grid_open: self.fallback_overflow_hmonitor.is_some() || is_overflow_grid_open(),
             left_button_down,
             right_button_down,
@@ -3009,6 +3109,10 @@ impl TaskbarManager {
         self.pending_layout_verify = None;
         self.last_language_menu_closed = None;
         self.language_menu_was_open_on_press = false;
+        self.monitor_flyout_was_open_on_press = false;
+        if is_monitor_flyout_open() || self.monitor_flyout_locked_hmon.is_some() {
+            self.pending_flyout_request = Some(MonitorFlyoutRequest::Close("display_change"));
+        }
         self.pending_supplemental_scan = None;
         self.rmb_fsm = RmbDispatchFsm::new();
         self.rmb_started_at = None;
@@ -4595,6 +4699,17 @@ impl TaskbarManager {
             self.on_monitor_entered_hidden(i);
         }
         self.sync_monitor_sampler_lifecycle();
+        if let Some(fh) = active_monitor_flyout_hmonitor().or(self.monitor_flyout_locked_hmon) {
+            let still_valid = should_run_monitor_sampler(&self.config)
+                && self
+                    .monitors
+                    .iter()
+                    .any(|m| m.monitor.hmonitor_raw == fh && m.left.is_some() && !m.fullscreen_active);
+            if !still_valid {
+                self.pending_flyout_request =
+                    Some(MonitorFlyoutRequest::Close("left_segment_disabled"));
+            }
+        }
         self.sync_active_overlay_highlights();
         self.sync_host_icon_rects();
         if work_area_inputs_changed {
@@ -4998,6 +5113,12 @@ impl TaskbarManager {
                         .is_some_and(|(tip_hmon, _)| tip_hmon == mon_hmon)
                     {
                         self.cancel_tooltip();
+                    }
+                    if active_monitor_flyout_hmonitor() == Some(mon_hmon)
+                        || self.monitor_flyout_locked_hmon == Some(mon_hmon)
+                    {
+                        self.pending_flyout_request =
+                            Some(MonitorFlyoutRequest::Close("fullscreen_active"));
                     }
                     self.monitors[mon_idx].enter_fullscreen(coord, fs_info);
                     any_entered_fullscreen = true;
@@ -5988,6 +6109,17 @@ impl TaskbarManager {
                 self.cancel_pending_overlay_switch();
                 let _ = self.tooltip_hover.on_mouse_button_down();
                 self.cancel_tooltip();
+                if kind == SegmentKind::Left {
+                    self.monitor_flyout_was_open_on_press = should_suppress_language_menu_open(
+                        active_monitor_flyout_hmonitor() == Some(hmonitor_raw),
+                        self.last_monitor_flyout_closed,
+                        hmonitor_raw,
+                        Instant::now(),
+                        Duration::from_millis(OVERLAY_LIGHT_DISMISS_GRACE_MS),
+                    );
+                } else {
+                    self.monitor_flyout_was_open_on_press = false;
+                }
                 let Some(item_index) = item_index else {
                     self.overflow_was_open_on_press = false;
                     self.overlay_on_press = None;
@@ -6087,12 +6219,16 @@ impl TaskbarManager {
                 if kind == SegmentKind::Left {
                     self.clear_pending_overlay_target();
                     self.overlay_on_press = None;
-                    debug!(
-                        hmonitor = hmonitor_raw,
-                        item_index,
-                        "Left segment click reserved for Step 2 AuraBarMonitorFlyout"
-                    );
+                    let suppress = std::mem::take(&mut self.monitor_flyout_was_open_on_press);
+                    self.pending_flyout_request = Some(if suppress {
+                        MonitorFlyoutRequest::Close("left_segment_toggle")
+                    } else {
+                        MonitorFlyoutRequest::Toggle(hmonitor_raw)
+                    });
                     return None;
+                }
+                if is_monitor_flyout_open() {
+                    self.pending_flyout_request = Some(MonitorFlyoutRequest::Close("other_click"));
                 }
 
                 if kind == SegmentKind::Right {
@@ -6493,6 +6629,9 @@ impl TaskbarManager {
                         .unwrap_or(tb.base_layout.center),
                 };
 
+                if is_monitor_flyout_open() {
+                    self.pending_flyout_request = Some(MonitorFlyoutRequest::Close("right_click"));
+                }
                 if kind == SegmentKind::Left {
                     self.end_pinned_context_menu_session();
                     let tb = self
@@ -6510,7 +6649,7 @@ impl TaskbarManager {
                         }
                         _ => (screen_x, seg_rect.top),
                     };
-                    let mut rows = Vec::with_capacity(4);
+                    let mut rows = Vec::with_capacity(7);
                     push_left_monitor_menu_rows(&mut rows);
                     return Some(PendingPopup::Menu(PendingPopupMenu {
                         hmonitor_raw,
@@ -6907,6 +7046,8 @@ impl TaskbarManager {
                 MenuCommandOutcome::None
             }
             PopupMenuCommand::LaunchTaskManager => MenuCommandOutcome::LaunchTaskManager,
+            PopupMenuCommand::LaunchResourceMonitor => MenuCommandOutcome::LaunchResourceMonitor,
+            PopupMenuCommand::ToggleMonitorFlyout => MenuCommandOutcome::ToggleMonitorFlyout,
             PopupMenuCommand::DisableLeftSegment => MenuCommandOutcome::DisableLeftSegment,
             PopupMenuCommand::TogglePin(target) => {
                 self.toggle_pin_app(config_path, &target, windows);

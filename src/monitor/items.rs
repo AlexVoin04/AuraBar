@@ -131,7 +131,7 @@ pub fn format_block_tooltip(group: MonitorMetricGroup, snap: &MonitorSnapshot) -
     match group {
         MonitorMetricGroup::Cpu => {
             let mut lines = vec![format!("ЦП: {}", format_percent(snap.cpu_load_percent))];
-            if let Some(temp) = snap.cpu_temp_celsius.filter(|v| v.is_finite()) {
+            if let Some(temp) = snap.cpu_temp_c.filter(|v| v.is_finite()) {
                 lines.push(format!("Температура: {:.0}°C", temp.round()));
             }
             lines.join("\n")
@@ -321,7 +321,6 @@ impl GroupFlags {
     fn from_config_and_avail(cfg: &MonitorConfig, avail: SensorAvailability) -> Self {
         Self {
             cpu_load: cfg.show_cpu_load,
-            // Step 1: safely hide CPU temperature while no bridge sensor is present.
             cpu_temp: cfg.show_cpu_temp && avail.cpu_temp,
             gpu_load: cfg.show_gpu_load && avail.gpu_load,
             gpu_temp: cfg.show_gpu_temp && avail.gpu_temp,
@@ -391,9 +390,9 @@ fn build_inline_slots_for_group(
                         trailing_align: false,
                     });
                 }
-                let alert = classify_temp_alert(snap.cpu_temp_celsius, warn_temp);
+                let alert = classify_temp_alert(snap.cpu_temp_c, warn_temp);
                 slots.push(MonitorSlot {
-                    text: format_temp(snap.cpu_temp_celsius),
+                    text: format_temp(snap.cpu_temp_c),
                     tone: SpanTone::Value(alert),
                     width_dip: scaled(24.0, m),
                     trailing_align: true,
@@ -570,11 +569,11 @@ impl MonitorVisualSnapshot {
                 match group {
                     MonitorMetricGroup::Cpu => {
                         let load_alert = classify_load_alert(snap.cpu_load_percent, cfg.warn_load_percent);
-                        let temp_alert = classify_temp_alert(snap.cpu_temp_celsius, cfg.warn_temp_celsius);
+                        let temp_alert = classify_temp_alert(snap.cpu_temp_c, cfg.warn_temp_celsius);
                         let top = if flags.cpu_load {
                             format!("CPU {}", format_percent(snap.cpu_load_percent))
                         } else {
-                            format!("CPU {}", format_temp(snap.cpu_temp_celsius))
+                            format!("CPU {}", format_temp(snap.cpu_temp_c))
                         };
                         let top_tone = if flags.cpu_load {
                             SpanTone::Value(load_alert)
@@ -582,7 +581,7 @@ impl MonitorVisualSnapshot {
                             SpanTone::Value(temp_alert)
                         };
                         let (bottom, bottom_tone) = if flags.cpu_load && flags.cpu_temp {
-                            (format_temp(snap.cpu_temp_celsius), SpanTone::Value(temp_alert))
+                            (format_temp(snap.cpu_temp_c), SpanTone::Value(temp_alert))
                         } else {
                             ("ЦП".to_string(), SpanTone::Label)
                         };
@@ -789,7 +788,8 @@ mod tests {
     fn sample_snap() -> MonitorSnapshot {
         MonitorSnapshot {
             cpu_load_percent: Some(24.0),
-            cpu_temp_celsius: None,
+            cpu_temp_c: None,
+            temp_bridge: crate::monitor::temp_bridge::TempBridgeStatus::None,
             gpu_available: true,
             gpu_backend: GpuBackendKind::Nvml,
             gpu_name: Some("NVIDIA GeForce RTX 4080".to_string()),
@@ -808,6 +808,7 @@ mod tests {
             net_tx_bytes_per_sec: Some(314_572), // ~307 KiB/s
             has_initial_sample: true,
             history: Default::default(),
+            detailed: None,
         }
     }
 
@@ -946,5 +947,59 @@ mod tests {
             ..avail
         };
         assert!(build_left_items(&monitor_cfg, &taskbar_cfg, true, no_cpu_temp).is_none());
+    }
+
+    #[test]
+    fn cpu_temp_anti_jitter_formats_inline_twoline_and_escalates_alerts() {
+        let mut taskbar_cfg = TaskbarConfig::default();
+        taskbar_cfg.enable_left_segment = true;
+        let mut cfg = MonitorConfig::default();
+        cfg.show_cpu_temp = true;
+        cfg.warn_temp_celsius = 80;
+
+        let mut snap = sample_snap();
+        snap.cpu_temp_c = None;
+        let vis_none = MonitorVisualSnapshot::from_snapshot(&snap, &cfg);
+        assert!(!vis_none.availability.cpu_temp);
+        assert_eq!(vis_none.blocks[0].inline_display_text(), "CPU 24%");
+        let plan_none =
+            build_left_items(&cfg, &taskbar_cfg, true, vis_none.availability).expect("plan none");
+
+        // Sensor appears at 54°C -> widens once, renders inline + two-line value cleanly.
+        snap.cpu_temp_c = Some(54.0);
+        let vis_54 = MonitorVisualSnapshot::from_snapshot(&snap, &cfg);
+        assert!(vis_54.availability.cpu_temp);
+        assert_eq!(vis_54.blocks[0].inline_display_text(), "CPU 24% · 54°");
+        assert_eq!(vis_54.blocks[0].two_line_bottom, "54°");
+        assert_eq!(
+            vis_54.blocks[0].two_line_bottom_tone,
+            SpanTone::Value(AlertLevel::Normal)
+        );
+        let plan_54 =
+            build_left_items(&cfg, &taskbar_cfg, true, vis_54.availability).expect("plan 54");
+        assert!(plan_54.desired_left_dip > plan_none.desired_left_dip);
+
+        // Temperature transitions across warning (82°C) and critical (99°C) with zero width churn.
+        snap.cpu_temp_c = Some(82.0);
+        let vis_82 = MonitorVisualSnapshot::from_snapshot(&snap, &cfg);
+        assert_eq!(vis_82.blocks[0].inline_display_text(), "CPU 24% · 82°");
+        assert_eq!(
+            vis_82.blocks[0].two_line_bottom_tone,
+            SpanTone::Value(AlertLevel::Warning)
+        );
+        let plan_82 =
+            build_left_items(&cfg, &taskbar_cfg, true, vis_82.availability).expect("plan 82");
+        assert_eq!(plan_54.desired_left_dip, plan_82.desired_left_dip);
+
+        snap.cpu_temp_c = Some(99.0);
+        let vis_99 = MonitorVisualSnapshot::from_snapshot(&snap, &cfg);
+        assert_eq!(vis_99.blocks[0].inline_display_text(), "CPU 24% · 99°");
+        assert_eq!(
+            vis_99.blocks[0].two_line_bottom_tone,
+            SpanTone::Value(AlertLevel::Critical)
+        );
+        let plan_99 =
+            build_left_items(&cfg, &taskbar_cfg, true, vis_99.availability).expect("plan 99");
+        assert_eq!(plan_54.desired_left_dip, plan_99.desired_left_dip);
     }
 }
