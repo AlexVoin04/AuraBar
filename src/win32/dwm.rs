@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use tracing::{debug, warn};
 use windows::core::{s, w, BOOL};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
     DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -13,13 +13,85 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::SetWindowRgn;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+    REG_VALUE_TYPE,
+};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED,
 };
 
-use crate::config::{AppearanceConfig, BackdropMode, ColorRgba};
+use crate::config::{AppearanceConfig, BackdropMode, ColorRgba, ResolvedThemePalette};
+
+struct OwnedRegKey(HKEY);
+
+impl Drop for OwnedRegKey {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+/// Pure resolver mapping Windows Personalize registry DWORD values
+/// (`SystemUsesLightTheme` with fallback to `AppsUseLightTheme`) into `is_dark`.
+pub fn resolve_system_is_dark_from_reg_values(
+    system_uses_light: Option<u32>,
+    apps_use_light: Option<u32>,
+) -> bool {
+    match system_uses_light.or(apps_use_light) {
+        Some(v) => v == 0,
+        None => true,
+    }
+}
+
+fn reg_read_dword(key: HKEY, name: windows::core::PCWSTR) -> Option<u32> {
+    let mut val_type = REG_VALUE_TYPE(0);
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let err = unsafe {
+        RegQueryValueExW(
+            key,
+            name,
+            None,
+            Some(&mut val_type),
+            Some((&mut value as *mut u32).cast::<u8>()),
+            Some(&mut size),
+        )
+    };
+    if err == ERROR_SUCCESS && val_type == REG_DWORD && size == size_of::<u32>() as u32 {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// Reads the current Windows 11 system theme from
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`
+/// (`SystemUsesLightTheme`, falling back to `AppsUseLightTheme`, defaulting to dark).
+pub fn query_windows_system_is_dark() -> bool {
+    let mut raw_key = HKEY::default();
+    let err = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            None,
+            KEY_READ,
+            &mut raw_key,
+        )
+    };
+    if err != ERROR_SUCCESS || raw_key.is_invalid() {
+        return true;
+    }
+    let key = OwnedRegKey(raw_key);
+    let system_uses_light = reg_read_dword(key.0, w!("SystemUsesLightTheme"));
+    let apps_use_light = reg_read_dword(key.0, w!("AppsUseLightTheme"));
+    resolve_system_is_dark_from_reg_values(system_uses_light, apps_use_light)
+}
 
 const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 const WCA_ACCENT_POLICY: i32 = 19;
@@ -57,7 +129,10 @@ pub struct SegmentShapeKey {
 }
 
 impl SegmentShapeKey {
-    pub fn from_appearance(appearance: &AppearanceConfig) -> Self {
+    pub fn from_appearance_and_palette(
+        appearance: &AppearanceConfig,
+        palette: &ResolvedThemePalette,
+    ) -> Self {
         let (clip_mode, _) = match appearance.backdrop {
             BackdropMode::Solid => (CornerClipMode::LayeredSolid, 0.0),
             BackdropMode::DwmAcrylic | BackdropMode::Mica | BackdropMode::SwcaAcrylic => {
@@ -67,8 +142,8 @@ impl SegmentShapeKey {
         Self {
             clip_mode,
             backdrop_kind: appearance.backdrop,
-            bg_color: resolve_segment_tint(appearance),
-            dark_mode: appearance.dark_mode,
+            bg_color: palette.background,
+            dark_mode: palette.is_dark,
         }
     }
 
@@ -153,18 +228,6 @@ pub fn should_toggle_layered_ex_style(
     }
 }
 
-/// Resolves the segment's tint color with `tint_opacity` applied, falling back to dark graphite.
-pub fn resolve_segment_tint(appearance: &AppearanceConfig) -> ColorRgba {
-    ColorRgba::parse_hex(&appearance.tint_color, Some(appearance.tint_opacity)).unwrap_or(
-        ColorRgba {
-            r: 0x1C,
-            g: 0x1C,
-            b: 0x22,
-            a: (appearance.tint_opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
-        },
-    )
-}
-
 fn dwm_corner_for_mode(mode: CornerClipMode) -> DWM_WINDOW_CORNER_PREFERENCE {
     match mode {
         CornerClipMode::NativeSquare | CornerClipMode::LayeredSolid => DWMWCP_DONOTROUND,
@@ -242,10 +305,14 @@ fn set_window_layered_style(hwnd: HWND, enabled: bool) {
     }
 }
 
-/// Applies Win11 rounded corners, dark mode, optional border color, and configured backdrop
+/// Applies Win11 rounded corners, dark/light mode, optional border color, and configured backdrop
 /// for auxiliary popup windows (context menus, overflow grid, tooltips).
-pub fn apply_segment_backdrop(hwnd: HWND, appearance: &AppearanceConfig) {
-    let dark = BOOL::from(appearance.dark_mode);
+pub fn apply_segment_backdrop(
+    hwnd: HWND,
+    appearance: &AppearanceConfig,
+    palette: &ResolvedThemePalette,
+) {
+    let dark = BOOL::from(palette.is_dark);
     let _ = unsafe {
         DwmSetWindowAttribute(
             hwnd,
@@ -268,9 +335,7 @@ pub fn apply_segment_backdrop(hwnd: HWND, appearance: &AppearanceConfig) {
     }
 
     let border_color = if appearance.show_border {
-        ColorRgba::parse_hex(&appearance.border_color, None)
-            .map(|c| c.to_colorref())
-            .unwrap_or(0x0044_3A3A)
+        palette.popup_border.to_colorref()
     } else {
         DWMWA_COLOR_NONE
     };
@@ -283,7 +348,7 @@ pub fn apply_segment_backdrop(hwnd: HWND, appearance: &AppearanceConfig) {
         )
     };
 
-    let tint = resolve_segment_tint(appearance);
+    let tint = palette.background;
 
     let full_glass = MARGINS {
         cxLeftWidth: -1,
@@ -390,6 +455,27 @@ pub fn apply_segment_shape_and_backdrop(
     next: SegmentShapeKey,
 ) {
     if prev == Some(next) {
+        return;
+    }
+
+    // Avoid redundant DWM attribute churn during Solid color/opacity drags when theme polarity is unchanged.
+    if next.is_layered()
+        && prev.is_some_and(|p| p.is_layered() && p.dark_mode == next.dark_mode)
+    {
+        return;
+    }
+
+    // For native DwmAcrylic / Mica, Direct2D paints the tint color and opacity, so only update DWM
+    // when clip mode, backdrop kind, layered state, or dark/light polarity actually changes.
+    if !next.is_layered()
+        && prev.is_some_and(|p| {
+            !p.is_layered()
+                && p.clip_mode == next.clip_mode
+                && p.backdrop_kind == next.backdrop_kind
+                && matches!(next.backdrop_kind, BackdropMode::DwmAcrylic | BackdropMode::Mica)
+                && p.dark_mode == next.dark_mode
+        })
+    {
         return;
     }
 
@@ -566,6 +652,22 @@ pub fn apply_segment_shape_and_backdrop(
             let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &no_glass) };
         }
     }
+
+    // Force DWM to immediately flip blur luminosity between Light and Dark on visible segments.
+    // Strictly omit SWP_SHOWWINDOW and skip completely when hidden or fullscreen-suppressed.
+    if redraw_region && prev.is_some_and(|p| p.dark_mode != next.dark_mode) {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -661,8 +763,14 @@ mod tests {
         dwm_ap.backdrop = BackdropMode::DwmAcrylic;
         dwm_ap.corner_radius_dip = 20.0;
 
-        let k_solid = SegmentShapeKey::from_appearance(&solid_ap);
-        let k_dwm = SegmentShapeKey::from_appearance(&dwm_ap);
+        let k_solid = SegmentShapeKey::from_appearance_and_palette(
+            &solid_ap,
+            &solid_ap.resolve_theme_with_system(true),
+        );
+        let k_dwm = SegmentShapeKey::from_appearance_and_palette(
+            &dwm_ap,
+            &dwm_ap.resolve_theme_with_system(true),
+        );
 
         assert_eq!(k_solid.clip_mode, CornerClipMode::LayeredSolid);
         assert!(k_solid.is_layered());
@@ -686,9 +794,27 @@ mod tests {
         // Staying in LayeredSolid (e.g. radius 20 -> 12) does not toggle WS_EX_LAYERED.
         let mut solid_12 = solid_ap.clone();
         solid_12.corner_radius_dip = 12.0;
-        let k_solid_12 = SegmentShapeKey::from_appearance(&solid_12);
+        let k_solid_12 = SegmentShapeKey::from_appearance_and_palette(
+            &solid_12,
+            &solid_12.resolve_theme_with_system(true),
+        );
         assert_eq!(k_solid, k_solid_12);
         assert_eq!(should_toggle_layered_ex_style(Some(k_solid), k_solid_12), None);
+
+        // Switching Dark -> Light updates both dark_mode and bg_color on SegmentShapeKey.
+        let mut light_dwm = dwm_ap.clone();
+        light_dwm.theme_mode = crate::config::ThemeMode::Light;
+        let k_light_dwm = SegmentShapeKey::from_appearance_and_palette(
+            &light_dwm,
+            &light_dwm.resolve_theme_with_system(true),
+        );
+        assert!(k_dwm.dark_mode);
+        assert!(!k_light_dwm.dark_mode);
+        assert_ne!(k_dwm.bg_color, k_light_dwm.bg_color);
+        assert_eq!(
+            should_toggle_layered_ex_style(Some(k_dwm), k_light_dwm),
+            None
+        );
 
         // Pure ex-style bit manipulation touches ONLY WS_EX_LAYERED.
         let base = 0x0800_0088_isize; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
@@ -696,5 +822,14 @@ mod tests {
         assert_ne!((with_layered as u32) & WS_EX_LAYERED.0, 0);
         assert_eq!(with_layered & !(WS_EX_LAYERED.0 as isize), base);
         assert_eq!(apply_layered_ex_style(with_layered, false), base);
+    }
+
+    #[test]
+    fn windows_system_theme_resolver_prefers_system_value_with_apps_fallback() {
+        assert!(resolve_system_is_dark_from_reg_values(Some(0), Some(1)));
+        assert!(!resolve_system_is_dark_from_reg_values(Some(1), Some(0)));
+        assert!(resolve_system_is_dark_from_reg_values(None, Some(0)));
+        assert!(!resolve_system_is_dark_from_reg_values(None, Some(1)));
+        assert!(resolve_system_is_dark_from_reg_values(None, None));
     }
 }

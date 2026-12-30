@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::config::{AppearanceConfig, BackdropMode, SizePreset};
+use crate::config::{AppearanceConfig, BackdropMode, ResolvedThemePalette, SizePreset};
 use crate::monitor::items::{hit_test_monitor_item, MonitorItemLayout, MonitorVisualSnapshot};
 use crate::render::icons::IconCache;
 use crate::render::surface::SegmentSurface;
@@ -160,6 +160,7 @@ struct SegmentState {
     coordinator_hwnd: HWND,
     dpi: u32,
     appearance: AppearanceConfig,
+    palette: ResolvedThemePalette,
     preset: SizePreset,
     render_ctx: Rc<RenderContext>,
     icon_cache: Rc<RefCell<IconCache>>,
@@ -183,7 +184,7 @@ impl SegmentState {
     }
 
     fn take_shape_transition(&mut self) -> Option<(Option<SegmentShapeKey>, SegmentShapeKey)> {
-        let next = SegmentShapeKey::from_appearance(&self.appearance);
+        let next = SegmentShapeKey::from_appearance_and_palette(&self.appearance, &self.palette);
         if self.last_shape_key == Some(next) {
             return None;
         }
@@ -197,6 +198,7 @@ impl SegmentState {
                 let SegmentState {
                     render_ctx,
                     appearance,
+                    palette,
                     preset,
                     items,
                     separator_x_dip,
@@ -211,6 +213,7 @@ impl SegmentState {
                     surface.paint_center_segment(
                         render_ctx,
                         appearance,
+                        palette,
                         *preset,
                         items,
                         *separator_x_dip,
@@ -225,6 +228,7 @@ impl SegmentState {
                 let SegmentState {
                     render_ctx,
                     appearance,
+                    palette,
                     preset,
                     right_items,
                     tray_snapshot,
@@ -236,6 +240,7 @@ impl SegmentState {
                 surface.paint_right_segment(
                     render_ctx,
                     appearance,
+                    palette,
                     *preset,
                     right_items,
                     tray_snapshot,
@@ -247,6 +252,7 @@ impl SegmentState {
                 let SegmentState {
                     render_ctx,
                     appearance,
+                    palette,
                     preset,
                     left_items,
                     monitor_snapshot,
@@ -258,6 +264,7 @@ impl SegmentState {
                 surface.paint_left_segment(
                     render_ctx,
                     appearance,
+                    palette,
                     *preset,
                     left_items,
                     monitor_snapshot,
@@ -329,6 +336,7 @@ impl SegmentWindow {
         rect: RectPx,
         dpi: u32,
         appearance: AppearanceConfig,
+        palette: ResolvedThemePalette,
         preset: SizePreset,
         render_ctx: Rc<RenderContext>,
         icon_cache: Rc<RefCell<IconCache>>,
@@ -340,6 +348,7 @@ impl SegmentWindow {
             rect,
             dpi,
             appearance,
+            palette,
             preset,
             render_ctx,
             icon_cache,
@@ -355,6 +364,7 @@ impl SegmentWindow {
         rect: RectPx,
         dpi: u32,
         appearance: AppearanceConfig,
+        palette: ResolvedThemePalette,
         preset: SizePreset,
         render_ctx: Rc<RenderContext>,
         icon_cache: Rc<RefCell<IconCache>>,
@@ -393,13 +403,15 @@ impl SegmentWindow {
             rect.height().max(1) as u32,
             dpi,
         );
-        let initial_shape_key = SegmentShapeKey::from_appearance(&appearance);
+        let initial_shape_key =
+            SegmentShapeKey::from_appearance_and_palette(&appearance, &palette);
         let state = Box::new(RefCell::new(SegmentState {
             kind,
             hmonitor_raw,
             coordinator_hwnd,
             dpi: dpi.max(96),
             appearance: appearance.clone(),
+            palette,
             preset,
             render_ctx,
             icon_cache,
@@ -833,12 +845,18 @@ impl SegmentWindow {
         }
     }
 
-    pub fn update_style(&mut self, appearance: &AppearanceConfig, preset: SizePreset) {
+    pub fn update_style(
+        &mut self,
+        appearance: &AppearanceConfig,
+        palette: ResolvedThemePalette,
+        preset: SizePreset,
+    ) {
         let shape_transition = unsafe {
             let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<SegmentState>;
             ptr.as_ref().and_then(|cell| {
                 let mut state = cell.try_borrow_mut().ok()?;
                 state.appearance = appearance.clone();
+                state.palette = palette;
                 state.preset = preset;
                 state
                     .surface
@@ -1601,8 +1619,14 @@ mod tests {
         acrylic.backdrop = BackdropMode::DwmAcrylic;
         acrylic.corner_radius_dip = 20.0;
 
-        let k_solid = SegmentShapeKey::from_appearance(&solid);
-        let k_acrylic = SegmentShapeKey::from_appearance(&acrylic);
+        let k_solid = SegmentShapeKey::from_appearance_and_palette(
+            &solid,
+            &solid.resolve_theme_with_system(true),
+        );
+        let k_acrylic = SegmentShapeKey::from_appearance_and_palette(
+            &acrylic,
+            &acrylic.resolve_theme_with_system(true),
+        );
 
         assert_eq!(k_solid.clip_mode, CornerClipMode::LayeredSolid);
         assert_eq!(k_acrylic.clip_mode, CornerClipMode::NativeRound);

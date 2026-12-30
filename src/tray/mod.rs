@@ -25,7 +25,7 @@ use std::rc::Rc;
 
 use windows::Win32::Foundation::HWND;
 
-use crate::config::AppearanceConfig;
+use crate::config::{AppearanceConfig, ResolvedThemePalette};
 use crate::render::icons::IconCache;
 use crate::render::RenderContext;
 use crate::shyness::occlusion::ActiveShellOverlay;
@@ -213,6 +213,7 @@ impl TrayService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show_tooltip(
         &mut self,
         monitor_bounds: RectPx,
@@ -221,6 +222,7 @@ impl TrayService {
         anchor_top_y: i32,
         kind: TrayItemKind,
         appearance: &AppearanceConfig,
+        palette: &ResolvedThemePalette,
     ) {
         let text = self.tooltip_for_item(kind);
         if text.trim().is_empty() {
@@ -234,6 +236,7 @@ impl TrayService {
             anchor_top_y,
             &text,
             appearance,
+            palette,
         );
     }
 

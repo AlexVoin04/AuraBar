@@ -72,7 +72,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::config::{AuraConfig, MonitorMetricGroup};
+use crate::config::{AuraConfig, MonitorMetricGroup, ResolvedThemePalette, ThemeMode};
 use crate::monitor::flyout::{
     active_monitor_flyout_hmonitor, is_monitor_flyout_open, OpenMonitorFlyoutParams,
 };
@@ -913,6 +913,7 @@ impl MonitorTaskbar {
         monitor: MonitorInfo,
         coordinator_hwnd: HWND,
         config: &AuraConfig,
+        palette: ResolvedThemePalette,
         tray_snapshot: &TrayVisualSnapshot,
         monitor_visual: &MonitorVisualSnapshot,
         render_ctx: &Rc<RenderContext>,
@@ -952,6 +953,7 @@ impl MonitorTaskbar {
                     rect,
                     monitor.dpi_x,
                     config.appearance.clone(),
+                    palette,
                     config.taskbar.size_preset,
                     Rc::clone(render_ctx),
                     Rc::clone(icon_cache),
@@ -970,6 +972,7 @@ impl MonitorTaskbar {
             base_layout.center,
             monitor.dpi_x,
             config.appearance.clone(),
+            palette,
             config.taskbar.size_preset,
             Rc::clone(render_ctx),
             Rc::clone(icon_cache),
@@ -985,6 +988,7 @@ impl MonitorTaskbar {
                     rect,
                     monitor.dpi_x,
                     config.appearance.clone(),
+                    palette,
                     config.taskbar.size_preset,
                     Rc::clone(render_ctx),
                     Rc::clone(icon_cache),
@@ -1309,6 +1313,7 @@ impl MonitorTaskbar {
         &mut self,
         coordinator_hwnd: HWND,
         config: &AuraConfig,
+        palette: ResolvedThemePalette,
         tray_snapshot: &TrayVisualSnapshot,
         monitor_visual: &MonitorVisualSnapshot,
         windows: &[TrackedWindow],
@@ -1327,6 +1332,7 @@ impl MonitorTaskbar {
             windows,
             all_monitors,
             config,
+            palette,
             tray_snapshot,
             monitor_visual,
             render_ctx,
@@ -1334,12 +1340,12 @@ impl MonitorTaskbar {
         );
 
         if let Some(left) = &mut self.left {
-            left.update_style(&config.appearance, config.taskbar.size_preset);
+            left.update_style(&config.appearance, palette, config.taskbar.size_preset);
         }
         self.center
-            .update_style(&config.appearance, config.taskbar.size_preset);
+            .update_style(&config.appearance, palette, config.taskbar.size_preset);
         if let Some(right) = &mut self.right {
-            right.update_style(&config.appearance, config.taskbar.size_preset);
+            right.update_style(&config.appearance, palette, config.taskbar.size_preset);
         }
     }
 
@@ -1350,6 +1356,7 @@ impl MonitorTaskbar {
         windows: &[TrackedWindow],
         all_monitors: &[isize],
         config: &AuraConfig,
+        palette: ResolvedThemePalette,
         tray_snapshot: &TrayVisualSnapshot,
         monitor_visual: &MonitorVisualSnapshot,
         render_ctx: &Rc<RenderContext>,
@@ -1413,6 +1420,7 @@ impl MonitorTaskbar {
                     shifted,
                     self.monitor.dpi_x,
                     config.appearance.clone(),
+                    palette,
                     config.taskbar.size_preset,
                     Rc::clone(render_ctx),
                     Rc::clone(icon_cache),
@@ -1463,6 +1471,7 @@ impl MonitorTaskbar {
                     shifted,
                     self.monitor.dpi_x,
                     config.appearance.clone(),
+                    palette,
                     config.taskbar.size_preset,
                     Rc::clone(render_ctx),
                     Rc::clone(icon_cache),
@@ -1686,6 +1695,7 @@ pub struct TaskbarManager {
     tray_post_menu_prune_stage: u8,
     layout_poll_active: bool,
     launcher_visible: Option<bool>,
+    system_is_dark: bool,
     config: AuraConfig,
 }
 
@@ -1749,12 +1759,50 @@ impl TaskbarManager {
             tray_post_menu_prune_stage: 0,
             layout_poll_active: false,
             launcher_visible: None,
+            system_is_dark: crate::win32::dwm::query_windows_system_is_dark(),
             config,
         };
         mgr.rebuild_for_monitors()?;
         mgr.sync_monitor_sampler_lifecycle();
         mgr.arm_clock_timer();
         Ok(mgr)
+    }
+
+    pub fn system_is_dark(&self) -> bool {
+        self.system_is_dark
+    }
+
+    pub fn resolved_theme(&self) -> ResolvedThemePalette {
+        self.config
+            .appearance
+            .resolve_theme_with_system(self.system_is_dark)
+    }
+
+    /// Updates cached Windows system theme and hot-reloads all segments + visible tooltips
+    /// when `theme_mode == ThemeMode::System`. Returns `true` if the active polarity changed.
+    pub fn handle_system_theme_change(&mut self, new_system_is_dark: bool) -> bool {
+        if self.system_is_dark == new_system_is_dark {
+            return false;
+        }
+        self.system_is_dark = new_system_is_dark;
+        if self.config.appearance.theme_mode != ThemeMode::System {
+            return false;
+        }
+        let palette = self.resolved_theme();
+        for tb in &mut self.monitors {
+            if let Some(left) = &mut tb.left {
+                left.update_style(&self.config.appearance, palette, self.config.taskbar.size_preset);
+            }
+            tb.center
+                .update_style(&self.config.appearance, palette, self.config.taskbar.size_preset);
+            if let Some(right) = &mut tb.right {
+                right.update_style(&self.config.appearance, palette, self.config.taskbar.size_preset);
+            }
+        }
+        self.tray
+            .tooltip
+            .refresh_theme_if_visible(&self.config.appearance, &palette);
+        true
     }
 
     pub fn has_tray_host(&self) -> bool {
@@ -2369,11 +2417,13 @@ impl TaskbarManager {
     ) -> (
         MonitorSnapshot,
         crate::config::AppearanceConfig,
+        ResolvedThemePalette,
         crate::config::MonitorConfig,
     ) {
         (
             self.monitor_snapshot.clone(),
             self.config.appearance.clone(),
+            self.resolved_theme(),
             self.config.monitor.clone(),
         )
     }
@@ -2418,6 +2468,7 @@ impl TaskbarManager {
             bar_top_px: left_rect.top,
             render_ctx: Rc::clone(&self.render_ctx),
             appearance: self.config.appearance.clone(),
+            palette: self.resolved_theme(),
             monitor_cfg: self.config.monitor.clone(),
             snapshot: self.monitor_snapshot.clone(),
         })
@@ -2740,6 +2791,7 @@ impl TaskbarManager {
         let [l, _, r, _] = item.rect_dip;
         let anchor_cx = left_win.rect().left + dip_to_px((l + r) * 0.5, tb.monitor.scale);
         let anchor_top = left_win.rect().top;
+        let palette = self.resolved_theme();
         self.tray.tooltip.show_or_update(
             tb.monitor.bounds,
             tb.monitor.dpi_x,
@@ -2747,6 +2799,7 @@ impl TaskbarManager {
             anchor_top,
             &text,
             &self.config.appearance,
+            &palette,
         );
         self.tooltip_hover.set_visible(self.tray.tooltip.is_visible());
     }
@@ -2779,6 +2832,7 @@ impl TaskbarManager {
         let [l, _, r, _] = item.rect_dip;
         let anchor_cx = right_win.rect().left + dip_to_px((l + r) * 0.5, tb.monitor.scale);
         let anchor_top = right_win.rect().top;
+        let palette = self.resolved_theme();
         self.tray.show_tooltip(
             tb.monitor.bounds,
             tb.monitor.dpi_x,
@@ -2786,6 +2840,7 @@ impl TaskbarManager {
             anchor_top,
             kind,
             &self.config.appearance,
+            &palette,
         );
         self.tooltip_hover.set_visible(self.tray.tooltip.is_visible());
     }
@@ -3360,6 +3415,7 @@ impl TaskbarManager {
                 mon,
                 self.coordinator_hwnd,
                 &self.config,
+                self.resolved_theme(),
                 &mon_snap,
                 &self.monitor_visual,
                 &self.render_ctx,
@@ -4877,6 +4933,7 @@ impl TaskbarManager {
             self.sync_host_tray_icons(windows);
         }
         let snap = self.current_tray_snapshot();
+        let palette = self.resolved_theme();
         let active_overlay = self.active_overlay;
         let extra_locked = self.extra_locked_hmonitor_raw;
         let overflow_hmon = self.open_overflow_hmonitor();
@@ -4894,6 +4951,7 @@ impl TaskbarManager {
             tb.apply_config(
                 self.coordinator_hwnd,
                 &self.config,
+                palette,
                 &mon_snap,
                 &self.monitor_visual,
                 windows,
@@ -4907,6 +4965,9 @@ impl TaskbarManager {
                 entered_hidden.push(i);
             }
         }
+        self.tray
+            .tooltip
+            .refresh_theme_if_visible(&self.config.appearance, &palette);
         for i in entered_hidden {
             self.on_monitor_entered_hidden(i);
         }
@@ -4937,6 +4998,7 @@ impl TaskbarManager {
 
     pub fn sync_windows(&mut self, windows: &[TrackedWindow]) {
         let snap = self.current_tray_snapshot();
+        let palette = self.resolved_theme();
         let active_overlay = self.active_overlay;
         let extra_locked = self.extra_locked_hmonitor_raw;
         let overflow_hmon = self.open_overflow_hmonitor();
@@ -4954,6 +5016,7 @@ impl TaskbarManager {
                 windows,
                 &all_monitors,
                 &self.config,
+                palette,
                 &mon_snap,
                 &self.monitor_visual,
                 &self.render_ctx,
@@ -5713,6 +5776,7 @@ impl TaskbarManager {
             icon_size_dip: self.config.tray.overflow_icon_size_dip,
             tile_size_dip: self.config.tray.overflow_tile_size_dip,
             appearance: self.config.appearance.clone(),
+            palette: self.resolved_theme(),
             render_ctx: Rc::clone(&self.render_ctx),
             items: resolved,
         })
@@ -6687,6 +6751,7 @@ impl TaskbarManager {
                                 anchor_center_x: anchor.anchor_center_x,
                                 anchor_top_y: anchor.anchor_top_y,
                                 appearance: self.config.appearance.clone(),
+                                palette: self.resolved_theme(),
                                 render_ctx: Rc::clone(&self.render_ctx),
                                 rows,
                             }));
@@ -6783,6 +6848,7 @@ impl TaskbarManager {
                             anchor_center_x,
                             anchor_top_y,
                             appearance: self.config.appearance.clone(),
+                            palette: self.resolved_theme(),
                             render_ctx: Rc::clone(&self.render_ctx),
                             rows,
                         }))
@@ -6964,6 +7030,7 @@ impl TaskbarManager {
                         anchor_center_x,
                         anchor_top_y,
                         appearance: self.config.appearance.clone(),
+                        palette: self.resolved_theme(),
                         render_ctx: Rc::clone(&self.render_ctx),
                         rows,
                     }));
@@ -7107,6 +7174,7 @@ impl TaskbarManager {
                         anchor_center_x,
                         anchor_top_y,
                         appearance: self.config.appearance.clone(),
+                        palette: self.resolved_theme(),
                         render_ctx: Rc::clone(&self.render_ctx),
                         rows,
                     }));
@@ -7320,6 +7388,7 @@ impl TaskbarManager {
                     anchor_center_x,
                     anchor_top_y,
                     appearance: self.config.appearance.clone(),
+                    palette: self.resolved_theme(),
                     render_ctx: Rc::clone(&self.render_ctx),
                     rows,
                 }))
@@ -8167,7 +8236,8 @@ mod tests {
     fn config_affects_target_work_area_filters_non_geometry_changes() {
         let base = AuraConfig::default();
         let mut cosmetic = base.clone();
-        cosmetic.appearance.tint_opacity = 0.5;
+        cosmetic.appearance.dark.opacity = 0.5;
+        cosmetic.appearance.light.opacity = 0.6;
         cosmetic.appearance.corner_radius_dip = 16.0;
         cosmetic.taskbar.edge_margin_dip = 24.0;
         assert!(!config_affects_target_work_area(&base, &cosmetic));

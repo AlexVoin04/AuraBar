@@ -55,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::config::{AppearanceConfig, BackdropMode, ColorRgba, OverflowStyle};
+use crate::config::{AppearanceConfig, BackdropMode, OverflowStyle, ResolvedThemePalette};
 use crate::render::icons::IconImage;
 use crate::render::RenderContext;
 use crate::shyness::occlusion::is_explorer_exe;
@@ -1388,6 +1388,7 @@ pub struct PendingOverflowGrid {
     pub icon_size_dip: f32,
     pub tile_size_dip: f32,
     pub appearance: AppearanceConfig,
+    pub palette: ResolvedThemePalette,
     pub render_ctx: Rc<RenderContext>,
     pub items: Vec<OverflowGridItem>,
 }
@@ -1712,35 +1713,16 @@ const fn rgba_f(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
-fn compute_popup_clear_color(appearance: &AppearanceConfig) -> D2D1_COLOR_F {
-    let base = ColorRgba::parse_hex(&appearance.tint_color, Some(appearance.tint_opacity))
-        .unwrap_or(ColorRgba {
-            r: 0x1E,
-            g: 0x1E,
-            b: 0x24,
-            a: 210,
-        });
-
+fn compute_popup_clear_color(
+    appearance: &AppearanceConfig,
+    palette: &ResolvedThemePalette,
+) -> D2D1_COLOR_F {
     match appearance.backdrop {
         BackdropMode::SwcaAcrylic => rgba_f(0.0, 0.0, 0.0, 0.0),
         BackdropMode::DwmAcrylic | BackdropMode::Mica => {
-            let menu_a = (appearance.tint_opacity.clamp(0.0, 1.0).max(0.76) * 0.86 * 255.0)
-                .round() as u8;
-            ColorRgba {
-                r: base.r,
-                g: base.g,
-                b: base.b,
-                a: menu_a,
-            }
-            .to_d2d_premultiplied()
+            palette.popup_background.to_d2d_premultiplied()
         }
-        BackdropMode::Solid => ColorRgba {
-            r: base.r,
-            g: base.g,
-            b: base.b,
-            a: 255,
-        }
-        .to_d2d_premultiplied(),
+        BackdropMode::Solid => palette.background.with_alpha(255).to_d2d_premultiplied(),
     }
 }
 
@@ -1757,6 +1739,7 @@ struct OverflowPopupState {
     icon_size_dip: f32,
     tile_size_dip: f32,
     appearance: AppearanceConfig,
+    palette: ResolvedThemePalette,
     render_ctx: Rc<RenderContext>,
     items: Vec<OverflowGridItem>,
     layout: OverflowGridLayout,
@@ -2003,6 +1986,7 @@ impl OverflowPopupState {
             anchor_top,
             &item.name,
             &self.appearance,
+            &self.palette,
         );
         self.tooltip_hover.set_visible(self.tooltip.is_visible());
     }
@@ -2138,39 +2122,16 @@ impl OverflowPopupState {
         let scale = dpi_to_scale(self.dpi);
         let width_dip = px_to_dip(self.width_px as i32, scale);
         let height_dip = px_to_dip(self.height_px as i32, scale);
-        let dark = self.appearance.dark_mode;
-        let clear_color = compute_popup_clear_color(&self.appearance);
+        let palette = &self.palette;
+        let clear_color = compute_popup_clear_color(&self.appearance, palette);
 
-        let text_primary = if dark {
-            rgba_f(0.95, 0.96, 0.99, 0.95)
-        } else {
-            rgba_f(0.09, 0.10, 0.14, 0.95)
-        };
-        let text_muted = if dark {
-            rgba_f(0.80, 0.83, 0.89, 0.72)
-        } else {
-            rgba_f(0.24, 0.27, 0.34, 0.74)
-        };
-        let hover_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.10)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.07)
-        };
-        let press_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.16)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.12)
-        };
-        let fallback_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.14)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.11)
-        };
-        let hairline = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.12)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.10)
-        };
+        let text_primary = palette.text_primary.to_d2d_straight();
+        let text_muted = palette.text_muted.to_d2d_straight();
+        let hover_bg = palette.hover_fill.to_d2d_straight();
+        let press_bg = palette.pressed_fill.to_d2d_straight();
+        let fallback_bg = palette.fallback_badge_fill.to_d2d_straight();
+        let hairline = palette.popup_border.to_d2d_straight();
+        let scrollbar_color = palette.scrollbar_thumb.to_d2d_straight();
 
         unsafe {
             rt.BeginDraw();
@@ -2386,11 +2347,6 @@ impl OverflowPopupState {
                 rt.PopAxisAlignedClip();
 
                 if scrollable {
-                    let scrollbar_color = if dark {
-                        rgba_f(1.0, 1.0, 1.0, 0.28)
-                    } else {
-                        rgba_f(0.0, 0.0, 0.0, 0.24)
-                    };
                     if let Ok(sb) = rt.CreateSolidColorBrush(&scrollbar_color, None) {
                         let track_top = header_bottom + 2.0;
                         let track_bottom = (height_dip - LIST_PAD_Y_DIP - 2.0).max(track_top + 1.0);
@@ -4040,6 +3996,7 @@ where
         icon_size_dip: eff_icon_size,
         tile_size_dip: eff_tile_size,
         appearance: popup_appearance.clone(),
+        palette: grid.palette,
         render_ctx: Rc::clone(&grid.render_ctx),
         items: grid.items.clone(),
         layout,
@@ -4086,7 +4043,7 @@ where
         }));
     });
 
-    apply_segment_backdrop(hwnd, &popup_appearance);
+    apply_segment_backdrop(hwnd, &popup_appearance, &grid.palette);
 
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);

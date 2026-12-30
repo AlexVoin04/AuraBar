@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::config::{AppearanceConfig, BackdropMode, ColorRgba};
+use crate::config::{AppearanceConfig, BackdropMode, ResolvedThemePalette};
 use crate::render::RenderContext;
 use crate::render::icons::IconImage;
 use crate::settings_ui::is_settings_available;
@@ -155,6 +155,7 @@ pub struct PendingPopupMenu {
     pub anchor_center_x: i32,
     pub anchor_top_y: i32,
     pub appearance: AppearanceConfig,
+    pub palette: ResolvedThemePalette,
     pub render_ctx: Rc<RenderContext>,
     pub rows: Vec<MenuRow>,
 }
@@ -312,6 +313,7 @@ struct PopupMenuState {
     width_px: u32,
     height_px: u32,
     appearance: AppearanceConfig,
+    palette: ResolvedThemePalette,
     render_ctx: Rc<RenderContext>,
     rows: Vec<MenuRow>,
     bands: Vec<RowBand>,
@@ -473,57 +475,19 @@ impl PopupMenuState {
 
         let width_dip = self.width_dip();
         let height_dip = self.viewport_height_dip();
-        let dark = self.appearance.dark_mode;
-        let clear_color = compute_popup_clear_color(&self.appearance);
+        let palette = &self.palette;
+        let clear_color = compute_popup_clear_color(&self.appearance, palette);
 
-        let text_primary = if dark {
-            rgba_f(0.96, 0.97, 0.99, 0.97)
-        } else {
-            rgba_f(0.08, 0.09, 0.13, 0.97)
-        };
-        let text_muted = if dark {
-            rgba_f(0.80, 0.83, 0.89, 0.66)
-        } else {
-            rgba_f(0.24, 0.27, 0.34, 0.72)
-        };
-        let text_disabled = if dark {
-            rgba_f(0.80, 0.82, 0.88, 0.38)
-        } else {
-            rgba_f(0.20, 0.22, 0.28, 0.40)
-        };
-        let hover_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.10)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.07)
-        };
-        let press_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.16)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.12)
-        };
-        let hairline = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.12)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.10)
-        };
-        let sep_color = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.13)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.12)
-        };
-        let scrollbar_color = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.28)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.24)
-        };
-        let accent = ColorRgba::parse_hex(&self.appearance.accent_color, Some(0.98))
-            .unwrap_or(ColorRgba {
-                r: 0x60,
-                g: 0xCD,
-                b: 0xFF,
-                a: 0xFA,
-            })
-            .to_d2d_straight();
+        let text_primary = palette.text_primary.to_d2d_straight();
+        let text_muted = palette.text_muted.to_d2d_straight();
+        let text_disabled = palette.text_disabled.to_d2d_straight();
+        let icon_glyph = palette.icon_glyph.to_d2d_straight();
+        let hover_bg = palette.hover_fill.to_d2d_straight();
+        let press_bg = palette.pressed_fill.to_d2d_straight();
+        let hairline = palette.popup_border.to_d2d_straight();
+        let sep_color = palette.separator.to_d2d_straight();
+        let scrollbar_color = palette.scrollbar_thumb.to_d2d_straight();
+        let accent = palette.accent.with_opacity(0.98).to_d2d_straight();
 
         let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
         let right_inset = if self.scrollable {
@@ -562,6 +526,7 @@ impl PopupMenuState {
             let brush_text = rt.CreateSolidColorBrush(&text_primary, None).ok();
             let brush_muted = rt.CreateSolidColorBrush(&text_muted, None).ok();
             let brush_disabled = rt.CreateSolidColorBrush(&text_disabled, None).ok();
+            let brush_glyph = rt.CreateSolidColorBrush(&icon_glyph, None).ok();
             let brush_hover = rt.CreateSolidColorBrush(&hover_bg, None).ok();
             let brush_press = rt.CreateSolidColorBrush(&press_bg, None).ok();
             let brush_sep = rt.CreateSolidColorBrush(&sep_color, None).ok();
@@ -686,7 +651,12 @@ impl PopupMenuState {
                                 }
                             }
                             MenuRowIcon::Glyph(glyph) => {
-                                if let Some(fb) = fg_brush {
+                                let glyph_brush = if *enabled {
+                                    brush_glyph.as_ref().or(brush_text.as_ref())
+                                } else {
+                                    brush_disabled.as_ref()
+                                };
+                                if let Some(fb) = glyph_brush {
                                     draw_menu_glyph(
                                         &rt,
                                         icon_rect,
@@ -869,6 +839,7 @@ pub fn show_fluent_popup_menu(menu: &PendingPopupMenu) -> Option<PopupMenuComman
         width_px: final_rect.width().max(1) as u32,
         height_px: final_rect.height().max(1) as u32,
         appearance: menu_appearance.clone(),
+        palette: menu.palette,
         render_ctx: Rc::clone(&menu.render_ctx),
         rows: menu.rows.clone(),
         bands,
@@ -893,7 +864,7 @@ pub fn show_fluent_popup_menu(menu: &PendingPopupMenu) -> Option<PopupMenuComman
     ACTIVE_POPUP_MENU_HWND.with(|c| c.set(hwnd.0 as isize));
     let _guard = PopupWindowGuard { hwnd };
 
-    apply_segment_backdrop(hwnd, &menu_appearance);
+    apply_segment_backdrop(hwnd, &menu_appearance, &menu.palette);
 
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1221,36 +1192,16 @@ const fn rgba_f(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
-fn compute_popup_clear_color(appearance: &AppearanceConfig) -> D2D1_COLOR_F {
-    let base = ColorRgba::parse_hex(&appearance.tint_color, Some(appearance.tint_opacity))
-        .unwrap_or(ColorRgba {
-            r: 0x1E,
-            g: 0x1E,
-            b: 0x24,
-            a: 210,
-        });
-
+fn compute_popup_clear_color(
+    appearance: &AppearanceConfig,
+    palette: &ResolvedThemePalette,
+) -> D2D1_COLOR_F {
     match appearance.backdrop {
         BackdropMode::SwcaAcrylic => rgba_f(0.0, 0.0, 0.0, 0.0),
         BackdropMode::DwmAcrylic | BackdropMode::Mica => {
-            // Slightly richer opacity than taskbar pills so menu labels remain crisp over any app.
-            let menu_a = (appearance.tint_opacity.clamp(0.0, 1.0).max(0.76) * 0.86 * 255.0)
-                .round() as u8;
-            ColorRgba {
-                r: base.r,
-                g: base.g,
-                b: base.b,
-                a: menu_a,
-            }
-            .to_d2d_premultiplied()
+            palette.popup_background.to_d2d_premultiplied()
         }
-        BackdropMode::Solid => ColorRgba {
-            r: base.r,
-            g: base.g,
-            b: base.b,
-            a: 255,
-        }
-        .to_d2d_premultiplied(),
+        BackdropMode::Solid => palette.background.with_alpha(255).to_d2d_premultiplied(),
     }
 }
 

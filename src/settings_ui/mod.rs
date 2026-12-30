@@ -58,24 +58,27 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
-    GetWindowLongPtrW, IsIconic, IsWindow, KillTimer, LoadCursorW, LoadImageW, PostMessageW,
-    RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION,
-    IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETICON,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU,
+    GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadImageW,
+    PostMessageW, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON,
+    SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_RESTORE, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETICON, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 
-use crate::config::{log_file_path, AuraConfig, ColorRgba, MonitorTempSource};
+use crate::config::{
+    log_file_path, AuraConfig, ColorRgba, MonitorTempSource, ResolvedThemePalette, ThemeMode,
+};
 use crate::monitor::{probe_monitor_diagnostics, MonitorDiagnosticsSnapshot};
 use crate::render::RenderContext;
 use crate::settings_ui::controls::{
-    apply_color_preset, apply_order_move, apply_segment_select, apply_slider_value,
-    apply_stepper_delta, apply_toggle, build_section_items, ContentItem, ControlKind,
-    ResetClickOutcome, ResetConfirmState, SettingId, SettingsSection, SystemDiagnosticsSnapshot,
+    apply_color_preset, apply_order_move, apply_palette_target_select, apply_segment_select,
+    apply_slider_value, apply_stepper_delta, apply_toggle, build_section_items,
+    editing_palette_for_theme_mode, ContentItem, ControlKind, EditingPalette, ResetClickOutcome,
+    ResetConfirmState, SettingId, SettingsSection, SystemDiagnosticsSnapshot,
     RESET_CONFIRM_TIMEOUT_MS,
 };
 use crate::settings_ui::layout::{
@@ -201,6 +204,7 @@ pub fn open_or_focus_settings_window(
     coordinator_hwnd: HWND,
     render_ctx: Rc<RenderContext>,
     config: AuraConfig,
+    system_is_dark: bool,
     config_path: PathBuf,
     target_monitor: Option<MonitorInfo>,
     initial_section: Option<SettingsSection>,
@@ -209,6 +213,7 @@ pub fn open_or_focus_settings_window(
         coordinator_hwnd,
         render_ctx,
         config,
+        system_is_dark,
         config_path,
         target_monitor,
         initial_section,
@@ -216,10 +221,12 @@ pub fn open_or_focus_settings_window(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_or_focus_settings_window_impl(
     coordinator_hwnd: HWND,
     render_ctx: Rc<RenderContext>,
     config: AuraConfig,
+    system_is_dark: bool,
     config_path: PathBuf,
     target_monitor: Option<MonitorInfo>,
     initial_section: Option<SettingsSection>,
@@ -356,7 +363,8 @@ fn open_or_focus_settings_window_impl(
         }
     };
 
-    apply_dark_titlebar_and_rounding(hwnd);
+    let initial_is_dark = config.appearance.is_dark_effective(system_is_dark);
+    apply_titlebar_theme_and_rounding(hwnd, initial_is_dark);
     apply_settings_window_icons(hwnd, hinstance.into());
 
     let mut cr = RECT::default();
@@ -369,6 +377,8 @@ fn open_or_focus_settings_window_impl(
         coordinator_hwnd,
         render_ctx,
         config,
+        system_is_dark,
+        Some(initial_is_dark),
         config_path,
         dpi,
         actual_w_px,
@@ -411,18 +421,77 @@ pub fn sync_external_config_to_settings_window(config: &AuraConfig) {
         ACTIVE_SETTINGS_HWND.with(|c| c.set(0));
         return;
     }
+    let mut titlebar_dark_update: Option<bool> = None;
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
         as *const RefCell<SettingsWindowState>;
     if let Some(cell) = unsafe { ptr.as_ref() } {
         if let Ok(mut st) = cell.try_borrow_mut() {
             if st.config != *config && st.active_drag.is_none() {
+                let prev_mode = st.config.appearance.theme_mode;
                 st.config = config.clone();
+                if st.config.appearance.theme_mode != prev_mode {
+                    st.editing_palette = editing_palette_for_theme_mode(
+                        st.config.appearance.theme_mode,
+                        st.system_is_dark,
+                    );
+                }
+                let eff_dark = st.config.appearance.is_dark_effective(st.system_is_dark);
+                if st.applied_titlebar_dark != Some(eff_dark) {
+                    st.applied_titlebar_dark = Some(eff_dark);
+                    titlebar_dark_update = Some(eff_dark);
+                }
                 st.rebuild_content();
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
         }
+    }
+    if let Some(is_dark) = titlebar_dark_update {
+        apply_titlebar_theme_and_rounding(hwnd, is_dark);
+    }
+}
+
+/// Notifies the open settings window that the Windows system theme changed (`WM_SETTINGCHANGE`).
+///
+/// Must be called strictly outside any `RefCell::borrow_mut()`.
+pub fn notify_settings_window_system_theme_changed(system_is_dark: bool) {
+    let raw = ACTIVE_SETTINGS_HWND.with(Cell::get);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        ACTIVE_SETTINGS_HWND.with(|c| c.set(0));
+        return;
+    }
+    let mut titlebar_dark_update: Option<bool> = None;
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
+        as *const RefCell<SettingsWindowState>;
+    if let Some(cell) = unsafe { ptr.as_ref() } {
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            if st.system_is_dark != system_is_dark {
+                st.system_is_dark = system_is_dark;
+                if st.config.appearance.theme_mode == ThemeMode::System {
+                    st.editing_palette = editing_palette_for_theme_mode(
+                        st.config.appearance.theme_mode,
+                        system_is_dark,
+                    );
+                    let eff_dark = st.config.appearance.is_dark_effective(system_is_dark);
+                    if st.applied_titlebar_dark != Some(eff_dark) {
+                        st.applied_titlebar_dark = Some(eff_dark);
+                        titlebar_dark_update = Some(eff_dark);
+                    }
+                    st.rebuild_content();
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(is_dark) = titlebar_dark_update {
+        apply_titlebar_theme_and_rounding(hwnd, is_dark);
     }
 }
 
@@ -528,8 +597,10 @@ fn ensure_settings_class_registered() {
     });
 }
 
-fn apply_dark_titlebar_and_rounding(hwnd: HWND) {
-    let dark = BOOL::from(true);
+/// Applies Windows 11 rounded corners and immersive dark/light title bar styling.
+/// Must be called outside any `RefCell::borrow_mut()` on `SettingsWindowState`.
+fn apply_titlebar_theme_and_rounding(hwnd: HWND, is_dark: bool) {
+    let dark = BOOL::from(is_dark);
     let _ = unsafe {
         DwmSetWindowAttribute(
             hwnd,
@@ -547,6 +618,125 @@ fn apply_dark_titlebar_and_rounding(hwnd: HWND) {
             size_of_val(&corner) as u32,
         )
     };
+    unsafe {
+        if IsWindowVisible(hwnd).as_bool() {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+/// Complete resolved Fluent palette for `AuraBarSettingsWindow` (dark and high-contrast light).
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsUiPalette {
+    pub is_dark: bool,
+    pub accent: D2D1_COLOR_F,
+    pub accent_soft: D2D1_COLOR_F,
+    pub accent_banner_bg: D2D1_COLOR_F,
+    pub accent_banner_border: D2D1_COLOR_F,
+    pub bg_content: D2D1_COLOR_F,
+    pub bg_sidebar: D2D1_COLOR_F,
+    pub card_bg: D2D1_COLOR_F,
+    pub card_bg_disabled: D2D1_COLOR_F,
+    pub card_border: D2D1_COLOR_F,
+    pub divider: D2D1_COLOR_F,
+    pub recessed_bg: D2D1_COLOR_F,
+    pub hover_bg: D2D1_COLOR_F,
+    pub active_nav_bg: D2D1_COLOR_F,
+    pub text_primary: D2D1_COLOR_F,
+    pub text_muted: D2D1_COLOR_F,
+    pub text_disabled: D2D1_COLOR_F,
+    pub text_on_accent: D2D1_COLOR_F,
+    pub danger_bg: D2D1_COLOR_F,
+    pub danger_border: D2D1_COLOR_F,
+    pub danger_text: D2D1_COLOR_F,
+    pub btn_bg: D2D1_COLOR_F,
+    pub btn_hover_bg: D2D1_COLOR_F,
+    pub toggle_knob_off: D2D1_COLOR_F,
+    pub track_off_bg: D2D1_COLOR_F,
+    pub slider_thumb_outer: D2D1_COLOR_F,
+    pub swatch_selected_ring: D2D1_COLOR_F,
+    pub swatch_border: D2D1_COLOR_F,
+    pub scrollbar: D2D1_COLOR_F,
+}
+
+impl SettingsUiPalette {
+    pub fn from_resolved(theme: &ResolvedThemePalette) -> Self {
+        let accent = theme.accent.with_alpha(255).to_d2d_straight();
+        let text_on_accent = theme.text_on_accent.to_d2d_straight();
+        if theme.is_dark {
+            Self {
+                is_dark: true,
+                accent,
+                accent_soft: rgba_f(accent.r, accent.g, accent.b, 0.16),
+                accent_banner_bg: rgba_f(accent.r, accent.g, accent.b, 0.11),
+                accent_banner_border: rgba_f(accent.r, accent.g, accent.b, 0.35),
+                bg_content: rgba_f(0.118, 0.122, 0.149, 1.0),
+                bg_sidebar: rgba_f(0.094, 0.098, 0.122, 1.0),
+                card_bg: rgba_f(0.153, 0.157, 0.192, 1.0),
+                card_bg_disabled: rgba_f(0.137, 0.141, 0.172, 0.85),
+                card_border: rgba_f(1.0, 1.0, 1.0, 0.075),
+                divider: rgba_f(1.0, 1.0, 1.0, 0.08),
+                recessed_bg: rgba_f(0.094, 0.098, 0.122, 1.0),
+                hover_bg: rgba_f(1.0, 1.0, 1.0, 0.085),
+                active_nav_bg: rgba_f(1.0, 1.0, 1.0, 0.075),
+                text_primary: rgba_f(0.95, 0.96, 0.98, 0.98),
+                text_muted: rgba_f(0.75, 0.78, 0.85, 0.72),
+                text_disabled: rgba_f(0.75, 0.78, 0.85, 0.40),
+                text_on_accent,
+                danger_bg: rgba_f(0.78, 0.16, 0.20, 0.95),
+                danger_border: rgba_f(0.95, 0.35, 0.38, 0.80),
+                danger_text: rgba_f(1.0, 1.0, 1.0, 1.0),
+                btn_bg: rgba_f(0.20, 0.208, 0.255, 1.0),
+                btn_hover_bg: rgba_f(0.255, 0.265, 0.325, 1.0),
+                toggle_knob_off: rgba_f(0.92, 0.94, 0.98, 0.95),
+                track_off_bg: rgba_f(0.25, 0.26, 0.32, 1.0),
+                slider_thumb_outer: rgba_f(0.255, 0.265, 0.325, 1.0),
+                swatch_selected_ring: rgba_f(0.96, 0.97, 0.99, 0.98),
+                swatch_border: rgba_f(1.0, 1.0, 1.0, 0.16),
+                scrollbar: rgba_f(1.0, 1.0, 1.0, 0.24),
+            }
+        } else {
+            Self {
+                is_dark: false,
+                accent,
+                accent_soft: rgba_f(accent.r, accent.g, accent.b, 0.14),
+                accent_banner_bg: rgba_f(accent.r, accent.g, accent.b, 0.08),
+                accent_banner_border: rgba_f(accent.r, accent.g, accent.b, 0.28),
+                bg_content: rgba_f(0.953, 0.953, 0.965, 1.0),
+                bg_sidebar: rgba_f(0.918, 0.922, 0.941, 1.0),
+                card_bg: rgba_f(1.0, 1.0, 1.0, 0.96),
+                card_bg_disabled: rgba_f(0.965, 0.968, 0.978, 0.85),
+                card_border: rgba_f(0.0, 0.0, 0.0, 0.08),
+                divider: rgba_f(0.0, 0.0, 0.0, 0.09),
+                recessed_bg: rgba_f(0.925, 0.929, 0.945, 1.0),
+                hover_bg: rgba_f(0.0, 0.0, 0.0, 0.055),
+                active_nav_bg: rgba_f(0.0, 0.0, 0.0, 0.075),
+                text_primary: theme.text_primary.to_d2d_straight(),
+                text_muted: theme.text_muted.to_d2d_straight(),
+                text_disabled: theme.text_disabled.to_d2d_straight(),
+                text_on_accent,
+                danger_bg: rgba_f(0.76, 0.14, 0.18, 0.96),
+                danger_border: rgba_f(0.84, 0.20, 0.24, 0.88),
+                danger_text: rgba_f(1.0, 1.0, 1.0, 1.0),
+                btn_bg: rgba_f(0.93, 0.935, 0.95, 1.0),
+                btn_hover_bg: rgba_f(0.875, 0.882, 0.906, 1.0),
+                toggle_knob_off: rgba_f(0.34, 0.36, 0.42, 0.96),
+                track_off_bg: rgba_f(0.86, 0.87, 0.90, 1.0),
+                slider_thumb_outer: rgba_f(1.0, 1.0, 1.0, 1.0),
+                swatch_selected_ring: rgba_f(0.094, 0.094, 0.114, 0.96),
+                swatch_border: rgba_f(0.0, 0.0, 0.0, 0.18),
+                scrollbar: rgba_f(0.0, 0.0, 0.0, 0.24),
+            }
+        }
+    }
 }
 
 macro_rules! pt2 {
@@ -663,6 +853,9 @@ struct SettingsWindowState {
     coordinator_hwnd: HWND,
     render_ctx: Rc<RenderContext>,
     config: AuraConfig,
+    system_is_dark: bool,
+    editing_palette: EditingPalette,
+    applied_titlebar_dark: Option<bool>,
     config_path: PathBuf,
     dpi: u32,
     width_px: u32,
@@ -689,6 +882,8 @@ impl SettingsWindowState {
         coordinator_hwnd: HWND,
         render_ctx: Rc<RenderContext>,
         config: AuraConfig,
+        system_is_dark: bool,
+        applied_titlebar_dark: Option<bool>,
         config_path: PathBuf,
         dpi: u32,
         width_px: u32,
@@ -704,9 +899,13 @@ impl SettingsWindowState {
             log_path_display: log_path.display().to_string(),
             version: env!("CARGO_PKG_VERSION"),
         };
+        let editing_palette =
+            editing_palette_for_theme_mode(config.appearance.theme_mode, system_is_dark);
         let items = build_section_items(
             active_section,
             &config,
+            editing_palette,
+            system_is_dark,
             &sys_snapshot,
             &monitor_diag,
             false,
@@ -721,6 +920,9 @@ impl SettingsWindowState {
             coordinator_hwnd,
             render_ctx,
             config,
+            system_is_dark,
+            editing_palette,
+            applied_titlebar_dark,
             config_path,
             dpi,
             width_px,
@@ -758,6 +960,8 @@ impl SettingsWindowState {
         self.items = build_section_items(
             self.active_section,
             &self.config,
+            self.editing_palette,
+            self.system_is_dark,
             &self.sys_snapshot,
             &self.monitor_diag,
             armed,
@@ -914,38 +1118,41 @@ impl SettingsWindowState {
             return;
         }
 
-        let accent = ColorRgba::parse_hex(&self.config.appearance.accent_color, Some(1.0))
-            .unwrap_or(ColorRgba {
-                r: 0x60,
-                g: 0xCD,
-                b: 0xFF,
-                a: 0xFF,
-            })
-            .to_d2d_straight();
-        let accent_soft = rgba_f(accent.r, accent.g, accent.b, 0.16);
-        let accent_banner_bg = rgba_f(accent.r, accent.g, accent.b, 0.11);
-        let accent_banner_border = rgba_f(accent.r, accent.g, accent.b, 0.35);
+        let resolved_theme = self
+            .config
+            .appearance
+            .resolve_theme_with_system(self.system_is_dark);
+        let ui_pal = SettingsUiPalette::from_resolved(&resolved_theme);
 
-        let bg_content = rgba_f(0.118, 0.122, 0.149, 1.0);
-        let bg_sidebar = rgba_f(0.094, 0.098, 0.122, 1.0);
-        let card_bg = rgba_f(0.153, 0.157, 0.192, 1.0);
-        let card_bg_disabled = rgba_f(0.137, 0.141, 0.172, 0.85);
-        let card_border = rgba_f(1.0, 1.0, 1.0, 0.075);
-        let divider_color = rgba_f(1.0, 1.0, 1.0, 0.08);
-        let recessed_bg = rgba_f(0.094, 0.098, 0.122, 1.0);
-        let hover_bg = rgba_f(1.0, 1.0, 1.0, 0.085);
-        let active_nav_bg = rgba_f(1.0, 1.0, 1.0, 0.075);
-        let text_primary = rgba_f(0.95, 0.96, 0.98, 0.98);
-        let text_muted = rgba_f(0.75, 0.78, 0.85, 0.72);
-        let text_disabled = rgba_f(0.75, 0.78, 0.85, 0.40);
-        let text_dark_on_accent = rgba_f(0.06, 0.08, 0.11, 1.0);
-        let danger_bg = rgba_f(0.78, 0.16, 0.20, 0.95);
-        let danger_border = rgba_f(0.95, 0.35, 0.38, 0.80);
-        let btn_bg = rgba_f(0.20, 0.208, 0.255, 1.0);
-        let btn_hover_bg = rgba_f(0.255, 0.265, 0.325, 1.0);
-        let thumb_light = rgba_f(0.92, 0.94, 0.98, 0.95);
-        let track_off_bg = rgba_f(0.25, 0.26, 0.32, 1.0);
-        let scrollbar_col = rgba_f(1.0, 1.0, 1.0, 0.24);
+        let accent = ui_pal.accent;
+        let accent_soft = ui_pal.accent_soft;
+        let accent_banner_bg = ui_pal.accent_banner_bg;
+        let accent_banner_border = ui_pal.accent_banner_border;
+
+        let bg_content = ui_pal.bg_content;
+        let bg_sidebar = ui_pal.bg_sidebar;
+        let card_bg = ui_pal.card_bg;
+        let card_bg_disabled = ui_pal.card_bg_disabled;
+        let card_border = ui_pal.card_border;
+        let divider_color = ui_pal.divider;
+        let recessed_bg = ui_pal.recessed_bg;
+        let hover_bg = ui_pal.hover_bg;
+        let active_nav_bg = ui_pal.active_nav_bg;
+        let text_primary = ui_pal.text_primary;
+        let text_muted = ui_pal.text_muted;
+        let text_disabled = ui_pal.text_disabled;
+        let text_on_accent = ui_pal.text_on_accent;
+        let danger_bg = ui_pal.danger_bg;
+        let danger_border = ui_pal.danger_border;
+        let danger_text = ui_pal.danger_text;
+        let btn_bg = ui_pal.btn_bg;
+        let btn_hover_bg = ui_pal.btn_hover_bg;
+        let toggle_knob_off = ui_pal.toggle_knob_off;
+        let track_off_bg = ui_pal.track_off_bg;
+        let slider_thumb_outer = ui_pal.slider_thumb_outer;
+        let swatch_selected_ring = ui_pal.swatch_selected_ring;
+        let swatch_border = ui_pal.swatch_border;
+        let scrollbar_col = ui_pal.scrollbar;
 
         let hovered_key = self.hovered.map(|h| h.hover_key());
         let scroll_y = self.scroll_offset_dip;
@@ -971,17 +1178,21 @@ impl SettingsWindowState {
             let b_text = rt.CreateSolidColorBrush(&text_primary, None).ok();
             let b_muted = rt.CreateSolidColorBrush(&text_muted, None).ok();
             let b_disabled = rt.CreateSolidColorBrush(&text_disabled, None).ok();
-            let b_dark_on_acc = rt.CreateSolidColorBrush(&text_dark_on_accent, None).ok();
+            let b_dark_on_acc = rt.CreateSolidColorBrush(&text_on_accent, None).ok();
             let b_accent = rt.CreateSolidColorBrush(&accent, None).ok();
             let b_accent_soft = rt.CreateSolidColorBrush(&accent_soft, None).ok();
             let b_banner_bg = rt.CreateSolidColorBrush(&accent_banner_bg, None).ok();
             let b_banner_border = rt.CreateSolidColorBrush(&accent_banner_border, None).ok();
             let b_danger = rt.CreateSolidColorBrush(&danger_bg, None).ok();
             let b_danger_border = rt.CreateSolidColorBrush(&danger_border, None).ok();
+            let b_danger_text = rt.CreateSolidColorBrush(&danger_text, None).ok();
             let b_btn = rt.CreateSolidColorBrush(&btn_bg, None).ok();
             let b_btn_hover = rt.CreateSolidColorBrush(&btn_hover_bg, None).ok();
-            let b_thumb = rt.CreateSolidColorBrush(&thumb_light, None).ok();
+            let b_thumb = rt.CreateSolidColorBrush(&toggle_knob_off, None).ok();
             let b_track_off = rt.CreateSolidColorBrush(&track_off_bg, None).ok();
+            let b_slider_thumb_outer = rt.CreateSolidColorBrush(&slider_thumb_outer, None).ok();
+            let b_swatch_sel = rt.CreateSolidColorBrush(&swatch_selected_ring, None).ok();
+            let b_swatch_border = rt.CreateSolidColorBrush(&swatch_border, None).ok();
             let b_scroll = rt.CreateSolidColorBrush(&scrollbar_col, None).ok();
 
             // 1. Sidebar background and right divider.
@@ -1636,7 +1847,7 @@ impl SettingsWindowState {
                                     outer.point = pt2!(thumb_x, knob_cy);
                                     outer.radiusX = 7.5;
                                     outer.radiusY = 7.5;
-                                    if let Some(ob) = b_btn_hover.as_ref() {
+                                    if let Some(ob) = b_slider_thumb_outer.as_ref() {
                                         rt.FillEllipse(&outer, ob);
                                     }
                                     if let Some(br) = b_border.as_ref() {
@@ -1711,14 +1922,14 @@ impl SettingsWindowState {
                                             rt.FillRoundedRectangle(&srr, &sb);
                                         }
                                         if is_sel {
-                                            if let Some(tb) = b_thumb.as_ref() {
+                                            if let Some(tb) = b_swatch_sel.as_ref() {
                                                 rt.DrawRoundedRectangle(&srr, tb, 2.0, None);
                                             }
                                         } else if is_hov {
                                             if let Some(ab) = b_accent.as_ref() {
                                                 rt.DrawRoundedRectangle(&srr, ab, 1.4, None);
                                             }
-                                            } else if let Some(br) = b_border.as_ref() {
+                                            } else if let Some(br) = b_swatch_border.as_ref() {
                                                 rt.DrawRoundedRectangle(&srr, br, 1.0, None);
                                             }
                                         }
@@ -1854,7 +2065,12 @@ impl SettingsWindowState {
                                     } else {
                                         d2d.center_fmt.as_ref()
                                     };
-                                    if let (Some(fmt), Some(tb)) = (fmt, b_text.as_ref()) {
+                                    let btn_text_brush = if *armed {
+                                        b_danger_text.as_ref()
+                                    } else {
+                                        b_text.as_ref()
+                                    };
+                                    if let (Some(fmt), Some(tb)) = (fmt, btn_text_brush) {
                                         draw_text(rt, button_label, fmt, &to_d2d_rect(br), tb);
                                     }
                                 }
@@ -2070,7 +2286,8 @@ unsafe extern "system" fn settings_wnd_proc(
                             drag.max,
                             drag.step,
                         );
-                        if apply_slider_value(&mut st.config, drag.id, new_val) {
+                        let edit_pal = st.editing_palette;
+                        if apply_slider_value(&mut st.config, drag.id, new_val, edit_pal) {
                             st.rebuild_content();
                             let _ = InvalidateRect(Some(hwnd), None, false);
                             st.pending_debounced_save = true;
@@ -2128,6 +2345,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_LBUTTONDOWN => {
             let _ = SetFocus(Some(hwnd));
             let mut deferred = DeferredUiAction::None;
+            let mut titlebar_dark_update: Option<bool> = None;
             let mut coordinator_hwnd = HWND::default();
             let mut start_capture = false;
 
@@ -2174,8 +2392,33 @@ unsafe extern "system" fn settings_wnd_proc(
                                     };
                                 }
                             }
+                            HitTarget::SegmentOption {
+                                id: SettingId::PaletteTarget,
+                                index,
+                            } => {
+                                let next_pal = apply_palette_target_select(index);
+                                if st.editing_palette != next_pal {
+                                    st.editing_palette = next_pal;
+                                    st.rebuild_content();
+                                    let _ = InvalidateRect(Some(hwnd), None, false);
+                                }
+                            }
                             HitTarget::SegmentOption { id, index } => {
                                 if apply_segment_select(&mut st.config, id, index) {
+                                    if id == SettingId::ThemeMode {
+                                        st.editing_palette = editing_palette_for_theme_mode(
+                                            st.config.appearance.theme_mode,
+                                            st.system_is_dark,
+                                        );
+                                        let eff_dark = st
+                                            .config
+                                            .appearance
+                                            .is_dark_effective(st.system_is_dark);
+                                        if st.applied_titlebar_dark != Some(eff_dark) {
+                                            st.applied_titlebar_dark = Some(eff_dark);
+                                            titlebar_dark_update = Some(eff_dark);
+                                        }
+                                    }
                                     st.rebuild_content();
                                     let _ = InvalidateRect(Some(hwnd), None, false);
                                     deferred = DeferredUiAction::EmitConfig {
@@ -2218,7 +2461,8 @@ unsafe extern "system" fn settings_wnd_proc(
                                 step,
                             } => {
                                 let next = snap_and_clamp_slider(current - step, min, max, step);
-                                if apply_slider_value(&mut st.config, id, next) {
+                                let edit_pal = st.editing_palette;
+                                if apply_slider_value(&mut st.config, id, next, edit_pal) {
                                     st.rebuild_content();
                                     let _ = InvalidateRect(Some(hwnd), None, false);
                                     deferred = DeferredUiAction::EmitConfig {
@@ -2237,7 +2481,8 @@ unsafe extern "system" fn settings_wnd_proc(
                                 step,
                             } => {
                                 let next = snap_and_clamp_slider(current + step, min, max, step);
-                                if apply_slider_value(&mut st.config, id, next) {
+                                let edit_pal = st.editing_palette;
+                                if apply_slider_value(&mut st.config, id, next, edit_pal) {
                                     st.rebuild_content();
                                     let _ = InvalidateRect(Some(hwnd), None, false);
                                     deferred = DeferredUiAction::EmitConfig {
@@ -2273,7 +2518,8 @@ unsafe extern "system" fn settings_wnd_proc(
                                     max,
                                     step,
                                 );
-                                if apply_slider_value(&mut st.config, id, new_val) {
+                                let edit_pal = st.editing_palette;
+                                if apply_slider_value(&mut st.config, id, new_val, edit_pal) {
                                     st.rebuild_content();
                                     let _ = InvalidateRect(Some(hwnd), None, false);
                                     st.pending_debounced_save = true;
@@ -2293,7 +2539,8 @@ unsafe extern "system" fn settings_wnd_proc(
                                 }
                             }
                             HitTarget::ColorSwatch { id, preset_idx } => {
-                                if apply_color_preset(&mut st.config, id, preset_idx) {
+                                let edit_pal = st.editing_palette;
+                                if apply_color_preset(&mut st.config, id, preset_idx, edit_pal) {
                                     st.rebuild_content();
                                     let _ = InvalidateRect(Some(hwnd), None, false);
                                     deferred = DeferredUiAction::EmitConfig {
@@ -2365,6 +2612,18 @@ unsafe extern "system" fn settings_wnd_proc(
                                         fresh.general.autostart = st.sys_snapshot.autostart.enabled;
                                         fresh.validate();
                                         st.config = fresh.clone();
+                                        st.editing_palette = editing_palette_for_theme_mode(
+                                            st.config.appearance.theme_mode,
+                                            st.system_is_dark,
+                                        );
+                                        let eff_dark = st
+                                            .config
+                                            .appearance
+                                            .is_dark_effective(st.system_is_dark);
+                                        if st.applied_titlebar_dark != Some(eff_dark) {
+                                            st.applied_titlebar_dark = Some(eff_dark);
+                                            titlebar_dark_update = Some(eff_dark);
+                                        }
                                         st.rebuild_content();
                                         let _ = InvalidateRect(Some(hwnd), None, false);
                                         deferred = DeferredUiAction::EmitConfig {
@@ -2384,6 +2643,10 @@ unsafe extern "system" fn settings_wnd_proc(
 
             if start_capture {
                 let _ = SetCapture(hwnd);
+            }
+
+            if let Some(is_dark) = titlebar_dark_update {
+                apply_titlebar_theme_and_rounding(hwnd, is_dark);
             }
 
             // Execute side-effectful actions strictly OUTSIDE any RefCell borrow.
@@ -2620,7 +2883,15 @@ mod tests {
         let cfg = AuraConfig::default();
         let sys = sample_sys();
         let mdiag = sample_monitor_diag();
-        let items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, &mdiag, false);
+        let items = build_section_items(
+            SettingsSection::Taskbar,
+            &cfg,
+            EditingPalette::Dark,
+            true,
+            &sys,
+            &mdiag,
+            false,
+        );
         let lay = compute_settings_layout(
             SETTINGS_CLIENT_WIDTH_DIP,
             SETTINGS_CLIENT_HEIGHT_DIP,
@@ -2648,8 +2919,10 @@ mod tests {
             0.0
         );
 
-        // Hit-test Segmented (SizePreset), Slider (TintOpacity), Toggle (DarkMode), ColorSwatch.
+        // Hit-test Segmented (SizePreset, ThemeMode, PaletteTarget), Slider (TintOpacity), Toggle (ShowBorder), ColorSwatch.
         let mut saw_segmented = false;
+        let mut saw_theme_mode = false;
+        let mut saw_palette_target = false;
         let mut saw_slider = false;
         let mut saw_toggle = false;
         let mut saw_swatch = false;
@@ -2684,6 +2957,42 @@ mod tests {
                     );
                     saw_segmented = true;
                 }
+                (Some(ControlLayout::Segmented { frame, segments }), SettingId::ThemeMode) => {
+                    assert_eq!(segments.len(), 3);
+                    assert!(
+                        frame.left - placed.text_rect.right >= layout::CARD_TEXT_CONTROL_GAP_DIP - 1e-4,
+                        "expected >= 16 DIP gap between ThemeMode label and segmented control"
+                    );
+                    for idx in 0..3 {
+                        let s = segments[idx].offset_y(dy);
+                        assert_eq!(
+                            lay.hit_test(&items, scroll, (s.left + s.right) * 0.5, (s.top + s.bottom) * 0.5),
+                            Some(HitTarget::SegmentOption {
+                                id: SettingId::ThemeMode,
+                                index: idx,
+                            })
+                        );
+                    }
+                    saw_theme_mode = true;
+                }
+                (Some(ControlLayout::Segmented { frame, segments }), SettingId::PaletteTarget) => {
+                    assert_eq!(segments.len(), 2);
+                    assert!(
+                        frame.left - placed.text_rect.right >= layout::CARD_TEXT_CONTROL_GAP_DIP - 1e-4,
+                        "expected >= 16 DIP gap between PaletteTarget label and segmented control"
+                    );
+                    for idx in 0..2 {
+                        let s = segments[idx].offset_y(dy);
+                        assert_eq!(
+                            lay.hit_test(&items, scroll, (s.left + s.right) * 0.5, (s.top + s.bottom) * 0.5),
+                            Some(HitTarget::SegmentOption {
+                                id: SettingId::PaletteTarget,
+                                index: idx,
+                            })
+                        );
+                    }
+                    saw_palette_target = true;
+                }
                 (
                     Some(ControlLayout::Slider {
                         minus_btn,
@@ -2710,11 +3019,11 @@ mod tests {
                     ));
                     saw_slider = true;
                 }
-                (Some(ControlLayout::Toggle { track }), SettingId::DarkMode) => {
+                (Some(ControlLayout::Toggle { track }), SettingId::ShowBorder) => {
                     let t = track.offset_y(dy);
                     assert_eq!(
                         lay.hit_test(&items, scroll, (t.left + t.right) * 0.5, (t.top + t.bottom) * 0.5),
-                        Some(HitTarget::Toggle(SettingId::DarkMode))
+                        Some(HitTarget::Toggle(SettingId::ShowBorder))
                     );
                     saw_toggle = true;
                 }
@@ -2732,7 +3041,14 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(saw_segmented && saw_slider && saw_toggle && saw_swatch);
+        assert!(
+            saw_segmented
+                && saw_theme_mode
+                && saw_palette_target
+                && saw_slider
+                && saw_toggle
+                && saw_swatch
+        );
     }
 
     #[test]
@@ -2740,7 +3056,15 @@ mod tests {
         let cfg = AuraConfig::default();
         let sys = sample_sys();
         let mdiag = sample_monitor_diag();
-        let items = build_section_items(SettingsSection::StartMenu, &cfg, &sys, &mdiag, false);
+        let items = build_section_items(
+            SettingsSection::StartMenu,
+            &cfg,
+            EditingPalette::Dark,
+            true,
+            &sys,
+            &mdiag,
+            false,
+        );
         let lay = compute_settings_layout(
             SETTINGS_CLIENT_WIDTH_DIP,
             SETTINGS_CLIENT_HEIGHT_DIP,
@@ -2850,14 +3174,35 @@ mod tests {
         assert!(apply_segment_select(&mut cfg, SettingId::BackdropMode, 2));
         assert_eq!(cfg.appearance.backdrop, BackdropMode::Mica);
 
-        assert!(apply_slider_value(&mut cfg, SettingId::TintOpacity, 84.0));
-        assert!((cfg.appearance.tint_opacity - 0.84).abs() < 1e-5);
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::TintOpacity,
+            84.0,
+            EditingPalette::Dark
+        ));
+        assert!((cfg.appearance.dark.opacity - 0.84).abs() < 1e-5);
 
-        assert!(apply_color_preset(&mut cfg, SettingId::TintColor, 1));
-        assert_eq!(cfg.appearance.tint_color, "#141418");
+        assert!(apply_color_preset(
+            &mut cfg,
+            SettingId::TintColor,
+            1,
+            EditingPalette::Dark
+        ));
+        assert_eq!(cfg.appearance.dark.background_color, "#141418");
 
-        assert!(apply_color_preset(&mut cfg, SettingId::AccentColor, 4));
-        assert_eq!(cfg.appearance.accent_color, "#34D399");
+        assert!(apply_color_preset(
+            &mut cfg,
+            SettingId::AccentColor,
+            2,
+            EditingPalette::Dark
+        ));
+        assert_eq!(cfg.appearance.dark.accent_color, "#34D399");
+
+        // Light palette must remain completely untouched while editing dark.
+        assert_eq!(
+            cfg.appearance.light,
+            crate::config::ThemePaletteConfig::default_light()
+        );
 
         assert!(apply_segment_select(&mut cfg, SettingId::PrimaryCombineMode, 2));
         assert_eq!(cfg.taskbar.primary_combine_mode, CombineMode::Always);
@@ -2865,27 +3210,62 @@ mod tests {
         assert!(apply_segment_select(&mut cfg, SettingId::MonitorWindowFilter, 1));
         assert_eq!(cfg.taskbar.secondary_monitor_filter, MonitorWindowFilter::AllMonitors);
 
-        assert!(apply_slider_value(&mut cfg, SettingId::JumpListMaxItems, 20.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::JumpListMaxItems,
+            20.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.taskbar.jump_list_max_items, 20);
 
         // Shyness mutations.
-        assert!(apply_slider_value(&mut cfg, SettingId::ShowDelayMs, 240.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::ShowDelayMs,
+            240.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.shyness.show_delay_ms, 240);
-        assert!(apply_slider_value(&mut cfg, SettingId::HideDelayMs, 500.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::HideDelayMs,
+            500.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.shyness.hide_delay_ms, 500);
-        assert!(apply_slider_value(&mut cfg, SettingId::AnimationMs, 220.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::AnimationMs,
+            220.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.shyness.animation_ms, 220);
 
         // Tray mutations (including icon/tile size coupling enforced by AuraConfig::validate).
-        assert!(apply_slider_value(&mut cfg, SettingId::TrayMaxPinnedIcons, 12.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::TrayMaxPinnedIcons,
+            12.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.tray.max_pinned_icons, 12);
-        assert!(apply_slider_value(&mut cfg, SettingId::TrayVolumeWheelStep, 5.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::TrayVolumeWheelStep,
+            5.0,
+            EditingPalette::Dark
+        ));
         assert!((cfg.tray.volume_wheel_step - 0.05).abs() < 1e-5);
         assert!(apply_toggle(&mut cfg, SettingId::TrayClockShowSeconds));
         assert!(cfg.tray.clock_show_seconds);
         assert!(apply_segment_select(&mut cfg, SettingId::TrayOverflowStyle, 1));
         assert_eq!(cfg.tray.overflow_style, OverflowStyle::List);
-        assert!(apply_slider_value(&mut cfg, SettingId::TrayOverflowIconSizeDip, 26.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::TrayOverflowIconSizeDip,
+            26.0,
+            EditingPalette::Dark
+        ));
         assert!(cfg.tray.overflow_tile_size_dip >= cfg.tray.overflow_icon_size_dip + 8.0);
 
         // Start menu pre-settings & disabled Stage 4A guards.
@@ -2893,7 +3273,12 @@ mod tests {
         assert!(!cfg.start_menu.enabled);
         assert!(!apply_toggle(&mut cfg, SettingId::StartMenuInterceptWinKey));
         assert!(!cfg.start_menu.intercept_win_key);
-        assert!(apply_slider_value(&mut cfg, SettingId::StartMenuPinnedLimit, 16.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::StartMenuPinnedLimit,
+            16.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.start_menu.pinned_limit, 16);
         assert!(apply_stepper_delta(&mut cfg, SettingId::StartMenuPowerDefaultAction, 1));
         assert_eq!(cfg.start_menu.power_default_action, PowerAction::Restart);
@@ -2916,8 +3301,24 @@ mod tests {
         let mdiag = sample_monitor_diag();
 
         // System section: idle vs armed reset button and action hit-testing.
-        let idle_items = build_section_items(SettingsSection::System, &cfg, &sys, &mdiag, false);
-        let armed_items = build_section_items(SettingsSection::System, &cfg, &sys, &mdiag, true);
+        let idle_items = build_section_items(
+            SettingsSection::System,
+            &cfg,
+            EditingPalette::Dark,
+            true,
+            &sys,
+            &mdiag,
+            false,
+        );
+        let armed_items = build_section_items(
+            SettingsSection::System,
+            &cfg,
+            EditingPalette::Dark,
+            true,
+            &sys,
+            &mdiag,
+            true,
+        );
         let armed_lay = compute_settings_layout(
             SETTINGS_CLIENT_WIDTH_DIP,
             SETTINGS_CLIENT_HEIGHT_DIP,
@@ -3017,7 +3418,15 @@ mod tests {
 
         // Disabling shyness disables its dependent timing sliders.
         cfg.shyness.enabled = false;
-        let shy_items = build_section_items(SettingsSection::Shyness, &cfg, &sys, &mdiag, false);
+        let shy_items = build_section_items(
+            SettingsSection::Shyness,
+            &cfg,
+            EditingPalette::Dark,
+            true,
+            &sys,
+            &mdiag,
+            false,
+        );
         assert!(shy_items.iter().any(|it| matches!(
             it,
             ContentItem::SettingCard {
@@ -3076,6 +3485,7 @@ mod tests {
             HWND::default(),
             Rc::clone(&render_ctx),
             cfg.clone(),
+            true,
             cfg_path.clone(),
             None,
             None,
@@ -3091,7 +3501,7 @@ mod tests {
 
         // External config sync must NOT destroy or replace the active HWND.
         let mut updated = cfg.clone();
-        updated.appearance.tint_opacity = 0.55;
+        updated.appearance.dark.opacity = 0.55;
         sync_external_config_to_settings_window(&updated);
         assert!(is_settings_window_open());
         assert_eq!(ACTIVE_SETTINGS_HWND.with(Cell::get), first_hwnd);
@@ -3102,6 +3512,7 @@ mod tests {
             HWND::default(),
             Rc::clone(&render_ctx),
             updated.clone(),
+            true,
             cfg_path.clone(),
             None,
             Some(SettingsSection::Monitor),
@@ -3116,6 +3527,7 @@ mod tests {
             HWND::default(),
             Rc::clone(&render_ctx),
             updated.clone(),
+            true,
             cfg_path.clone(),
             None,
             None,
@@ -3135,6 +3547,7 @@ mod tests {
             HWND::default(),
             render_ctx,
             updated,
+            true,
             cfg_path,
             None,
             Some(SettingsSection::Monitor),
@@ -3154,10 +3567,23 @@ mod tests {
 
         // 1. Solid mode -> Slider 0..=24, and setting 20.0 works.
         cfg.appearance.backdrop = BackdropMode::Solid;
-        assert!(apply_slider_value(&mut cfg, SettingId::CornerRadiusDip, 20.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::CornerRadiusDip,
+            20.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.appearance.corner_radius_dip, 20.0);
 
-        let solid_items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, &mdiag, false);
+        let solid_items = build_section_items(
+            SettingsSection::Taskbar,
+            &cfg,
+            EditingPalette::Dark,
+            true,
+            &sys,
+            &mdiag,
+            false,
+        );
         let solid_corner = solid_items.iter().find_map(|it| match it {
             ContentItem::SettingCard {
                 id: SettingId::CornerRadiusDip,
@@ -3192,7 +3618,15 @@ mod tests {
             BackdropMode::SwcaAcrylic,
         ] {
             cfg.appearance.backdrop = backdrop;
-            let blur_items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, &mdiag, false);
+            let blur_items = build_section_items(
+                SettingsSection::Taskbar,
+                &cfg,
+                EditingPalette::Dark,
+                true,
+                &sys,
+                &mdiag,
+                false,
+            );
             let blur_corner = blur_items.iter().find_map(|it| match it {
                 ContentItem::SettingCard {
                     id: SettingId::CornerRadiusDip,
@@ -3252,7 +3686,15 @@ mod tests {
         );
 
         // Verify card copy, segmented options, hit-testing, and 16 DIP text-to-control gap.
-        let items = build_section_items(SettingsSection::Taskbar, &cfg, &sys, &sample_monitor_diag(), false);
+        let items = build_section_items(
+            SettingsSection::Taskbar,
+            &cfg,
+            EditingPalette::Dark,
+            true,
+            &sys,
+            &sample_monitor_diag(),
+            false,
+        );
         let lay = compute_settings_layout(
             SETTINGS_CLIENT_WIDTH_DIP,
             SETTINGS_CLIENT_HEIGHT_DIP,
@@ -3359,7 +3801,15 @@ mod tests {
         let cfg = AuraConfig::default();
         let sys = sample_sys();
         let mdiag = sample_monitor_diag();
-        let items = build_section_items(SettingsSection::Monitor, &cfg, &sys, &mdiag, false);
+        let items = build_section_items(
+            SettingsSection::Monitor,
+            &cfg,
+            EditingPalette::Dark,
+            true,
+            &sys,
+            &mdiag,
+            false,
+        );
         let lay = compute_settings_layout(
             SETTINGS_CLIENT_WIDTH_DIP,
             SETTINGS_CLIENT_HEIGHT_DIP,
@@ -3563,7 +4013,15 @@ mod tests {
             afterburner_alive: false,
             rtss_alive: false,
         };
-        let active_items = build_section_items(SettingsSection::Monitor, &cfg, &sys, &active_diag, false);
+        let active_items = build_section_items(
+            SettingsSection::Monitor,
+            &cfg,
+            EditingPalette::Dark,
+            true,
+            &sys,
+            &active_diag,
+            false,
+        );
         assert!(
             !active_items
                 .iter()
@@ -3663,25 +4121,70 @@ mod tests {
         );
 
         // Slider clamping and snapping.
-        assert!(apply_slider_value(&mut cfg, SettingId::MonitorRefreshIntervalMs, 100.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::MonitorRefreshIntervalMs,
+            100.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.monitor.refresh_interval_ms, 500);
-        assert!(apply_slider_value(&mut cfg, SettingId::MonitorRefreshIntervalMs, 99_999.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::MonitorRefreshIntervalMs,
+            99_999.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.monitor.refresh_interval_ms, 10_000);
-        assert!(apply_slider_value(&mut cfg, SettingId::MonitorRefreshIntervalMs, 1600.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::MonitorRefreshIntervalMs,
+            1600.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.monitor.refresh_interval_ms, 1500);
 
-        assert!(apply_slider_value(&mut cfg, SettingId::MonitorWarnLoadPercent, 10.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::MonitorWarnLoadPercent,
+            10.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.monitor.warn_load_percent, 50);
-        assert!(apply_slider_value(&mut cfg, SettingId::MonitorWarnLoadPercent, 150.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::MonitorWarnLoadPercent,
+            150.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.monitor.warn_load_percent, 100);
-        assert!(apply_slider_value(&mut cfg, SettingId::MonitorWarnLoadPercent, 73.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::MonitorWarnLoadPercent,
+            73.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.monitor.warn_load_percent, 75);
 
-        assert!(apply_slider_value(&mut cfg, SettingId::MonitorWarnTempCelsius, 20.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::MonitorWarnTempCelsius,
+            20.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.monitor.warn_temp_celsius, 50);
-        assert!(apply_slider_value(&mut cfg, SettingId::MonitorWarnTempCelsius, 180.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::MonitorWarnTempCelsius,
+            180.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.monitor.warn_temp_celsius, 105);
-        assert!(apply_slider_value(&mut cfg, SettingId::MonitorWarnTempCelsius, 88.0));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::MonitorWarnTempCelsius,
+            88.0,
+            EditingPalette::Dark
+        ));
         assert_eq!(cfg.monitor.warn_temp_celsius, 90);
 
         // Validate + TOML roundtrip.
@@ -3723,5 +4226,142 @@ mod tests {
             !icon_small.is_invalid(),
             "expected valid small HICON (embedded resource or IDI_APPLICATION fallback)"
         );
+    }
+
+    #[test]
+    fn theme_mode_and_independent_dark_light_palette_editing() {
+        let mut cfg = AuraConfig::default();
+        let sys = sample_sys();
+        let mdiag = sample_monitor_diag();
+
+        // Switch theme mode: Dark -> Light -> System -> Dark.
+        assert_eq!(cfg.appearance.theme_mode, ThemeMode::Dark);
+        assert!(apply_segment_select(&mut cfg, SettingId::ThemeMode, 1));
+        assert_eq!(cfg.appearance.theme_mode, ThemeMode::Light);
+        assert_eq!(
+            editing_palette_for_theme_mode(cfg.appearance.theme_mode, true),
+            EditingPalette::Light
+        );
+        assert!(apply_segment_select(&mut cfg, SettingId::ThemeMode, 2));
+        assert_eq!(cfg.appearance.theme_mode, ThemeMode::System);
+        assert_eq!(
+            editing_palette_for_theme_mode(cfg.appearance.theme_mode, true),
+            EditingPalette::Dark
+        );
+        assert_eq!(
+            editing_palette_for_theme_mode(cfg.appearance.theme_mode, false),
+            EditingPalette::Light
+        );
+        assert_eq!(apply_palette_target_select(0), EditingPalette::Dark);
+        assert_eq!(apply_palette_target_select(1), EditingPalette::Light);
+
+        // Edit Light palette independently.
+        assert!(apply_color_preset(
+            &mut cfg,
+            SettingId::TintColor,
+            2,
+            EditingPalette::Light
+        ));
+        assert!(apply_color_preset(
+            &mut cfg,
+            SettingId::AccentColor,
+            3,
+            EditingPalette::Light
+        ));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::TintOpacity,
+            94.0,
+            EditingPalette::Light
+        ));
+        assert_eq!(cfg.appearance.light.background_color, "#E8F0F8");
+        assert_eq!(cfg.appearance.light.accent_color, "#D97706");
+        assert!((cfg.appearance.light.opacity - 0.94).abs() < 1e-5);
+        assert_eq!(
+            cfg.appearance.dark,
+            crate::config::ThemePaletteConfig::default_dark()
+        );
+
+        // Edit Dark palette independently without altering Light.
+        assert!(apply_color_preset(
+            &mut cfg,
+            SettingId::TintColor,
+            4,
+            EditingPalette::Dark
+        ));
+        assert!(apply_color_preset(
+            &mut cfg,
+            SettingId::AccentColor,
+            1,
+            EditingPalette::Dark
+        ));
+        assert!(apply_slider_value(
+            &mut cfg,
+            SettingId::TintOpacity,
+            66.0,
+            EditingPalette::Dark
+        ));
+        assert_eq!(cfg.appearance.dark.background_color, "#162421");
+        assert_eq!(cfg.appearance.dark.accent_color, "#A78BFA");
+        assert!((cfg.appearance.dark.opacity - 0.66).abs() < 1e-5);
+        assert_eq!(cfg.appearance.light.background_color, "#E8F0F8");
+        assert_eq!(cfg.appearance.light.accent_color, "#D97706");
+        assert!((cfg.appearance.light.opacity - 0.94).abs() < 1e-5);
+
+        // Verify Taskbar section exposes light presets when editing Light palette.
+        let light_items = build_section_items(
+            SettingsSection::Taskbar,
+            &cfg,
+            EditingPalette::Light,
+            false,
+            &sys,
+            &mdiag,
+            false,
+        );
+        assert!(light_items.iter().any(|it| matches!(
+            it,
+            ContentItem::SettingCard {
+                id: SettingId::TintColor,
+                control: ControlKind::ColorPicker { current_hex, presets },
+                ..
+            } if current_hex == "#E8F0F8" && *presets == controls::LIGHT_BG_COLOR_PRESETS
+        )));
+        assert!(light_items.iter().any(|it| matches!(
+            it,
+            ContentItem::SettingCard {
+                id: SettingId::AccentColor,
+                control: ControlKind::ColorPicker { current_hex, presets },
+                ..
+            } if current_hex == "#D97706" && *presets == controls::LIGHT_ACCENT_COLOR_PRESETS
+        )));
+
+        // Verify Dark presets are shown when switching PaletteTarget back to Dark.
+        let dark_items = build_section_items(
+            SettingsSection::Taskbar,
+            &cfg,
+            EditingPalette::Dark,
+            false,
+            &sys,
+            &mdiag,
+            false,
+        );
+        assert!(dark_items.iter().any(|it| matches!(
+            it,
+            ContentItem::SettingCard {
+                id: SettingId::TintColor,
+                control: ControlKind::ColorPicker { current_hex, presets },
+                ..
+            } if current_hex == "#162421" && *presets == controls::DARK_BG_COLOR_PRESETS
+        )));
+
+        // Verify SettingsUiPalette polarity and readable contrast in both modes.
+        let dark_ui = SettingsUiPalette::from_resolved(&cfg.resolve_theme_with_system(true));
+        let light_ui = SettingsUiPalette::from_resolved(&cfg.resolve_theme_with_system(false));
+        assert!(dark_ui.is_dark);
+        assert!(!light_ui.is_dark);
+        assert!(dark_ui.bg_content.r < 0.2 && dark_ui.text_primary.r > 0.85);
+        assert!(light_ui.bg_content.r > 0.85 && light_ui.text_primary.r < 0.2);
+        assert!(light_ui.swatch_selected_ring.r < 0.2);
+        assert!(dark_ui.swatch_selected_ring.r > 0.85);
     }
 }
