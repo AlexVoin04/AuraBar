@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 use windows::core::{w, BOOL, PCWSTR};
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    D2DERR_RECREATE_TARGET, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -55,13 +57,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, IsIconic,
-    IsWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_RESTORE, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
+    GetWindowLongPtrW, IsIconic, IsWindow, KillTimer, LoadCursorW, LoadImageW, PostMessageW,
+    RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION,
+    IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETICON,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU,
 };
 
 use crate::config::{log_file_path, AuraConfig, ColorRgba, MonitorTempSource};
@@ -87,6 +92,7 @@ use crate::win32::window_util::force_foreground_window;
 use crate::win32::{is_uiaccess_enabled, to_wide_null, WM_APP_SETTINGS_APPLIED};
 
 const SETTINGS_CLASS_NAME: PCWSTR = w!("AuraBarSettingsWindow");
+const APP_ICON_RESOURCE_ID: PCWSTR = PCWSTR(1 as *const u16);
 const SETTINGS_WINDOW_STYLE: WINDOW_STYLE = WINDOW_STYLE(
     WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0,
 );
@@ -351,6 +357,7 @@ fn open_or_focus_settings_window_impl(
     };
 
     apply_dark_titlebar_and_rounding(hwnd);
+    apply_settings_window_icons(hwnd, hinstance.into());
 
     let mut cr = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut cr) };
@@ -437,14 +444,78 @@ pub fn close_settings_window(reason: &str) {
     }
 }
 
+fn load_shared_app_icon(hinstance: HINSTANCE, cx: i32, cy: i32) -> HICON {
+    let flags = LR_DEFAULTCOLOR | LR_SHARED;
+    unsafe {
+        if !hinstance.is_invalid() {
+            if let Ok(handle) = LoadImageW(
+                Some(hinstance),
+                APP_ICON_RESOURCE_ID,
+                IMAGE_ICON,
+                cx,
+                cy,
+                flags,
+            ) {
+                if !handle.is_invalid() {
+                    return HICON(handle.0);
+                }
+            }
+        }
+        LoadImageW(None, IDI_APPLICATION, IMAGE_ICON, cx, cy, flags)
+            .ok()
+            .filter(|handle| !handle.is_invalid())
+            .map(|handle| HICON(handle.0))
+            .unwrap_or_default()
+    }
+}
+
+fn load_settings_window_icons(hinstance: HINSTANCE) -> (HICON, HICON) {
+    let (big_w, big_h, small_w, small_h) = unsafe {
+        (
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+        )
+    };
+    let icon_big = load_shared_app_icon(hinstance, big_w, big_h);
+    let icon_small = load_shared_app_icon(hinstance, small_w, small_h);
+    (icon_big, icon_small)
+}
+
+fn apply_settings_window_icons(hwnd: HWND, hinstance: HINSTANCE) {
+    let (icon_big, icon_small) = load_settings_window_icons(hinstance);
+    unsafe {
+        if !icon_big.is_invalid() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(icon_big.0 as isize)),
+            );
+        }
+        if !icon_small.is_invalid() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(icon_small.0 as isize)),
+            );
+        }
+    }
+}
+
 fn ensure_settings_class_registered() {
     REGISTER_SETTINGS_CLASS.call_once(|| unsafe {
-        let hinstance = GetModuleHandleW(None).unwrap_or_default();
+        let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let (icon_big, icon_small) = load_settings_window_icons(hinstance);
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(settings_wnd_proc),
-            hInstance: hinstance.into(),
+            hInstance: hinstance,
+            hIcon: icon_big,
+            hIconSm: icon_small,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: HBRUSH::default(),
             lpszClassName: SETTINGS_CLASS_NAME,
@@ -3638,5 +3709,19 @@ mod tests {
         assert_eq!(controls::format_refresh_interval_ms(1250), "1.25 с");
         assert_eq!(controls::format_refresh_interval_ms(1500), "1.5 с");
         assert_eq!(controls::format_refresh_interval_ms(10_000), "10 с");
+    }
+
+    #[test]
+    fn settings_window_icons_load_with_shared_fallback() {
+        let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
+        let (icon_big, icon_small) = load_settings_window_icons(hinstance);
+        assert!(
+            !icon_big.is_invalid(),
+            "expected valid large HICON (embedded resource or IDI_APPLICATION fallback)"
+        );
+        assert!(
+            !icon_small.is_invalid(),
+            "expected valid small HICON (embedded resource or IDI_APPLICATION fallback)"
+        );
     }
 }

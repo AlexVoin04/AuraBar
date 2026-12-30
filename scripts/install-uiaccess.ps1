@@ -326,7 +326,7 @@ function Register-UninstallEntry {
     Set-ItemProperty -Path $UninstallRegPath -Name 'DisplayVersion' -Value $Version -Type String
     Set-ItemProperty -Path $UninstallRegPath -Name 'Publisher' -Value 'AuraBar' -Type String
     Set-ItemProperty -Path $UninstallRegPath -Name 'InstallLocation' -Value $InstallLocation -Type String
-    Set-ItemProperty -Path $UninstallRegPath -Name 'DisplayIcon' -Value $ExePath -Type String
+    Set-ItemProperty -Path $UninstallRegPath -Name 'DisplayIcon' -Value "$ExePath,0" -Type String
     Set-ItemProperty -Path $UninstallRegPath -Name 'UninstallString' -Value $uninstallCmd -Type String
     Set-ItemProperty -Path $UninstallRegPath -Name 'NoModify' -Value 1 -Type DWord
     Set-ItemProperty -Path $UninstallRegPath -Name 'NoRepair' -Value 1 -Type DWord

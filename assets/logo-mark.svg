@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">AuraBar Logo Mark</title>
+  <g id="symbol" fill="#60CDFF">
+    <path d="M 103.69 37.24 A 16 16 0 0 1 118.19 28 L 137.81 28 A 16 16 0 0 1 152.31 37.24 L 230.5 204.93 A 12 12 0 0 1 219.63 222 L 206.39 222 A 12 12 0 0 1 195.51 215.07 L 135.25 85.84 A 8 8 0 0 0 120.75 85.84 L 60.49 215.07 A 12 12 0 0 1 49.61 222 L 36.37 222 A 12 12 0 0 1 25.5 204.93 Z"/>
+    <rect x="93.5" y="176" width="69" height="34" rx="17"/>
+  </g>
+</svg>

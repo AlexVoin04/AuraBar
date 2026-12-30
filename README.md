@@ -1,4 +1,14 @@
-# AuraBar
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-horizontal-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-horizontal-light.svg">
+    <img alt="AuraBar" src="assets/logo-horizontal-dark.svg" height="56">
+  </picture>
+</p>
+
+<p align="center">
+  <strong>Нативная плавающая сегментированная панель задач и меню «Пуск» для Windows 11 на Rust</strong>
+</p>
 
 **AuraBar** — легковесная нативная замена панели задач и меню «Пуск» для Windows 11 на Rust (Win32 / DWM Acrylic / Direct2D / DirectWrite / WIC / COM / Shell / TSF), работающая строго в user-space без DLL-инжекта и хуков внутрь `explorer.exe`.
 
