@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::config::{AppearanceConfig, BackdropMode, ColorRgba};
+use crate::config::{AppearanceConfig, BackdropMode, ResolvedThemePalette};
 use crate::render::RenderContext;
 use crate::win32::dpi::{dip_to_px, dpi_to_scale};
 use crate::win32::dwm::apply_segment_backdrop;
@@ -257,6 +257,7 @@ struct TooltipPaintState {
     text_fmt: Option<IDWriteTextFormat>,
     text: String,
     appearance: AppearanceConfig,
+    palette: ResolvedThemePalette,
     width_px: u32,
     height_px: u32,
     dpi: u32,
@@ -332,21 +333,12 @@ impl TooltipPaintState {
         let scale = dpi_to_scale(self.dpi);
         let width_dip = self.width_px as f32 / scale;
         let height_dip = self.height_px as f32 / scale;
-        let dark = self.appearance.dark_mode;
+        let palette = &self.palette;
 
-        let base = ColorRgba::parse_hex(&self.appearance.tint_color, Some(self.appearance.tint_opacity))
-            .unwrap_or(ColorRgba {
-                r: 0x1E,
-                g: 0x1E,
-                b: 0x24,
-                a: 215,
-            });
         let clear_color = match self.appearance.backdrop {
-            BackdropMode::Solid => base.to_d2d_straight(),
+            BackdropMode::Solid => palette.background.with_alpha(255).to_d2d_premultiplied(),
             BackdropMode::DwmAcrylic | BackdropMode::Mica => {
-                let mut tinted = base;
-                tinted.a = base.a.max(210);
-                tinted.to_d2d_premultiplied()
+                palette.popup_background.to_d2d_premultiplied()
             }
             BackdropMode::SwcaAcrylic => D2D1_COLOR_F {
                 r: 0.0,
@@ -355,36 +347,8 @@ impl TooltipPaintState {
                 a: 0.0,
             },
         };
-        let fg = if dark {
-            D2D1_COLOR_F {
-                r: 0.96,
-                g: 0.97,
-                b: 1.0,
-                a: 0.96,
-            }
-        } else {
-            D2D1_COLOR_F {
-                r: 0.09,
-                g: 0.10,
-                b: 0.14,
-                a: 0.96,
-            }
-        };
-        let hairline = if dark {
-            D2D1_COLOR_F {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 0.14,
-            }
-        } else {
-            D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.12,
-            }
-        };
+        let fg = palette.text_primary.to_d2d_straight();
+        let hairline = palette.popup_border.to_d2d_straight();
 
         unsafe {
             rt.BeginDraw();
@@ -491,7 +455,11 @@ impl FluentTooltip {
         self.hide();
     }
 
-    fn ensure_window(&mut self, appearance: &AppearanceConfig) -> Option<HWND> {
+    fn ensure_window(
+        &mut self,
+        appearance: &AppearanceConfig,
+        palette: &ResolvedThemePalette,
+    ) -> Option<HWND> {
         if let Some(hwnd) = self.hwnd {
             if unsafe { IsWindow(Some(hwnd)).as_bool() } {
                 return Some(hwnd);
@@ -531,6 +499,7 @@ impl FluentTooltip {
             text_fmt: None,
             text: String::new(),
             appearance: tip_appearance.clone(),
+            palette: *palette,
             width_px: 1,
             height_px: 1,
             dpi: 96,
@@ -538,7 +507,7 @@ impl FluentTooltip {
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         }
-        apply_segment_backdrop(hwnd, &tip_appearance);
+        apply_segment_backdrop(hwnd, &tip_appearance, palette);
         self.hwnd = Some(hwnd);
         Some(hwnd)
     }
@@ -552,6 +521,7 @@ impl FluentTooltip {
         anchor_top_y: i32,
         text: &str,
         appearance: &AppearanceConfig,
+        palette: &ResolvedThemePalette,
     ) {
         if text.trim().is_empty() {
             self.reset_hover_state();
@@ -562,7 +532,7 @@ impl FluentTooltip {
             self.reset_hover_state();
             return;
         }
-        let Some(hwnd) = self.ensure_window(appearance) else {
+        let Some(hwnd) = self.ensure_window(appearance, palette) else {
             return;
         };
         let eff_dpi = dpi.max(96);
@@ -587,19 +557,19 @@ impl FluentTooltip {
                 .and_then(|c| c.try_borrow_mut().ok())
                 .map(|mut st| {
                     let bd_diff = st.appearance.backdrop != tip_appearance.backdrop
-                        || st.appearance.dark_mode != tip_appearance.dark_mode
-                        || st.appearance.tint_color != tip_appearance.tint_color
-                        || (st.appearance.tint_opacity - tip_appearance.tint_opacity).abs() > 0.01
-                        || st.appearance.border_color != tip_appearance.border_color;
+                        || st.palette.is_dark != palette.is_dark
+                        || st.palette.background != palette.background
+                        || st.palette.popup_border != palette.popup_border;
                     st.text = text.to_string();
                     st.appearance = tip_appearance.clone();
+                    st.palette = *palette;
                     st.resize(rect.width().max(1) as u32, rect.height().max(1) as u32, eff_dpi);
                     bd_diff
                 })
                 .unwrap_or(false)
         };
         if backdrop_changed {
-            apply_segment_backdrop(hwnd, &tip_appearance);
+            apply_segment_backdrop(hwnd, &tip_appearance, palette);
         }
 
         unsafe {
@@ -617,6 +587,52 @@ impl FluentTooltip {
         }
         self.visible = true;
         self.last_text = Some(text.to_string());
+    }
+
+    /// Immediately refreshes DWM backdrop and repaints an already-visible tooltip when theme
+    /// settings or the Windows system theme change.
+    pub fn refresh_theme_if_visible(
+        &mut self,
+        appearance: &AppearanceConfig,
+        palette: &ResolvedThemePalette,
+    ) {
+        if !self.visible {
+            return;
+        }
+        let Some(hwnd) = self.hwnd else {
+            return;
+        };
+        if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            self.hwnd = None;
+            self.visible = false;
+            return;
+        }
+
+        let mut tip_appearance = appearance.clone();
+        tip_appearance.show_border = true;
+        tip_appearance.corner_radius_dip = 6.0;
+
+        let backdrop_changed = unsafe {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TooltipPaintState>;
+            ptr.as_ref()
+                .and_then(|c| c.try_borrow_mut().ok())
+                .map(|mut st| {
+                    let bd_diff = st.appearance.backdrop != tip_appearance.backdrop
+                        || st.palette.is_dark != palette.is_dark
+                        || st.palette.background != palette.background
+                        || st.palette.popup_border != palette.popup_border;
+                    st.appearance = tip_appearance.clone();
+                    st.palette = *palette;
+                    bd_diff
+                })
+                .unwrap_or(false)
+        };
+        if backdrop_changed {
+            apply_segment_backdrop(hwnd, &tip_appearance, palette);
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
 
     pub fn hide(&mut self) {

@@ -74,11 +74,11 @@ function Get-CargoPackageVersion {
     )
 
     if (-not $RootDir) {
-        return '0.2.0'
+        return '0.3.0'
     }
     $cargoToml = Join-Path $RootDir 'Cargo.toml'
     if (-not (Test-Path -LiteralPath $cargoToml)) {
-        return '0.2.0'
+        return '0.3.0'
     }
 
     $inPackage = $false
@@ -92,7 +92,7 @@ function Get-CargoPackageVersion {
             return $Matches[1]
         }
     }
-    return '0.2.0'
+    return '0.3.0'
 }
 
 function Invoke-RestoreNativeTaskbar {

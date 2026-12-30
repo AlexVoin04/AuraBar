@@ -166,9 +166,9 @@ pub fn is_window_cloaked(hwnd: HWND) -> bool {
     res.is_ok() && cloaked != 0
 }
 
-/// Returns the DWM extended frame bounds (excluding invisible Win11 resize shadows),
-/// falling back to `GetWindowRect` if DWM cannot report them.
-pub fn extended_frame_bounds(hwnd: HWND) -> Option<RectPx> {
+/// Returns the raw DWM extended frame bounds (`DWMWA_EXTENDED_FRAME_BOUNDS`) excluding
+/// invisible Win11 resize shadows, or `None` when DWM does not provide them.
+pub fn dwm_extended_frame_bounds(hwnd: HWND) -> Option<RectPx> {
     let mut rect = RECT::default();
     let res = unsafe {
         DwmGetWindowAttribute(
@@ -178,10 +178,16 @@ pub fn extended_frame_bounds(hwnd: HWND) -> Option<RectPx> {
             size_of::<RECT>() as u32,
         )
     };
-    if res.is_ok() {
-        return Some(RectPx::from(rect));
-    }
-    unsafe { GetWindowRect(hwnd, &mut rect).ok().map(|()| RectPx::from(rect)) }
+    res.is_ok().then(|| RectPx::from(rect))
+}
+
+/// Returns the DWM extended frame bounds (excluding invisible Win11 resize shadows),
+/// falling back to `GetWindowRect` if DWM cannot report them.
+pub fn extended_frame_bounds(hwnd: HWND) -> Option<RectPx> {
+    dwm_extended_frame_bounds(hwnd).or_else(|| {
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rect).ok().map(|()| RectPx::from(rect)) }
+    })
 }
 
 /// Resolves the full executable path for `pid` using `PROCESS_QUERY_LIMITED_INFORMATION`.

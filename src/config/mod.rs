@@ -46,14 +46,16 @@ impl AuraConfig {
         self.taskbar.segment_gap_dip = self.taskbar.segment_gap_dip.clamp(0.0, 64.0);
         self.taskbar.jump_list_max_items = self.taskbar.jump_list_max_items.clamp(0, 30);
 
-        if !self.appearance.tint_opacity.is_finite() {
-            self.appearance.tint_opacity = 0.72;
-        }
-        self.appearance.tint_opacity = self.appearance.tint_opacity.clamp(0.0, 1.0);
         if !self.appearance.corner_radius_dip.is_finite() {
             self.appearance.corner_radius_dip = 10.0;
         }
         self.appearance.corner_radius_dip = self.appearance.corner_radius_dip.clamp(0.0, 24.0);
+        self.appearance
+            .dark
+            .validate(ThemePaletteConfig::default_dark());
+        self.appearance
+            .light
+            .validate(ThemePaletteConfig::default_light());
 
         self.shyness.show_delay_ms = self.shyness.show_delay_ms.clamp(0, 2000);
         self.shyness.hide_delay_ms = self.shyness.hide_delay_ms.clamp(0, 5000);
@@ -350,31 +352,367 @@ pub enum BackdropMode {
     Solid,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct AppearanceConfig {
-    pub backdrop: BackdropMode,
-    pub dark_mode: bool,
-    pub tint_color: String,
-    pub tint_opacity: f32,
+pub struct ThemePaletteConfig {
+    #[serde(alias = "tint_color")]
+    pub background_color: String,
     pub accent_color: String,
     pub border_color: String,
+    #[serde(alias = "tint_opacity")]
+    pub opacity: f32,
+}
+
+impl ThemePaletteConfig {
+    pub fn default_dark() -> Self {
+        Self {
+            background_color: "#1C1C22".to_string(),
+            accent_color: "#60CDFF".to_string(),
+            border_color: "#3A3A44".to_string(),
+            opacity: 0.85,
+        }
+    }
+
+    pub fn default_light() -> Self {
+        Self {
+            background_color: "#F3F3F5".to_string(),
+            accent_color: "#0067C0".to_string(),
+            border_color: "#D0D4DC".to_string(),
+            opacity: 0.88,
+        }
+    }
+
+    pub fn validate(&mut self, defaults: Self) {
+        if !self.opacity.is_finite() {
+            self.opacity = defaults.opacity;
+        }
+        self.opacity = self.opacity.clamp(0.0, 1.0);
+
+        if ColorRgba::parse_hex(&self.background_color, None).is_none() {
+            self.background_color = defaults.background_color;
+        }
+        if ColorRgba::parse_hex(&self.accent_color, None).is_none() {
+            self.accent_color = defaults.accent_color;
+        }
+        if ColorRgba::parse_hex(&self.border_color, None).is_none() {
+            self.border_color = defaults.border_color;
+        }
+    }
+}
+
+impl Default for ThemePaletteConfig {
+    fn default() -> Self {
+        Self::default_dark()
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct PartialThemePaletteConfig {
+    #[serde(alias = "tint_color")]
+    background_color: Option<String>,
+    accent_color: Option<String>,
+    border_color: Option<String>,
+    #[serde(alias = "tint_opacity")]
+    opacity: Option<f32>,
+}
+
+impl PartialThemePaletteConfig {
+    fn merge_into(self, target: &mut ThemePaletteConfig) {
+        if let Some(bg) = self.background_color {
+            target.background_color = bg;
+        }
+        if let Some(acc) = self.accent_color {
+            target.accent_color = acc;
+        }
+        if let Some(br) = self.border_color {
+            target.border_color = br;
+        }
+        if let Some(op) = self.opacity {
+            target.opacity = op;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct RawAppearanceConfig {
+    backdrop: Option<BackdropMode>,
+    theme_mode: Option<ThemeMode>,
+    dark_mode: Option<bool>,
+    #[serde(alias = "background_color")]
+    tint_color: Option<String>,
+    #[serde(alias = "opacity")]
+    tint_opacity: Option<f32>,
+    accent_color: Option<String>,
+    border_color: Option<String>,
+    show_border: Option<bool>,
+    corner_radius_dip: Option<f32>,
+    dark: Option<PartialThemePaletteConfig>,
+    light: Option<PartialThemePaletteConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RawAppearanceConfig")]
+pub struct AppearanceConfig {
+    pub backdrop: BackdropMode,
+    pub theme_mode: ThemeMode,
     pub show_border: bool,
     pub corner_radius_dip: f32,
+    pub dark: ThemePaletteConfig,
+    pub light: ThemePaletteConfig,
+}
+
+impl From<RawAppearanceConfig> for AppearanceConfig {
+    fn from(raw: RawAppearanceConfig) -> Self {
+        let defaults = Self::default();
+        let theme_mode = raw.theme_mode.unwrap_or_else(|| match raw.dark_mode {
+            Some(false) => ThemeMode::Light,
+            _ => ThemeMode::Dark,
+        });
+
+        let mut dark = ThemePaletteConfig::default_dark();
+        if let Some(d) = raw.dark {
+            d.merge_into(&mut dark);
+        } else {
+            if let Some(bg) = raw.tint_color {
+                dark.background_color = bg;
+            }
+            if let Some(acc) = raw.accent_color {
+                dark.accent_color = acc;
+            }
+            if let Some(br) = raw.border_color {
+                dark.border_color = br;
+            }
+            if let Some(op) = raw.tint_opacity {
+                dark.opacity = op;
+            }
+        }
+
+        let mut light = ThemePaletteConfig::default_light();
+        if let Some(l) = raw.light {
+            l.merge_into(&mut light);
+        }
+
+        Self {
+            backdrop: raw.backdrop.unwrap_or(defaults.backdrop),
+            theme_mode,
+            show_border: raw.show_border.unwrap_or(defaults.show_border),
+            corner_radius_dip: raw.corner_radius_dip.unwrap_or(defaults.corner_radius_dip),
+            dark,
+            light,
+        }
+    }
 }
 
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             backdrop: BackdropMode::DwmAcrylic,
-            dark_mode: true,
-            tint_color: "#1C1C22".to_string(),
-            tint_opacity: 0.72,
-            accent_color: "#60CDFF".to_string(),
-            border_color: "#3A3A44".to_string(),
+            theme_mode: ThemeMode::Dark,
             show_border: true,
             corner_radius_dip: 10.0,
+            dark: ThemePaletteConfig::default_dark(),
+            light: ThemePaletteConfig::default_light(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedThemePalette {
+    pub is_dark: bool,
+    pub background: ColorRgba,
+    pub opacity: f32,
+    pub border: ColorRgba,
+    pub accent: ColorRgba,
+    pub text_on_accent: ColorRgba,
+    pub text_primary: ColorRgba,
+    pub text_secondary: ColorRgba,
+    pub text_muted: ColorRgba,
+    pub text_disabled: ColorRgba,
+    pub icon_glyph: ColorRgba,
+    pub icon_dim: ColorRgba,
+    pub hover_fill: ColorRgba,
+    pub pressed_fill: ColorRgba,
+    pub active_fill: ColorRgba,
+    pub inactive_pill: ColorRgba,
+    pub fallback_badge_fill: ColorRgba,
+    pub popup_background: ColorRgba,
+    pub popup_border: ColorRgba,
+    pub separator: ColorRgba,
+    pub scrollbar_thumb: ColorRgba,
+    pub warning: ColorRgba,
+    pub critical: ColorRgba,
+}
+
+fn parse_border_rgba(hex: &str, default_alpha: u8, fallback: ColorRgba) -> ColorRgba {
+    let trimmed = hex.trim();
+    let Some(stripped) = trimmed.strip_prefix('#') else {
+        return fallback;
+    };
+    let alpha_override = if stripped.len() == 6 {
+        Some(default_alpha as f32 / 255.0)
+    } else {
+        None
+    };
+    ColorRgba::parse_hex(trimmed, alpha_override).unwrap_or(fallback)
+}
+
+impl AppearanceConfig {
+    pub fn is_dark_effective(&self, system_is_dark: bool) -> bool {
+        match self.theme_mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => system_is_dark,
+        }
+    }
+
+    pub fn palette(&self, is_dark: bool) -> &ThemePaletteConfig {
+        if is_dark {
+            &self.dark
+        } else {
+            &self.light
+        }
+    }
+
+    pub fn palette_mut(&mut self, is_dark: bool) -> &mut ThemePaletteConfig {
+        if is_dark {
+            &mut self.dark
+        } else {
+            &mut self.light
+        }
+    }
+
+    pub fn active_palette(&self, system_is_dark: bool) -> &ThemePaletteConfig {
+        self.palette(self.is_dark_effective(system_is_dark))
+    }
+
+    pub fn resolve_theme_with_system(&self, system_is_dark: bool) -> ResolvedThemePalette {
+        let is_dark = self.is_dark_effective(system_is_dark);
+        let pal = self.palette(is_dark);
+        let default_opacity = if is_dark { 0.85 } else { 0.88 };
+        let opacity = if pal.opacity.is_finite() {
+            pal.opacity.clamp(0.0, 1.0)
+        } else {
+            default_opacity
+        };
+        let op_a = (opacity * 255.0).round() as u8;
+
+        let (background, border, accent) = if is_dark {
+            let bg = ColorRgba::parse_hex(&pal.background_color, Some(opacity))
+                .unwrap_or(ColorRgba::new(0x1C, 0x1C, 0x22, op_a));
+            let br = parse_border_rgba(
+                &pal.border_color,
+                0xCC,
+                ColorRgba::new(0x3A, 0x3A, 0x44, 0xCC),
+            );
+            let acc = ColorRgba::parse_hex(&pal.accent_color, Some(1.0))
+                .unwrap_or(ColorRgba::new(0x60, 0xCD, 0xFF, 0xFF));
+            (bg, br, acc)
+        } else {
+            let bg = ColorRgba::parse_hex(&pal.background_color, Some(opacity))
+                .unwrap_or(ColorRgba::new(0xF3, 0xF3, 0xF5, op_a));
+            let br = parse_border_rgba(
+                &pal.border_color,
+                0xE0,
+                ColorRgba::new(0xD0, 0xD4, 0xDC, 0xE0),
+            );
+            let acc = ColorRgba::parse_hex(&pal.accent_color, Some(1.0))
+                .unwrap_or(ColorRgba::new(0x00, 0x67, 0xC0, 0xFF));
+            (bg, br, acc)
+        };
+
+        let text_on_accent = if accent.relative_luminance() > 0.28 {
+            ColorRgba::new(0x0F, 0x17, 0x22, 0xFF)
+        } else {
+            ColorRgba::new(0xFF, 0xFF, 0xFF, 0xFF)
+        };
+
+        if is_dark {
+            let popup_background =
+                background.with_opacity((opacity.max(0.82) * 0.92).clamp(0.75, 0.96));
+            ResolvedThemePalette {
+                is_dark: true,
+                background,
+                opacity,
+                border,
+                accent,
+                text_on_accent,
+                text_primary: ColorRgba::new(0xF4, 0xF5, 0xFA, 0xF7),
+                text_secondary: ColorRgba::new(0xCC, 0xD1, 0xDE, 0xD9),
+                text_muted: ColorRgba::new(0xA8, 0xB0, 0xC2, 0xC4),
+                text_disabled: ColorRgba::new(0xA8, 0xB0, 0xC2, 0x66),
+                icon_glyph: ColorRgba::new(0xF4, 0xF5, 0xFA, 0xF5),
+                icon_dim: ColorRgba::new(0xD6, 0xDC, 0xE8, 0x5C),
+                hover_fill: ColorRgba::new(0xFF, 0xFF, 0xFF, 0x1A),
+                pressed_fill: ColorRgba::new(0xFF, 0xFF, 0xFF, 0x29),
+                active_fill: ColorRgba::new(0xFF, 0xFF, 0xFF, 0x1F),
+                inactive_pill: ColorRgba::new(0xD9, 0xDE, 0xEB, 0x7A),
+                fallback_badge_fill: ColorRgba::new(0xFF, 0xFF, 0xFF, 0x24),
+                popup_background,
+                popup_border: border,
+                separator: ColorRgba::new(0xFF, 0xFF, 0xFF, 0x24),
+                scrollbar_thumb: ColorRgba::new(0xFF, 0xFF, 0xFF, 0x47),
+                warning: ColorRgba::new(0xFC, 0xBF, 0x42, 0xFA),
+                critical: ColorRgba::new(0xF5, 0x6B, 0x6B, 0xFA),
+            }
+        } else {
+            let popup_background =
+                background.with_opacity((opacity.max(0.86) * 0.94).clamp(0.80, 0.97));
+            ResolvedThemePalette {
+                is_dark: false,
+                background,
+                opacity,
+                border,
+                accent,
+                text_on_accent,
+                text_primary: ColorRgba::new(0x18, 0x18, 0x1D, 0xF8),
+                text_secondary: ColorRgba::new(0x36, 0x3A, 0x45, 0xEB),
+                text_muted: ColorRgba::new(0x4E, 0x52, 0x5E, 0xE0),
+                text_disabled: ColorRgba::new(0x4E, 0x52, 0x5E, 0x73),
+                icon_glyph: ColorRgba::new(0x18, 0x18, 0x1D, 0xF5),
+                icon_dim: ColorRgba::new(0x4E, 0x52, 0x5E, 0x66),
+                hover_fill: ColorRgba::new(0x00, 0x00, 0x00, 0x10),
+                pressed_fill: ColorRgba::new(0x00, 0x00, 0x00, 0x24),
+                active_fill: ColorRgba::new(0x00, 0x00, 0x00, 0x1C),
+                inactive_pill: ColorRgba::new(0x3A, 0x3E, 0x4A, 0x85),
+                fallback_badge_fill: ColorRgba::new(0x00, 0x00, 0x00, 0x1A),
+                popup_background,
+                popup_border: border,
+                separator: ColorRgba::new(0x00, 0x00, 0x00, 0x1F),
+                scrollbar_thumb: ColorRgba::new(0x00, 0x00, 0x00, 0x40),
+                warning: ColorRgba::new(0xB8, 0x6B, 0x00, 0xFA),
+                critical: ColorRgba::new(0xC4, 0x23, 0x23, 0xFA),
+            }
+        }
+    }
+
+    pub fn resolve_theme(&self) -> ResolvedThemePalette {
+        let system_is_dark = match self.theme_mode {
+            ThemeMode::System => crate::win32::dwm::query_windows_system_is_dark(),
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+        };
+        self.resolve_theme_with_system(system_is_dark)
+    }
+}
+
+impl AuraConfig {
+    pub fn resolve_theme_with_system(&self, system_is_dark: bool) -> ResolvedThemePalette {
+        self.appearance.resolve_theme_with_system(system_is_dark)
+    }
+
+    pub fn resolve_theme(&self) -> ResolvedThemePalette {
+        self.appearance.resolve_theme()
     }
 }
 
@@ -670,6 +1008,54 @@ pub struct ColorRgba {
 }
 
 impl ColorRgba {
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub const fn with_alpha(self, a: u8) -> Self {
+        Self {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a,
+        }
+    }
+
+    pub fn with_opacity(self, opacity: f32) -> Self {
+        let clamped = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        Self {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a: (clamped * 255.0).round() as u8,
+        }
+    }
+
+    /// Computes WCAG 2.1 relative luminance in `0.0..=1.0` from sRGB channels.
+    pub fn relative_luminance(self) -> f32 {
+        fn linearize(channel: u8) -> f32 {
+            let c = channel as f32 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * linearize(self.r) + 0.7152 * linearize(self.g) + 0.0722 * linearize(self.b)
+    }
+
+    /// Computes WCAG 2.1 contrast ratio between two opaque RGB colors (`1.0..=21.0`).
+    pub fn contrast_ratio(self, other: Self) -> f32 {
+        let l1 = self.relative_luminance();
+        let l2 = other.relative_luminance();
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
     pub fn parse_hex(s: &str, alpha_override: Option<f32>) -> Option<Self> {
         let hex = s.trim().strip_prefix('#')?;
         let (a, r, g, b) = match hex.len() {
@@ -763,7 +1149,10 @@ mod tests {
         cfg.taskbar.bottom_margin_dip = -5.0;
         cfg.taskbar.edge_margin_dip = 999.0;
         cfg.taskbar.jump_list_max_items = 99;
-        cfg.appearance.tint_opacity = 2.5;
+        cfg.appearance.dark.opacity = 2.5;
+        cfg.appearance.light.opacity = -0.5;
+        cfg.appearance.dark.background_color = "invalid".to_string();
+        cfg.appearance.light.accent_color = "#12345".to_string();
         cfg.appearance.corner_radius_dip = -1.0;
         cfg.shyness.animation_ms = 5;
         cfg.shyness.trigger_height_px = 0;
@@ -774,7 +1163,10 @@ mod tests {
         assert_eq!(cfg.taskbar.bottom_margin_dip, 0.0);
         assert_eq!(cfg.taskbar.edge_margin_dip, 64.0);
         assert_eq!(cfg.taskbar.jump_list_max_items, 30);
-        assert_eq!(cfg.appearance.tint_opacity, 1.0);
+        assert_eq!(cfg.appearance.dark.opacity, 1.0);
+        assert_eq!(cfg.appearance.light.opacity, 0.0);
+        assert_eq!(cfg.appearance.dark.background_color, "#1C1C22");
+        assert_eq!(cfg.appearance.light.accent_color, "#0067C0");
         assert_eq!(cfg.appearance.corner_radius_dip, 0.0);
         assert_eq!(cfg.shyness.animation_ms, 50);
         assert_eq!(cfg.shyness.trigger_height_px, 1);
@@ -1202,5 +1594,222 @@ metric_order = []
             let reparsed = AuraConfig::load_from_str(&ser).expect("reparse temp_source variant");
             assert_eq!(reparsed.monitor.temp_source, expected);
         }
+    }
+
+    #[test]
+    fn legacy_appearance_dark_mode_and_root_fields_migrate_without_breaking_light_palette() {
+        // 1. Legacy dark_mode = false without theme_mode -> ThemeMode::Light, light defaults intact.
+        let legacy_light = AuraConfig::load_from_str(
+            r##"
+[appearance]
+dark_mode = false
+tint_color = "#111216"
+tint_opacity = 0.61
+accent_color = "#FF6B6B"
+border_color = "#444852"
+"##,
+        )
+        .expect("parse legacy dark_mode = false");
+        assert_eq!(legacy_light.appearance.theme_mode, ThemeMode::Light);
+        assert_eq!(legacy_light.appearance.dark.background_color, "#111216");
+        assert!((legacy_light.appearance.dark.opacity - 0.61).abs() < 1e-5);
+        assert_eq!(legacy_light.appearance.dark.accent_color, "#FF6B6B");
+        assert_eq!(legacy_light.appearance.dark.border_color, "#444852");
+        assert_eq!(
+            legacy_light.appearance.light,
+            ThemePaletteConfig::default_light()
+        );
+
+        // 2. Legacy dark_mode = true without theme_mode -> ThemeMode::Dark, root aliases work.
+        let legacy_dark = AuraConfig::load_from_str(
+            r##"
+[appearance]
+dark_mode = true
+background_color = "#161E2E"
+opacity = 0.77
+"##,
+        )
+        .expect("parse legacy dark_mode = true");
+        assert_eq!(legacy_dark.appearance.theme_mode, ThemeMode::Dark);
+        assert_eq!(legacy_dark.appearance.dark.background_color, "#161E2E");
+        assert!((legacy_dark.appearance.dark.opacity - 0.77).abs() < 1e-5);
+        assert_eq!(
+            legacy_dark.appearance.light,
+            ThemePaletteConfig::default_light()
+        );
+
+        // 3. Explicit theme_mode takes priority over legacy dark_mode.
+        let override_mode = AuraConfig::load_from_str(
+            r#"
+[appearance]
+theme_mode = "system"
+dark_mode = false
+"#,
+        )
+        .expect("parse theme_mode overriding dark_mode");
+        assert_eq!(override_mode.appearance.theme_mode, ThemeMode::System);
+
+        // 4. Partial [appearance.light] merges onto light defaults, never dark defaults.
+        let partial_light = AuraConfig::load_from_str(
+            r##"
+[appearance]
+theme_mode = "light"
+
+[appearance.light]
+background_color = "#F7F4EE"
+"##,
+        )
+        .expect("parse partial [appearance.light]");
+        assert_eq!(partial_light.appearance.light.background_color, "#F7F4EE");
+        assert_eq!(
+            partial_light.appearance.light.accent_color,
+            ThemePaletteConfig::default_light().accent_color
+        );
+        assert_eq!(
+            partial_light.appearance.light.border_color,
+            ThemePaletteConfig::default_light().border_color
+        );
+        assert!(
+            (partial_light.appearance.light.opacity - ThemePaletteConfig::default_light().opacity)
+                .abs()
+                < 1e-5
+        );
+        assert_eq!(
+            partial_light.appearance.dark,
+            ThemePaletteConfig::default_dark()
+        );
+
+        // 5. Serialized config emits theme_mode + [appearance.dark] + [appearance.light] and omits legacy dark_mode.
+        let ser = toml::to_string_pretty(&partial_light).expect("serialize dual-theme config");
+        assert!(ser.contains("theme_mode = \"light\""));
+        assert!(ser.contains("[appearance.dark]"));
+        assert!(ser.contains("[appearance.light]"));
+        assert!(!ser.contains("dark_mode"));
+        let reparsed = AuraConfig::load_from_str(&ser).expect("reparse dual-theme config");
+        assert_eq!(reparsed.appearance, partial_light.appearance);
+    }
+
+    #[test]
+    fn independent_dark_and_light_palettes_roundtrip_and_validate() {
+        let mut cfg = AuraConfig::default();
+        cfg.appearance.theme_mode = ThemeMode::Dark;
+        cfg.appearance.dark = ThemePaletteConfig {
+            background_color: "#162421".to_string(),
+            accent_color: "#34D399".to_string(),
+            border_color: "#2E403B".to_string(),
+            opacity: 0.78,
+        };
+        cfg.appearance.light = ThemePaletteConfig {
+            background_color: "#E8F0F8".to_string(),
+            accent_color: "#2563EB".to_string(),
+            border_color: "#C4D2E2".to_string(),
+            opacity: 0.92,
+        };
+        cfg.validate();
+
+        let ser = toml::to_string_pretty(&cfg).expect("serialize custom palettes");
+        let reparsed = AuraConfig::load_from_str(&ser).expect("reparse custom palettes");
+        assert_eq!(reparsed.appearance.dark, cfg.appearance.dark);
+        assert_eq!(reparsed.appearance.light, cfg.appearance.light);
+
+        // Invalid values in one palette reset strictly to that palette's defaults.
+        let mut bad = cfg.clone();
+        bad.appearance.dark.background_color = "bad".to_string();
+        bad.appearance.dark.opacity = f32::NAN;
+        bad.appearance.light.accent_color = "not_hex".to_string();
+        bad.appearance.light.border_color = "#12".to_string();
+        bad.appearance.light.opacity = 1.9;
+        bad.validate();
+
+        assert_eq!(bad.appearance.dark.background_color, "#1C1C22");
+        assert!((bad.appearance.dark.opacity - 0.85).abs() < 1e-5);
+        assert_eq!(bad.appearance.dark.accent_color, "#34D399");
+        assert_eq!(bad.appearance.light.background_color, "#E8F0F8");
+        assert_eq!(bad.appearance.light.accent_color, "#0067C0");
+        assert_eq!(bad.appearance.light.border_color, "#D0D4DC");
+        assert!((bad.appearance.light.opacity - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn resolved_theme_palette_polarity_and_wcag_aa_contrast() {
+        let mut cfg = AuraConfig::default();
+
+        // Dark mode polarity & contrast across curated dark backgrounds.
+        cfg.appearance.theme_mode = ThemeMode::Dark;
+        for hex in [
+            "#1C1C22", "#141418", "#161E2E", "#1E242B", "#162421", "#241820",
+        ] {
+            cfg.appearance.dark.background_color = hex.to_string();
+            let p = cfg.resolve_theme_with_system(false);
+            assert!(p.is_dark);
+            assert!(p.background.relative_luminance() < 0.05, "dark bg {hex}");
+            assert!(p.text_primary.relative_luminance() > 0.8);
+            assert!(
+                p.text_primary.contrast_ratio(p.background) >= 4.5,
+                "dark text_primary contrast on {hex}"
+            );
+            assert!(
+                p.text_secondary.contrast_ratio(p.background) >= 4.5,
+                "dark text_secondary contrast on {hex}"
+            );
+            assert!(
+                p.text_muted.contrast_ratio(p.background) >= 4.5,
+                "dark text_muted contrast on {hex}"
+            );
+            assert!(
+                p.icon_glyph.contrast_ratio(p.background) >= 4.5,
+                "dark icon_glyph contrast on {hex}"
+            );
+            assert!(
+                p.text_on_accent.contrast_ratio(p.accent) >= 4.5,
+                "dark text_on_accent contrast"
+            );
+            // Dark hover fill uses light translucent white.
+            assert_eq!((p.hover_fill.r, p.hover_fill.g, p.hover_fill.b), (255, 255, 255));
+        }
+
+        // Light mode polarity & contrast across curated light backgrounds.
+        cfg.appearance.theme_mode = ThemeMode::Light;
+        for hex in [
+            "#F3F3F5", "#F7F4EE", "#E8F0F8", "#E2E5EC", "#E6F3F0", "#EFEBF7",
+        ] {
+            cfg.appearance.light.background_color = hex.to_string();
+            let p = cfg.resolve_theme_with_system(true);
+            assert!(!p.is_dark);
+            assert!(p.background.relative_luminance() > 0.7, "light bg {hex}");
+            assert!(p.text_primary.relative_luminance() < 0.05);
+            assert!(
+                p.text_primary.contrast_ratio(p.background) >= 4.5,
+                "light text_primary contrast on {hex}"
+            );
+            assert!(
+                p.text_secondary.contrast_ratio(p.background) >= 4.5,
+                "light text_secondary contrast on {hex}"
+            );
+            assert!(
+                p.text_muted.contrast_ratio(p.background) >= 4.5,
+                "light text_muted contrast on {hex}"
+            );
+            assert!(
+                p.icon_glyph.contrast_ratio(p.background) >= 4.5,
+                "light icon_glyph contrast on {hex}"
+            );
+            assert!(
+                p.text_on_accent.contrast_ratio(p.accent) >= 4.5,
+                "light text_on_accent contrast"
+            );
+            // Light hover/active fills use soft translucent black (never white).
+            assert_eq!((p.hover_fill.r, p.hover_fill.g, p.hover_fill.b), (0, 0, 0));
+            assert_eq!((p.active_fill.r, p.active_fill.g, p.active_fill.b), (0, 0, 0));
+            assert_eq!(
+                (p.pressed_fill.r, p.pressed_fill.g, p.pressed_fill.b),
+                (0, 0, 0)
+            );
+        }
+
+        // System mode dynamically follows the supplied Windows system theme flag.
+        cfg.appearance.theme_mode = ThemeMode::System;
+        assert!(cfg.resolve_theme_with_system(true).is_dark);
+        assert!(!cfg.resolve_theme_with_system(false).is_dark);
     }
 }

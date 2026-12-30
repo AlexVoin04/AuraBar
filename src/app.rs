@@ -27,7 +27,8 @@ use crate::monitor::flyout::{
 use crate::render::RenderContext;
 use crate::settings_ui::controls::SettingsSection;
 use crate::settings_ui::{
-    close_settings_window, open_or_focus_settings_window, sync_external_config_to_settings_window,
+    close_settings_window, notify_settings_window_system_theme_changed,
+    open_or_focus_settings_window, sync_external_config_to_settings_window,
     take_pending_settings_update, SettingsUi,
 };
 use crate::shyness::occlusion::ShellOverlayKind;
@@ -41,10 +42,12 @@ use crate::taskbar::{
     TIMER_OVERFLOW_DONOR_CLEANUP, TIMER_OVERFLOW_MENU_GUARD, TIMER_OVERFLOW_RMB_STAGE,
     TIMER_OVERFLOW_VERIFY, TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_PINNED_MENU_WATCHDOG,
     TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_HOST_REBROADCAST, TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN,
-    TIMER_TRAY_TOOLTIP, TRAY_HOST_REBROADCAST_DELAY_MS, TRAY_HOST_SUPPLEMENTAL_SCAN_DELAY_MS,
+    TIMER_TRAY_POST_MENU_PRUNE, TIMER_TRAY_TOOLTIP, TRAY_HOST_REBROADCAST_DELAY_MS,
+    TRAY_HOST_SUPPLEMENTAL_SCAN_DELAY_MS,
 };
 use crate::tray::host::TrayClickKind;
 use crate::win32::app_visibility::AppVisibilityMonitor;
+use crate::win32::dwm::query_windows_system_is_dark;
 use crate::win32::failsafe::{
     any_monitor_work_area_needs_release, broadcast_taskbar_created, clear_coordinator_hwnd,
     is_applying_work_area, is_self_taskbar_created_broadcast,
@@ -307,6 +310,7 @@ impl Drop for AppCoordinator {
             let _ = KillTimer(Some(self.hwnd), TIMER_PINNED_MENU_WATCHDOG);
             let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_HOST_REBROADCAST);
             let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN);
+            let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_POST_MENU_PRUNE);
             let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_REAPPLY);
             let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_VERIFY);
             let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_SETTINGS_DEBOUNCE);
@@ -428,9 +432,30 @@ unsafe fn sync_open_monitor_flyout(cell: &RefCell<CoordinatorState>) {
         .try_borrow()
         .ok()
         .map(|state| state.taskbar_manager.monitor_snapshot_and_config());
-    if let Some((snap, appearance, monitor_cfg)) = payload {
-        update_monitor_flyout(&snap, &appearance, &monitor_cfg);
+    if let Some((snap, appearance, palette, monitor_cfg)) = payload {
+        update_monitor_flyout(&snap, &appearance, &palette, &monitor_cfg);
     }
+}
+
+/// Returns `true` when `WM_SETTINGCHANGE`'s `lParam` points to `"ImmersiveColorSet"`.
+unsafe fn is_immersive_color_set_setting_change(lparam: LPARAM) -> bool {
+    if lparam.0 == 0 {
+        return false;
+    }
+    let ptr = lparam.0 as *const u16;
+    const MAX_LEN: usize = 128;
+    let mut len = 0usize;
+    while len < MAX_LEN {
+        if *ptr.add(len) == 0 {
+            break;
+        }
+        len += 1;
+    }
+    if len == 0 || len == MAX_LEN {
+        return false;
+    }
+    let slice = std::slice::from_raw_parts(ptr, len);
+    String::from_utf16_lossy(slice).eq_ignore_ascii_case("ImmersiveColorSet")
 }
 
 unsafe fn present_popup_outside_borrow(
@@ -443,9 +468,7 @@ unsafe fn present_popup_outside_borrow(
     let is_language_menu = popup.is_language_menu();
     // RefCell borrow is strictly dropped across the popup's modal loop.
     let chosen = match &popup {
-        PendingPopup::Menu(m) | PendingPopup::LanguageMenu(m) | PendingPopup::OverflowList(m) => {
-            show_fluent_popup_menu(m)
-        }
+        PendingPopup::Menu(m) | PendingPopup::LanguageMenu(m) => show_fluent_popup_menu(m),
         PendingPopup::OverflowGrid(g) => {
             show_overflow_grid_popup(g, |action| {
                 if let Ok(mut state) = cell.try_borrow_mut() {
@@ -744,6 +767,31 @@ unsafe extern "system" fn coordinator_wnd_proc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
+            if is_immersive_color_set_setting_change(lparam) {
+                // Read registry strictly outside any RefCell::borrow_mut().
+                let new_sys_dark = query_windows_system_is_dark();
+                let mut theme_changed = false;
+                if let Some(cell) = ptr.as_ref() {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        theme_changed = state
+                            .taskbar_manager
+                            .handle_system_theme_change(new_sys_dark);
+                        if theme_changed {
+                            info!(
+                                system_is_dark = new_sys_dark,
+                                "WM_SETTINGCHANGE(ImmersiveColorSet) — hot-reloaded System theme palette"
+                            );
+                        }
+                    }
+                }
+                notify_settings_window_system_theme_changed(new_sys_dark);
+                if theme_changed {
+                    if let Some(cell) = ptr.as_ref() {
+                        sync_open_monitor_flyout(cell);
+                    }
+                }
+                return LRESULT(0);
+            }
             if !is_temporary_tray_menu_work_area_active()
                 && should_reapply_work_area_on_setting_change(
                     is_work_area_release_active(),
@@ -853,17 +901,19 @@ unsafe extern "system" fn coordinator_wnd_proc(
                     (
                         state.taskbar_manager.render_ctx(),
                         state.taskbar_manager.config().clone(),
+                        state.taskbar_manager.system_is_dark(),
                         state.config_path.clone(),
                         state
                             .taskbar_manager
                             .monitor_info_for_hmonitor(target_hmon),
                     )
                 });
-            if let Some((render_ctx, cfg, config_path, target_mon)) = open_args {
+            if let Some((render_ctx, cfg, system_is_dark, config_path, target_mon)) = open_args {
                 open_or_focus_settings_window(
                     hwnd,
                     render_ctx,
                     cfg,
+                    system_is_dark,
                     config_path,
                     target_mon,
                     initial_section,
@@ -1102,8 +1152,13 @@ unsafe extern "system" fn coordinator_wnd_proc(
                     }
                     {
                         let st = &mut *state;
-                        st.taskbar_manager
-                            .on_windows_destroyed(&delta.destroyed_hwnds, st.window_tracker.windows());
+                        let tracked_window_destroyed =
+                            delta.windows_changed && !delta.destroyed_hwnds.is_empty();
+                        st.taskbar_manager.on_windows_destroyed(
+                            &delta.destroyed_hwnds,
+                            tracked_window_destroyed,
+                            st.window_tracker.windows(),
+                        );
                     }
                     if delta.windows_changed {
                         let st = &mut *state;

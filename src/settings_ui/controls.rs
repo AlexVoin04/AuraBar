@@ -7,6 +7,7 @@ use windows::Win32::Foundation::LPARAM;
 use crate::config::{
     AuraConfig, BackdropMode, CombineMode, MonitorLayoutStyle, MonitorMetricGroup,
     MonitorTempSource, MonitorWindowFilter, OverflowStyle, PowerAction, RamDisplayMode, SizePreset,
+    ThemeMode,
 };
 use crate::monitor::gpu::GpuBackendKind;
 use crate::monitor::temp_bridge::TempBridgeStatus;
@@ -89,38 +90,121 @@ impl SettingsSection {
     }
 }
 
+/// Which theme palette block (`[appearance.dark]` or `[appearance.light]`) is currently being
+/// edited in the settings UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EditingPalette {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl EditingPalette {
+    pub fn from_is_dark(is_dark: bool) -> Self {
+        if is_dark {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+
+    pub fn is_dark(self) -> bool {
+        matches!(self, Self::Dark)
+    }
+
+    pub fn to_index(self) -> usize {
+        match self {
+            Self::Dark => 0,
+            Self::Light => 1,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Light,
+            _ => Self::Dark,
+        }
+    }
+}
+
 /// Curated dark background tint presets (`#RRGGBB`, label).
-pub const TINT_COLOR_PRESETS: &[(&str, &str)] = &[
+pub const DARK_BG_COLOR_PRESETS: &[(&str, &str)] = &[
     ("#1C1C22", "Графит"),
-    ("#141418", "Обсидиан"),
-    ("#181C26", "Полночь"),
-    ("#1E1B24", "Слива"),
-    ("#17211F", "Хвоя"),
-    ("#25252C", "Сталь"),
-    ("#0E0E12", "Чёрный"),
+    ("#141418", "Глубокий уголь"),
+    ("#161E2E", "Тёмно-синий"),
+    ("#1E242B", "Сланцевый"),
+    ("#162421", "Тёмный изумруд"),
+    ("#241820", "Бордовый нуар"),
 ];
 
-/// Curated Fluent accent color presets (`#RRGGBB`, label).
-pub const ACCENT_COLOR_PRESETS: &[(&str, &str)] = &[
-    ("#60CDFF", "Голубой"),
-    ("#4CC2FF", "Лазурный"),
-    ("#7B8BFF", "Индиго"),
-    ("#C084FC", "Фиолетовый"),
-    ("#34D399", "Изумрудный"),
-    ("#FBBF24", "Янтарный"),
-    ("#FB7185", "Коралловый"),
+/// Curated light background tint presets (`#RRGGBB`, label).
+pub const LIGHT_BG_COLOR_PRESETS: &[(&str, &str)] = &[
+    ("#F3F3F5", "Светлый акрил"),
+    ("#F7F4EE", "Тёплый фарфор"),
+    ("#E8F0F8", "Ледяной туман"),
+    ("#E2E5EC", "Светлый кварц"),
+    ("#E6F3F0", "Мятный шёлк"),
+    ("#EFEBF7", "Лавандовый дым"),
 ];
+
+/// Curated Fluent accent color presets for dark theme (`#RRGGBB`, label).
+pub const DARK_ACCENT_COLOR_PRESETS: &[(&str, &str)] = &[
+    ("#60CDFF", "Голубой"),
+    ("#A78BFA", "Лавандовый"),
+    ("#34D399", "Изумрудный"),
+    ("#FB923C", "Оранжевый"),
+    ("#F472B6", "Розовый"),
+    ("#FACC15", "Янтарный"),
+];
+
+/// Curated deep high-contrast Fluent accent color presets for light theme (`#RRGGBB`, label).
+pub const LIGHT_ACCENT_COLOR_PRESETS: &[(&str, &str)] = &[
+    ("#0067C0", "Синий"),
+    ("#6D28D9", "Фиолетовый"),
+    ("#059669", "Изумрудный"),
+    ("#D97706", "Янтарный"),
+    ("#DB2777", "Малиновый"),
+    ("#2563EB", "Королевский синий"),
+];
+
+pub fn bg_presets_for(palette: EditingPalette) -> &'static [(&'static str, &'static str)] {
+    match palette {
+        EditingPalette::Dark => DARK_BG_COLOR_PRESETS,
+        EditingPalette::Light => LIGHT_BG_COLOR_PRESETS,
+    }
+}
+
+pub fn accent_presets_for(palette: EditingPalette) -> &'static [(&'static str, &'static str)] {
+    match palette {
+        EditingPalette::Dark => DARK_ACCENT_COLOR_PRESETS,
+        EditingPalette::Light => LIGHT_ACCENT_COLOR_PRESETS,
+    }
+}
+
+pub fn editing_palette_for_theme_mode(mode: ThemeMode, system_is_dark: bool) -> EditingPalette {
+    let is_dark = match mode {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::System => system_is_dark,
+    };
+    EditingPalette::from_is_dark(is_dark)
+}
+
+pub fn apply_palette_target_select(index: usize) -> EditingPalette {
+    EditingPalette::from_index(index)
+}
 
 /// Strongly-typed identifier for every interactive control in the settings UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingId {
     // Section 1: Taskbar & Appearance
     SizePreset,
+    ThemeMode,
+    PaletteTarget,
     BackdropMode,
     TintOpacity,
     TintColor,
     AccentColor,
-    DarkMode,
     ShowBorder,
     CornerRadiusDip,
     BottomMarginDip,
@@ -311,6 +395,8 @@ impl ResetConfirmState {
 }
 
 const SIZE_PRESET_LABELS: &[&str] = &["S", "M", "L"];
+const THEME_MODE_LABELS: &[&str] = &["Тёмная", "Светлая", "Как в Windows"];
+const PALETTE_TARGET_LABELS: &[&str] = &["Тёмная", "Светлая"];
 const BACKDROP_LABELS: &[&str] = &["Acrylic", "SWCA", "Mica", "Solid"];
 const CORNER_PRESET_LABELS: &[&str] = &["0 px", "4 px", "8 px"];
 const COMBINE_LABELS: &[&str] = &["Никогда", "Авто", "Всегда"];
@@ -347,6 +433,22 @@ fn index_to_size_preset(idx: usize) -> SizePreset {
         0 => SizePreset::S,
         2 => SizePreset::L,
         _ => SizePreset::M,
+    }
+}
+
+fn theme_mode_to_index(m: ThemeMode) -> usize {
+    match m {
+        ThemeMode::Dark => 0,
+        ThemeMode::Light => 1,
+        ThemeMode::System => 2,
+    }
+}
+
+fn index_to_theme_mode(idx: usize) -> ThemeMode {
+    match idx {
+        1 => ThemeMode::Light,
+        2 => ThemeMode::System,
+        _ => ThemeMode::Dark,
     }
 }
 
@@ -515,12 +617,16 @@ pub fn format_refresh_interval_ms(ms: u32) -> String {
 pub fn build_section_items(
     section: SettingsSection,
     config: &AuraConfig,
+    editing_palette: EditingPalette,
+    system_is_dark: bool,
     sys: &SystemDiagnosticsSnapshot,
     monitor_diag: &MonitorDiagnosticsSnapshot,
     reset_armed: bool,
 ) -> Vec<ContentItem> {
     match section {
-        SettingsSection::Taskbar => build_taskbar_section(config),
+        SettingsSection::Taskbar => {
+            build_taskbar_section(config, editing_palette, system_is_dark)
+        }
         SettingsSection::Shyness => build_shyness_section(config),
         SettingsSection::Tray => build_tray_section(config),
         SettingsSection::Monitor => build_monitor_section(config, monitor_diag),
@@ -529,10 +635,35 @@ pub fn build_section_items(
     }
 }
 
-fn build_taskbar_section(config: &AuraConfig) -> Vec<ContentItem> {
+fn build_taskbar_section(
+    config: &AuraConfig,
+    editing_palette: EditingPalette,
+    system_is_dark: bool,
+) -> Vec<ContentItem> {
     let tb = &config.taskbar;
     let ap = &config.appearance;
-    let opacity_pct = (ap.tint_opacity * 100.0).round() as i32;
+    let active_is_dark = ap.is_dark_effective(system_is_dark);
+    let edit_pal = ap.palette(editing_palette.is_dark());
+    let opacity_pct = (edit_pal.opacity * 100.0).round() as i32;
+    let theme_subtitle = match ap.theme_mode {
+        ThemeMode::Dark => "Тёмная тема для панели, попапов и окна настроек".to_string(),
+        ThemeMode::Light => "Светлая тема для панели, попапов и окна настроек".to_string(),
+        ThemeMode::System => {
+            let cur = if system_is_dark { "тёмная" } else { "светлая" };
+            format!("Следует теме Windows (сейчас: {cur})")
+        }
+    };
+    let palette_is_active = editing_palette.is_dark() == active_is_dark;
+    let palette_name = if editing_palette.is_dark() {
+        "тёмная"
+    } else {
+        "светлая"
+    };
+    let palette_subtitle = if palette_is_active {
+        format!("Редактируется активная палитра ({palette_name})")
+    } else {
+        format!("Редактируется неактивная палитра ({palette_name}) — цвета сохраняются отдельно")
+    };
 
     vec![
         ContentItem::SectionHeading("Внешний вид".to_string()),
@@ -545,6 +676,28 @@ fn build_taskbar_section(config: &AuraConfig) -> Vec<ContentItem> {
             control: ControlKind::Segmented {
                 options: SIZE_PRESET_LABELS,
                 selected: size_preset_to_index(tb.size_preset),
+            },
+        },
+        ContentItem::SettingCard {
+            id: SettingId::ThemeMode,
+            title: "Тема оформления".to_string(),
+            subtitle: Some(theme_subtitle),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Segmented {
+                options: THEME_MODE_LABELS,
+                selected: theme_mode_to_index(ap.theme_mode),
+            },
+        },
+        ContentItem::SettingCard {
+            id: SettingId::PaletteTarget,
+            title: "Настройка палитры".to_string(),
+            subtitle: Some(palette_subtitle),
+            badge: None,
+            enabled: true,
+            control: ControlKind::Segmented {
+                options: PALETTE_TARGET_LABELS,
+                selected: editing_palette.to_index(),
             },
         },
         ContentItem::SettingCard {
@@ -561,7 +714,7 @@ fn build_taskbar_section(config: &AuraConfig) -> Vec<ContentItem> {
         ContentItem::SettingCard {
             id: SettingId::TintOpacity,
             title: "Прозрачность фона".to_string(),
-            subtitle: Some("Плотность тонирующего слоя поверх материала (alpha)".to_string()),
+            subtitle: Some(format!("Плотность тонирующего слоя ({palette_name} палитра)")),
             badge: None,
             enabled: true,
             control: ControlKind::Slider {
@@ -575,33 +728,23 @@ fn build_taskbar_section(config: &AuraConfig) -> Vec<ContentItem> {
         ContentItem::SettingCard {
             id: SettingId::TintColor,
             title: "Цвет фона".to_string(),
-            subtitle: Some("Основной оттенок плавающих сегментов".to_string()),
+            subtitle: Some(format!("Оттенок плавающих сегментов ({palette_name} палитра)")),
             badge: None,
             enabled: true,
             control: ControlKind::ColorPicker {
-                current_hex: ap.tint_color.clone(),
-                presets: TINT_COLOR_PRESETS,
+                current_hex: edit_pal.background_color.clone(),
+                presets: bg_presets_for(editing_palette),
             },
         },
         ContentItem::SettingCard {
             id: SettingId::AccentColor,
             title: "Акцентный цвет".to_string(),
-            subtitle: Some("Индикаторы активных окон и выделения".to_string()),
+            subtitle: Some(format!("Индикаторы и выделения ({palette_name} палитра)")),
             badge: None,
             enabled: true,
             control: ControlKind::ColorPicker {
-                current_hex: ap.accent_color.clone(),
-                presets: ACCENT_COLOR_PRESETS,
-            },
-        },
-        ContentItem::SettingCard {
-            id: SettingId::DarkMode,
-            title: "Тёмная тема панели".to_string(),
-            subtitle: Some("Светлый текст и тёмные системные акценты Windows 11".to_string()),
-            badge: None,
-            enabled: true,
-            control: ControlKind::Toggle {
-                checked: ap.dark_mode,
+                current_hex: edit_pal.accent_color.clone(),
+                presets: accent_presets_for(editing_palette),
             },
         },
         ContentItem::SettingCard {
@@ -1500,10 +1643,6 @@ fn build_system_section(sys: &SystemDiagnosticsSnapshot, reset_armed: bool) -> V
 /// Returns `true` if `config` was modified.
 pub fn apply_toggle(config: &mut AuraConfig, id: SettingId) -> bool {
     let changed = match id {
-        SettingId::DarkMode => {
-            config.appearance.dark_mode = !config.appearance.dark_mode;
-            true
-        }
         SettingId::ShowBorder => {
             config.appearance.show_border = !config.appearance.show_border;
             true
@@ -1630,6 +1769,9 @@ pub fn apply_segment_select(config: &mut AuraConfig, id: SettingId, index: usize
         SettingId::SizePreset => {
             config.taskbar.size_preset = index_to_size_preset(index);
         }
+        SettingId::ThemeMode => {
+            config.appearance.theme_mode = index_to_theme_mode(index);
+        }
         SettingId::BackdropMode => {
             config.appearance.backdrop = index_to_backdrop(index);
         }
@@ -1711,7 +1853,12 @@ pub fn apply_order_move(config: &mut AuraConfig, id: SettingId, index: usize, de
 }
 
 /// Applies a slider value (in the slider's displayed units) to `config`, clamping and validating.
-pub fn apply_slider_value(config: &mut AuraConfig, id: SettingId, raw_value: f32) -> bool {
+pub fn apply_slider_value(
+    config: &mut AuraConfig,
+    id: SettingId,
+    raw_value: f32,
+    editing_palette: EditingPalette,
+) -> bool {
     if !raw_value.is_finite() {
         return false;
     }
@@ -1719,7 +1866,8 @@ pub fn apply_slider_value(config: &mut AuraConfig, id: SettingId, raw_value: f32
     match id {
         SettingId::TintOpacity => {
             let pct = raw_value.clamp(0.0, 100.0).round();
-            config.appearance.tint_opacity = (pct / 100.0).clamp(0.0, 1.0);
+            config.appearance.palette_mut(editing_palette.is_dark()).opacity =
+                (pct / 100.0).clamp(0.0, 1.0);
         }
         SettingId::CornerRadiusDip => {
             config.appearance.corner_radius_dip = raw_value.clamp(0.0, 24.0).round();
@@ -1785,21 +1933,32 @@ pub fn apply_slider_value(config: &mut AuraConfig, id: SettingId, raw_value: f32
     *config != before
 }
 
-/// Applies a color preset selection by index to `config` and validates.
-pub fn apply_color_preset(config: &mut AuraConfig, id: SettingId, preset_idx: usize) -> bool {
+/// Applies a color preset selection by index to `config` for `editing_palette` and validates.
+pub fn apply_color_preset(
+    config: &mut AuraConfig,
+    id: SettingId,
+    preset_idx: usize,
+    editing_palette: EditingPalette,
+) -> bool {
     let before = config.clone();
     match id {
         SettingId::TintColor => {
-            let Some((hex, _)) = TINT_COLOR_PRESETS.get(preset_idx) else {
+            let Some((hex, _)) = bg_presets_for(editing_palette).get(preset_idx) else {
                 return false;
             };
-            config.appearance.tint_color = (*hex).to_string();
+            config
+                .appearance
+                .palette_mut(editing_palette.is_dark())
+                .background_color = (*hex).to_string();
         }
         SettingId::AccentColor => {
-            let Some((hex, _)) = ACCENT_COLOR_PRESETS.get(preset_idx) else {
+            let Some((hex, _)) = accent_presets_for(editing_palette).get(preset_idx) else {
                 return false;
             };
-            config.appearance.accent_color = (*hex).to_string();
+            config
+                .appearance
+                .palette_mut(editing_palette.is_dark())
+                .accent_color = (*hex).to_string();
         }
         _ => return false,
     }

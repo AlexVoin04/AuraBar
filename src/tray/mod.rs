@@ -25,14 +25,16 @@ use std::rc::Rc;
 
 use windows::Win32::Foundation::HWND;
 
-use crate::config::AppearanceConfig;
+use crate::config::{AppearanceConfig, ResolvedThemePalette};
 use crate::render::icons::IconCache;
 use crate::render::RenderContext;
 use crate::shyness::occlusion::ActiveShellOverlay;
 use crate::tray::clock::{clock_timer_interval_ms, read_local_clock, ClockState};
 use crate::tray::host::{HostedTrayIcon, TrayIconHost, TrayIconKey};
 use crate::tray::items::{PinnedTrayVisual, TrayItemKind, TrayVisualSnapshot};
-use crate::tray::layout_lang::{query_keyboard_layout, KeyboardLayoutState};
+use crate::tray::layout_lang::{
+    query_keyboard_layout, KeyboardLayoutAnomalyTracker, KeyboardLayoutState,
+};
 use crate::tray::network::NetworkMonitor;
 use crate::tray::pinned::NotifyIconSettingsWatcher;
 use crate::tray::tooltip::FluentTooltip;
@@ -55,6 +57,7 @@ pub struct TrayService {
     pub volume: VolumeController,
     pub network: NetworkMonitor,
     pub layout_lang: KeyboardLayoutState,
+    layout_anomaly_tracker: KeyboardLayoutAnomalyTracker,
     pub host: Option<TrayIconHost>,
     pub host_pinned_keys: Vec<TrayIconKey>,
     pub host_overflow_slots: Vec<HostOverflowSlot>,
@@ -77,6 +80,8 @@ impl TrayService {
         let next_clock_interval_ms = clock_timer_interval_ms(parts, clock_show_seconds);
         let volume = VolumeController::new(coordinator_hwnd);
         let network = NetworkMonitor::new(coordinator_hwnd);
+        let mut layout_anomaly_tracker = KeyboardLayoutAnomalyTracker::default();
+        layout_anomaly_tracker.observe();
         let layout_lang = query_keyboard_layout(last_fg_hwnd_raw);
         let pinned_watcher = NotifyIconSettingsWatcher::start(coordinator_hwnd);
         let host = match TrayIconHost::new(coordinator_hwnd, Rc::clone(&render_ctx)) {
@@ -96,6 +101,7 @@ impl TrayService {
             volume,
             network,
             layout_lang,
+            layout_anomaly_tracker,
             host,
             host_pinned_keys: Vec::new(),
             host_overflow_slots: Vec::new(),
@@ -155,14 +161,23 @@ impl TrayService {
         self.clock != prev
     }
 
+    pub fn observe_keyboard_layout_anomalies(&mut self) {
+        self.layout_anomaly_tracker.observe();
+    }
+
     pub fn refresh_keyboard_layout(&mut self, last_fg_hwnd_raw: isize) -> bool {
+        self.layout_anomaly_tracker.observe();
         let next = query_keyboard_layout(last_fg_hwnd_raw);
         let changed = next != self.layout_lang;
         self.layout_lang = next;
         changed
     }
 
-    pub fn build_snapshot(&self, active_overlay: ActiveShellOverlay) -> TrayVisualSnapshot {
+    pub fn build_snapshot(
+        &self,
+        active_overlay: ActiveShellOverlay,
+        overflow_open: bool,
+    ) -> TrayVisualSnapshot {
         TrayVisualSnapshot {
             clock_time: self.clock.time_text.clone(),
             clock_date: self.clock.date_text.clone(),
@@ -178,7 +193,7 @@ impl TrayService {
                 active_overlay,
                 ActiveShellOverlay::NotificationCenter { .. }
             ),
-            active_overflow: false,
+            overflow_open,
         }
     }
 
@@ -198,6 +213,7 @@ impl TrayService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show_tooltip(
         &mut self,
         monitor_bounds: RectPx,
@@ -206,6 +222,7 @@ impl TrayService {
         anchor_top_y: i32,
         kind: TrayItemKind,
         appearance: &AppearanceConfig,
+        palette: &ResolvedThemePalette,
     ) {
         let text = self.tooltip_for_item(kind);
         if text.trim().is_empty() {
@@ -219,6 +236,7 @@ impl TrayService {
             anchor_top_y,
             &text,
             appearance,
+            palette,
         );
     }
 

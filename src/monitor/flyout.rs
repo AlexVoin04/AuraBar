@@ -63,7 +63,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCDESTROY, WM_PAINT, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::config::{AppearanceConfig, BackdropMode, ColorRgba, MonitorConfig};
+use crate::config::{AppearanceConfig, BackdropMode, MonitorConfig, ResolvedThemePalette};
 use crate::monitor::details::TopProcessEntry;
 use crate::monitor::items::{classify_load_alert, classify_temp_alert, format_bytes_gb, AlertLevel};
 use crate::monitor::temp_bridge::TempBridgeStatus;
@@ -72,8 +72,7 @@ use crate::render::RenderContext;
 use crate::settings_ui::is_settings_available;
 use crate::win32::dpi::{dip_to_px, dpi_to_scale, px_to_dip, DEFAULT_DPI};
 use crate::win32::dwm::{
-    apply_segment_shape_and_backdrop, resolve_segment_tint, segment_uses_swca_acrylic,
-    SegmentShapeKey,
+    apply_segment_shape_and_backdrop, segment_uses_swca_acrylic, SegmentShapeKey,
 };
 use crate::win32::monitor::RectPx;
 use crate::win32::window_util::force_foreground_window;
@@ -185,6 +184,7 @@ pub struct OpenMonitorFlyoutParams {
     pub bar_top_px: i32,
     pub render_ctx: Rc<RenderContext>,
     pub appearance: AppearanceConfig,
+    pub palette: ResolvedThemePalette,
     pub monitor_cfg: MonitorConfig,
     pub snapshot: MonitorSnapshot,
 }
@@ -1197,6 +1197,7 @@ struct FlyoutState {
     height_px: u32,
     render_ctx: Rc<RenderContext>,
     appearance: AppearanceConfig,
+    palette: ResolvedThemePalette,
     last_shape_key: Option<SegmentShapeKey>,
     monitor_cfg: MonitorConfig,
     snapshot: MonitorSnapshot,
@@ -1297,22 +1298,15 @@ impl FlyoutState {
         let width_dip = self.width_px as f32 / scale;
         let height_dip = self.height_px as f32 / scale;
         let ap = &self.appearance;
-        let dark = ap.dark_mode;
+        let palette = &self.palette;
+        let dark = palette.is_dark;
 
-        let text_primary = if dark {
-            rgba_f(0.96, 0.97, 0.99, 0.97)
-        } else {
-            rgba_f(0.08, 0.09, 0.13, 0.97)
-        };
-        let text_muted = if dark {
-            rgba_f(0.78, 0.82, 0.89, 0.68)
-        } else {
-            rgba_f(0.24, 0.27, 0.34, 0.72)
-        };
+        let text_primary = palette.text_primary.to_d2d_straight();
+        let text_muted = palette.text_muted.to_d2d_straight();
         let card_bg = if dark {
             rgba_f(1.0, 1.0, 1.0, 0.055)
         } else {
-            rgba_f(0.0, 0.0, 0.0, 0.04)
+            rgba_f(1.0, 1.0, 1.0, 0.68)
         };
         let card_border = if dark {
             rgba_f(1.0, 1.0, 1.0, 0.085)
@@ -1322,12 +1316,12 @@ impl FlyoutState {
         let btn_bg = if dark {
             rgba_f(1.0, 1.0, 1.0, 0.07)
         } else {
-            rgba_f(0.0, 0.0, 0.0, 0.055)
+            rgba_f(0.0, 0.0, 0.0, 0.045)
         };
         let btn_hover = if dark {
             rgba_f(1.0, 1.0, 1.0, 0.13)
         } else {
-            rgba_f(0.0, 0.0, 0.0, 0.10)
+            rgba_f(0.0, 0.0, 0.0, 0.09)
         };
         let btn_press = if dark {
             rgba_f(1.0, 1.0, 1.0, 0.19)
@@ -1349,35 +1343,13 @@ impl FlyoutState {
         } else {
             rgba_f(0.0, 0.0, 0.0, 0.08)
         };
-        let accent = ColorRgba::parse_hex(&ap.accent_color, Some(0.96))
-            .unwrap_or(ColorRgba {
-                r: 0x60,
-                g: 0xCD,
-                b: 0xFF,
-                a: 0xF5,
-            })
-            .to_d2d_straight();
-        let warn_col = if dark {
-            rgba_f(0.99, 0.75, 0.26, 0.98)
-        } else {
-            rgba_f(0.76, 0.48, 0.04, 0.98)
-        };
-        let crit_col = if dark {
-            rgba_f(0.96, 0.42, 0.42, 0.98)
-        } else {
-            rgba_f(0.78, 0.18, 0.18, 0.98)
-        };
-        let divider_col = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.10)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.10)
-        };
+        let accent = palette.accent.with_opacity(0.96).to_d2d_straight();
+        let warn_col = palette.warning.to_d2d_straight();
+        let crit_col = palette.critical.to_d2d_straight();
+        let divider_col = palette.separator.to_d2d_straight();
         let proc_bar_col = rgba_f(accent.r, accent.g, accent.b, if dark { 0.20 } else { 0.16 });
-        let outer_border = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.14)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.12)
-        };
+        let outer_border = palette.popup_border.to_d2d_straight();
+        let scrollbar_col = palette.scrollbar_thumb.to_d2d_straight();
 
         let pick_alert_col = |level: AlertLevel| match level {
             AlertLevel::Normal => accent,
@@ -1390,7 +1362,7 @@ impl FlyoutState {
             AlertLevel::Critical => crit_col,
         };
 
-        let base_tint = resolve_segment_tint(ap);
+        let base_tint = palette.background;
         let eff_radius = if ap.backdrop == BackdropMode::Solid {
             10.0
         } else {
@@ -1411,13 +1383,7 @@ impl FlyoutState {
 
             // Background fill matching AuraBar backdrop mode.
             if layered {
-                let solid = ColorRgba {
-                    r: base_tint.r,
-                    g: base_tint.g,
-                    b: base_tint.b,
-                    a: 255,
-                }
-                .to_d2d_straight();
+                let solid = base_tint.with_alpha(255).to_d2d_straight();
                 if let Ok(b) = rt.CreateSolidColorBrush(&solid, None) {
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
@@ -1434,17 +1400,7 @@ impl FlyoutState {
                     );
                 }
             } else if !segment_uses_swca_acrylic(ap.backdrop) {
-                let alpha = (ap.tint_opacity.clamp(0.0, 1.0) * 0.78 * 255.0)
-                    .max(175.0)
-                    .min(242.0)
-                    .round() as u8;
-                let tint = ColorRgba {
-                    r: base_tint.r,
-                    g: base_tint.g,
-                    b: base_tint.b,
-                    a: alpha,
-                }
-                .to_d2d_straight();
+                let tint = palette.popup_background.to_d2d_straight();
                 if let Ok(b) = rt.CreateSolidColorBrush(&tint, None) {
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
@@ -2028,13 +1984,7 @@ impl FlyoutState {
             // Thin scrollbar when content exceeds viewport height.
             let max_s = self.max_scroll_dip();
             if max_s > 1.0 {
-                if let Some(sb) = rt
-                    .CreateSolidColorBrush(
-                        &rgba_f(1.0, 1.0, 1.0, if dark { 0.24 } else { 0.20 }),
-                        None,
-                    )
-                    .ok()
-                {
+                if let Some(sb) = rt.CreateSolidColorBrush(&scrollbar_col, None).ok() {
                     let track_t = header_bottom + 4.0;
                     let track_b = (height_dip - 8.0).max(track_t + 1.0);
                     let track_h = track_b - track_t;
@@ -2155,7 +2105,7 @@ pub fn open_monitor_flyout(params: OpenMonitorFlyoutParams) -> bool {
     };
 
     let flyout_ap = flyout_appearance_for(&params.appearance);
-    let shape_key = SegmentShapeKey::from_appearance(&flyout_ap);
+    let shape_key = SegmentShapeKey::from_appearance_and_palette(&flyout_ap, &params.palette);
 
     let state = Box::new(RefCell::new(FlyoutState {
         hwnd,
@@ -2169,6 +2119,7 @@ pub fn open_monitor_flyout(params: OpenMonitorFlyoutParams) -> bool {
         height_px: rect.height().max(1) as u32,
         render_ctx: params.render_ctx,
         appearance: flyout_ap,
+        palette: params.palette,
         last_shape_key: Some(shape_key),
         monitor_cfg: params.monitor_cfg,
         snapshot: params.snapshot,
@@ -2225,7 +2176,12 @@ pub fn open_monitor_flyout(params: OpenMonitorFlyoutParams) -> bool {
 /// Pushes a live telemetry/config update into the currently open flyout without recreating its HWND.
 ///
 /// Must be called strictly OUTSIDE any `RefCell::borrow_mut()` on `CoordinatorState`.
-pub fn update_monitor_flyout(snapshot: &MonitorSnapshot, appearance: &AppearanceConfig, monitor_cfg: &MonitorConfig) {
+pub fn update_monitor_flyout(
+    snapshot: &MonitorSnapshot,
+    appearance: &AppearanceConfig,
+    palette: &ResolvedThemePalette,
+    monitor_cfg: &MonitorConfig,
+) {
     let raw = ACTIVE_FLYOUT_HWND.with(Cell::get);
     if raw == 0 {
         return;
@@ -2242,7 +2198,7 @@ pub fn update_monitor_flyout(snapshot: &MonitorSnapshot, appearance: &Appearance
         ptr.as_ref().and_then(|cell| {
             let mut st = cell.try_borrow_mut().ok()?;
             let next_ap = flyout_appearance_for(appearance);
-            let next_key = SegmentShapeKey::from_appearance(&next_ap);
+            let next_key = SegmentShapeKey::from_appearance_and_palette(&next_ap, palette);
             let trans = if st.last_shape_key != Some(next_key) {
                 let prev = st.last_shape_key.replace(next_key);
                 Some((prev, next_key))
@@ -2250,12 +2206,15 @@ pub fn update_monitor_flyout(snapshot: &MonitorSnapshot, appearance: &Appearance
                 None
             };
             st.appearance = next_ap;
+            st.palette = *palette;
             st.monitor_cfg = monitor_cfg.clone();
             st.snapshot = snapshot.clone();
             st.layout = compute_flyout_layout(&st.snapshot, st.logical_cpus);
             st.update_geometry_if_needed();
-            if trans.is_some() {
-                st.res.drop_all();
+            if let Some((prev, next)) = trans {
+                if prev.is_none_or(|p| p.is_layered() != next.is_layered()) {
+                    st.res.drop_all();
+                }
             }
             trans
         })

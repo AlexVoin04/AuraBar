@@ -30,7 +30,9 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 use windows::core::{w, GUID, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_INVALID_WINDOW_HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Storage::FileSystem::{GetLogicalDriveStringsW, QueryDosDeviceW};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -513,13 +515,20 @@ impl TrayIconRegistry {
             if self.icons.contains_key(&guid_key) {
                 return Some(guid_key);
             }
+            if let Some((k, _)) = self
+                .icons
+                .iter()
+                .find(|(_, item)| item.guid.as_ref().is_some_and(|ig| ig == g))
+            {
+                return Some(*k);
+            }
         }
-        let hwnd_key = TrayIconKey::HwndUid { hwnd_raw, uid };
-        if self.icons.contains_key(&hwnd_key) {
-            return Some(hwnd_key);
-        }
-        // Fallback: if an icon was previously registered with a GUID and is now addressed by (hwnd, uid).
         if hwnd_raw != 0 {
+            let hwnd_key = TrayIconKey::HwndUid { hwnd_raw, uid };
+            if self.icons.contains_key(&hwnd_key) {
+                return Some(hwnd_key);
+            }
+            // Fallback: if an icon was previously registered with a GUID and is now addressed by (hwnd, uid).
             return self
                 .icons
                 .iter()
@@ -527,6 +536,10 @@ impl TrayIconRegistry {
                 .map(|(k, _)| *k);
         }
         None
+    }
+
+    pub fn remove_key(&mut self, key: &TrayIconKey) -> bool {
+        self.icons.remove(key).is_some()
     }
 
     /// Applies one parsed `SHELLTRAYDATA` packet. Returns `true` when registry state changed.
@@ -545,10 +558,14 @@ impl TrayIconRegistry {
 
                 if let Some(old_key) = existing_key {
                     let mut entry = self.icons.remove(&old_key).expect("checked present");
-                    let hwnd_changed = entry.hwnd_raw != parsed.hwnd_raw;
+                    let hwnd_changed = parsed.hwnd_raw != 0 && entry.hwnd_raw != parsed.hwnd_raw;
                     entry.key = target_key;
-                    entry.hwnd_raw = parsed.hwnd_raw;
-                    entry.uid = parsed.uid;
+                    if parsed.hwnd_raw != 0 {
+                        entry.hwnd_raw = parsed.hwnd_raw;
+                        if !(parsed.guid.is_some() && parsed.uid == 0) {
+                            entry.uid = parsed.uid;
+                        }
+                    }
                     if let Some(g) = parsed.guid {
                         entry.guid = Some(g);
                         entry.guid_string = Some(format_guid_braced_upper(&g));
@@ -556,11 +573,11 @@ impl TrayIconRegistry {
                     if (parsed.flags & NIF_MESSAGE) != 0 && parsed.callback_message != 0 {
                         entry.callback_message = parsed.callback_message;
                     }
-                    if (parsed.flags & NIF_ICON) != 0
-                        && (decoded_icon.is_some() || parsed.hicon_raw == 0)
-                    {
-                        entry.icon = decoded_icon;
-                        entry.icon_version = self.alloc_icon_ver();
+                    if (parsed.flags & NIF_ICON) != 0 {
+                        if let Some(new_icon) = decoded_icon {
+                            entry.icon = Some(new_icon);
+                            entry.icon_version = self.alloc_icon_ver();
+                        }
                     }
                     if (parsed.flags & NIF_TIP) != 0 {
                         if let Some(tip) = &parsed.tip {
@@ -636,7 +653,9 @@ impl TrayIconRegistry {
                 let Some(old_key) = existing_key else {
                     // Upsert gracefully if an app modifies an icon added before AuraBar started.
                     if parsed.hwnd_raw != 0
-                        && (parsed.flags & (NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_GUID)) != 0
+                        && (parsed.flags
+                            & (NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_GUID | NIF_STATE))
+                            != 0
                     {
                         let mut synthetic = parsed.clone();
                         synthetic.message = NIM_ADD;
@@ -662,7 +681,11 @@ impl TrayIconRegistry {
                     entry.hwnd_raw = parsed.hwnd_raw;
                     changed = true;
                 }
-                if entry.uid != parsed.uid && parsed.guid.is_some() {
+                if entry.uid != parsed.uid
+                    && parsed.hwnd_raw != 0
+                    && parsed.guid.is_some()
+                    && parsed.uid != 0
+                {
                     entry.uid = parsed.uid;
                     changed = true;
                 }
@@ -673,12 +696,12 @@ impl TrayIconRegistry {
                     entry.callback_message = parsed.callback_message;
                     changed = true;
                 }
-                if (parsed.flags & NIF_ICON) != 0
-                    && (decoded_icon.is_some() || parsed.hicon_raw == 0)
-                {
-                    entry.icon = decoded_icon;
-                    entry.icon_version = self.alloc_icon_ver();
-                    changed = true;
+                if (parsed.flags & NIF_ICON) != 0 {
+                    if let Some(new_icon) = decoded_icon {
+                        entry.icon = Some(new_icon);
+                        entry.icon_version = self.alloc_icon_ver();
+                        changed = true;
+                    }
                 }
                 if (parsed.flags & NIF_TIP) != 0 {
                     if let Some(tip) = &parsed.tip {
@@ -751,7 +774,7 @@ impl TrayIconRegistry {
     pub fn prune_where(&mut self, is_alive: impl Fn(isize) -> bool) -> usize {
         let before = self.icons.len();
         self.icons
-            .retain(|_, icon| icon.hwnd_raw != 0 && is_alive(icon.hwnd_raw));
+            .retain(|_, icon| icon.hwnd_raw == 0 || is_alive(icon.hwnd_raw));
         before - self.icons.len()
     }
 
@@ -974,9 +997,6 @@ pub fn is_uia_icon_present_in_host(
     let uia_chars = uia_lower.chars().count();
 
     for icon in hosted_icons {
-        if icon.is_hidden() {
-            continue;
-        }
         if let Some(ref exe_norm) = norm_uia_exe {
             if !icon.norm_exe_path.is_empty() {
                 let host_norm = normalize_tray_path_with_map(&icon.norm_exe_path, device_map);
@@ -1974,28 +1994,29 @@ impl TrayIconHost {
         );
     }
 
-    pub fn prune_dead_icons(&self) -> usize {
+    pub fn prune_dead_icons(&self) -> bool {
         let removed = self.inner.borrow_mut().registry.prune_where(|hwnd_raw| {
             let hwnd = HWND(hwnd_raw as *mut _);
             !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)).as_bool() }
         });
         if removed > 0 {
             debug!(removed, "Pruned dead tray icons from TrayIconHost");
+            true
+        } else {
+            false
         }
-        removed
     }
 
-    pub fn prune_dead_icons_if_any(&self, destroyed_hwnds: &[isize]) -> usize {
-        let should_prune = {
-            let st = self.inner.borrow();
-            destroyed_hwnds
-                .iter()
-                .any(|&h| h != 0 && st.registry.has_hwnd(h))
-        };
-        if should_prune {
+    pub fn has_any_hwnd(&self, hwnds: &[isize]) -> bool {
+        let st = self.inner.borrow();
+        hwnds.iter().any(|&h| h != 0 && st.registry.has_hwnd(h))
+    }
+
+    pub fn prune_dead_icons_if_any(&self, destroyed_hwnds: &[isize]) -> bool {
+        if self.has_any_hwnd(destroyed_hwnds) {
             self.prune_dead_icons()
         } else {
-            0
+            false
         }
     }
 
@@ -2029,6 +2050,10 @@ impl TrayIconHost {
 
     pub fn clear_overflow_tile_rects(&self) {
         self.inner.borrow_mut().overflow_tile_rects.clear();
+    }
+
+    pub fn all_icons(&self) -> Vec<HostedTrayIcon> {
+        self.inner.borrow().registry.ordered_icons()
     }
 
     pub fn all_non_hidden_icons(&self) -> Vec<HostedTrayIcon> {
@@ -2126,6 +2151,7 @@ impl TrayIconHost {
 
         let hwnd = HWND(hwnd_raw as *mut _);
         if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            let _ = self.inner.borrow_mut().registry.remove_key(&key);
             let _ = self.prune_dead_icons();
             return HostClickOutcome::IconDead;
         }
@@ -2171,6 +2197,9 @@ impl TrayIconHost {
                 ),
                 Err(err) => {
                     let gle = unsafe { GetLastError().0 };
+                    let invalid_hwnd = err.code() == ERROR_INVALID_WINDOW_HANDLE.to_hresult()
+                        || gle == ERROR_INVALID_WINDOW_HANDLE.0
+                        || !unsafe { IsWindow(Some(hwnd)).as_bool() };
                     warn!(
                         name = %tip,
                         ?kind,
@@ -2181,8 +2210,14 @@ impl TrayIconHost {
                         msg = format_args!("0x{:X}", m.msg),
                         error = %err,
                         get_last_error = gle,
+                        invalid_hwnd,
                         "PostMessageW tray click failed"
                     );
+                    if invalid_hwnd {
+                        let _ = self.inner.borrow_mut().registry.remove_key(&key);
+                        let _ = self.prune_dead_icons();
+                        return HostClickOutcome::IconDead;
+                    }
                 }
             }
         }
@@ -3207,5 +3242,292 @@ mod tests {
         assert_ne!(proxy_ex.0 & WS_EX_TOOLWINDOW.0, 0);
         assert_ne!(child_ex.0 & WS_EX_TRANSPARENT.0, 0);
         assert_ne!(child_ex.0 & WS_EX_NOACTIVATE.0, 0);
+    }
+
+    fn mock_icon_image(seed: u8) -> Rc<IconImage> {
+        Rc::new(IconImage {
+            width: 2,
+            height: 2,
+            bgra_premultiplied: vec![seed; 16],
+        })
+    }
+
+    #[test]
+    fn nif_state_nis_hidden_hides_and_restores_preserving_cached_icon_and_suppresses_uia_ghost() {
+        let mut reg = TrayIconRegistry::new();
+        let bt_guid = GUID::from_values(
+            0x7820_AE78,
+            0x23E3,
+            0x4229,
+            [0x82, 0xC1, 0xE4, 0x1C, 0xB6, 0x7D, 0x5B, 0x9C],
+        );
+        let initial_img = mock_icon_image(0x42);
+        let settings = vec![mock_reg_entry(
+            "C:\\Windows\\System32\\bthprops.cpl",
+            Some(&format_guid_braced_upper(&bt_guid)),
+            None,
+            "Устройства Bluetooth",
+            Some(true),
+        )];
+
+        let add = ParsedShellTrayData {
+            message: NIM_ADD,
+            cb_size: 956,
+            hwnd_raw: 0x5010,
+            uid: 1,
+            flags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_GUID | NIF_STATE,
+            callback_message: 0x8050,
+            hicon_raw: 0x1234,
+            tip: Some("Устройства Bluetooth".to_string()),
+            state: 0,
+            state_mask: NIS_HIDDEN,
+            info_text: None,
+            version_or_timeout: 0,
+            info_title: None,
+            info_flags: 0,
+            guid: Some(bt_guid),
+            hballoon_icon_raw: 0,
+        };
+        let (changed, key_opt) = reg.apply_parsed(&add, Some(Rc::clone(&initial_img)), |_| {
+            mock_meta(500, "C:\\Windows\\System32\\bthprops.cpl", "Bluetooth")
+        });
+        assert!(changed);
+        let key = key_opt.expect("bluetooth key");
+        assert!(!reg.get(&key).unwrap().is_hidden());
+        assert_eq!(reg.get(&key).unwrap().icon.as_ref().unwrap().bgra_premultiplied[0], 0x42);
+        let (pinned_initial, overflow_initial) =
+            partition_host_icons(&reg.ordered_icons(), &settings, &[], true, true, 8, &[]);
+        assert_eq!(pinned_initial.len(), 1);
+        assert!(overflow_initial.is_empty());
+
+        // Turn off Bluetooth: NIS_HIDDEN set + NIF_ICON with hIcon == 0 must preserve cached bitmap
+        // and exclude the icon from both pinned and overflow lists AND suppress UIA resurrection.
+        let hide = ParsedShellTrayData {
+            message: NIM_MODIFY,
+            flags: NIF_STATE | NIF_ICON,
+            hicon_raw: 0,
+            state: NIS_HIDDEN,
+            state_mask: NIS_HIDDEN | NIS_SHAREDICON,
+            tip: None,
+            ..add.clone()
+        };
+        let (changed_hide, _) = reg.apply_parsed(&hide, None, |_| {
+            mock_meta(500, "C:\\Windows\\System32\\bthprops.cpl", "Bluetooth")
+        });
+        assert!(changed_hide);
+        assert!(reg.get(&key).unwrap().is_hidden());
+        assert_eq!(
+            reg.get(&key).unwrap().icon.as_ref().unwrap().bgra_premultiplied[0],
+            0x42,
+            "hiding icon with hIcon==0 must keep cached PbgraIcon"
+        );
+        let ordered_hidden = reg.ordered_icons();
+        assert_eq!(ordered_hidden.len(), 1);
+        assert!(ordered_hidden[0].is_hidden());
+        let (pinned, overflow) =
+            partition_host_icons(&ordered_hidden, &settings, &[], true, true, 8, &[]);
+        assert!(pinned.is_empty());
+        assert!(overflow.is_empty());
+        assert!(
+            !should_include_supplemental_uia_icon(
+                "Устройства Bluetooth",
+                Some("C:\\Windows\\System32\\bthprops.cpl"),
+                false,
+                &ordered_hidden,
+                &[],
+            ),
+            "NIS_HIDDEN hosted icon must suppress stale UIA ghost"
+        );
+
+        // Turn Bluetooth back on: clearing NIS_HIDDEN restores visibility with the exact cached icon.
+        let show = ParsedShellTrayData {
+            message: NIM_MODIFY,
+            flags: NIF_STATE,
+            state: 0,
+            state_mask: NIS_HIDDEN,
+            hicon_raw: 0,
+            tip: None,
+            ..add
+        };
+        let (changed_show, _) = reg.apply_parsed(&show, None, |_| {
+            mock_meta(500, "C:\\Windows\\System32\\bthprops.cpl", "Bluetooth")
+        });
+        assert!(changed_show);
+        assert!(!reg.get(&key).unwrap().is_hidden());
+        let ordered_shown = reg.ordered_icons();
+        let (pinned2, overflow2) =
+            partition_host_icons(&ordered_shown, &settings, &[], true, true, 8, &[]);
+        assert_eq!(pinned2.len(), 1);
+        assert!(overflow2.is_empty());
+        assert_eq!(pinned2[0].icon.as_ref().unwrap().bgra_premultiplied[0], 0x42);
+    }
+
+    #[test]
+    fn nim_modify_and_delete_match_by_nif_guid_even_with_zero_hwnd_or_changed_uid() {
+        let mut reg = TrayIconRegistry::new();
+        let guid = GUID::from_values(0xCAFE_BABE, 0x1111, 0x2222, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let add = ParsedShellTrayData {
+            message: NIM_ADD,
+            cb_size: 956,
+            hwnd_raw: 0x7001,
+            uid: 42,
+            flags: NIF_MESSAGE | NIF_TIP | NIF_GUID,
+            callback_message: 0x8123,
+            hicon_raw: 0,
+            tip: Some("Initial".to_string()),
+            state: 0,
+            state_mask: 0,
+            info_text: None,
+            version_or_timeout: 0,
+            info_title: None,
+            info_flags: 0,
+            guid: Some(guid),
+            hballoon_icon_raw: 0,
+        };
+        let (_, key_opt) = reg.apply_parsed(&add, None, |_| mock_meta(77, "C:\\App.exe", "App"));
+        let key = key_opt.unwrap();
+
+        // NIM_MODIFY with hwnd==0 and uid==0 matched strictly by NIF_GUID must preserve hwnd/uid.
+        let mod_guid = ParsedShellTrayData {
+            message: NIM_MODIFY,
+            hwnd_raw: 0,
+            uid: 0,
+            flags: NIF_TIP | NIF_GUID | NIF_STATE,
+            tip: Some("Updated via GUID".to_string()),
+            state: NIS_HIDDEN,
+            state_mask: NIS_HIDDEN,
+            guid: Some(guid),
+            ..add.clone()
+        };
+        let (changed, mod_key) =
+            reg.apply_parsed(&mod_guid, None, |_| mock_meta(0, "", ""));
+        assert!(changed);
+        assert_eq!(mod_key, Some(key));
+        let entry = reg.get(&key).unwrap();
+        assert_eq!(entry.hwnd_raw, 0x7001);
+        assert_eq!(entry.uid, 42);
+        assert_eq!(entry.tooltip, "Updated via GUID");
+        assert!(entry.is_hidden());
+
+        // NIM_DELETE with hwnd==0 and different uid matched by NIF_GUID removes the icon.
+        let del_guid = ParsedShellTrayData {
+            message: NIM_DELETE,
+            hwnd_raw: 0,
+            uid: 999,
+            flags: NIF_GUID,
+            guid: Some(guid),
+            ..add
+        };
+        let (deleted, del_key) =
+            reg.apply_parsed(&del_guid, None, |_| mock_meta(0, "", ""));
+        assert!(deleted);
+        assert_eq!(del_key, Some(key));
+        assert!(reg.is_empty());
+    }
+
+    #[test]
+    fn nim_modify_with_zero_hicon_preserves_existing_icon_and_replaces_only_with_valid_icon() {
+        let mut reg = TrayIconRegistry::new();
+        let img1 = mock_icon_image(0x11);
+        let img2 = mock_icon_image(0x99);
+        let add = ParsedShellTrayData {
+            message: NIM_ADD,
+            cb_size: 956,
+            hwnd_raw: 0x8001,
+            uid: 7,
+            flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            callback_message: 0x8007,
+            hicon_raw: 0x101,
+            tip: Some("IconApp".to_string()),
+            state: 0,
+            state_mask: 0,
+            info_text: None,
+            version_or_timeout: 0,
+            info_title: None,
+            info_flags: 0,
+            guid: None,
+            hballoon_icon_raw: 0,
+        };
+        let (_, key_opt) = reg.apply_parsed(&add, Some(img1), |_| mock_meta(88, "C:\\I.exe", "I"));
+        let key = key_opt.unwrap();
+        let ver1 = reg.get(&key).unwrap().icon_version;
+
+        // NIM_MODIFY with NIF_ICON + hIcon == 0 keeps existing image and version.
+        let mod_zero = ParsedShellTrayData {
+            message: NIM_MODIFY,
+            flags: NIF_ICON,
+            hicon_raw: 0,
+            tip: None,
+            ..add.clone()
+        };
+        let (changed_zero, _) =
+            reg.apply_parsed(&mod_zero, None, |_| mock_meta(88, "C:\\I.exe", "I"));
+        assert!(!changed_zero);
+        assert_eq!(reg.get(&key).unwrap().icon_version, ver1);
+        assert_eq!(reg.get(&key).unwrap().icon.as_ref().unwrap().bgra_premultiplied[0], 0x11);
+
+        // NIM_ADD update branch with hIcon == 0 also preserves existing image.
+        let readd_zero = ParsedShellTrayData {
+            message: NIM_ADD,
+            flags: NIF_ICON | NIF_TIP,
+            hicon_raw: 0,
+            tip: Some("IconApp2".to_string()),
+            ..add.clone()
+        };
+        reg.apply_parsed(&readd_zero, None, |_| mock_meta(88, "C:\\I.exe", "I"));
+        assert_eq!(reg.get(&key).unwrap().icon_version, ver1);
+        assert_eq!(reg.get(&key).unwrap().icon.as_ref().unwrap().bgra_premultiplied[0], 0x11);
+
+        // Valid new bitmap replaces cached icon and increments version.
+        let mod_valid = ParsedShellTrayData {
+            message: NIM_MODIFY,
+            flags: NIF_ICON,
+            hicon_raw: 0x202,
+            tip: None,
+            ..add
+        };
+        let (changed_valid, _) =
+            reg.apply_parsed(&mod_valid, Some(img2), |_| mock_meta(88, "C:\\I.exe", "I"));
+        assert!(changed_valid);
+        assert!(reg.get(&key).unwrap().icon_version > ver1);
+        assert_eq!(reg.get(&key).unwrap().icon.as_ref().unwrap().bgra_premultiplied[0], 0x99);
+    }
+
+    #[test]
+    fn prune_dead_icons_removes_only_dead_nonzero_hwnds() {
+        let mut reg = TrayIconRegistry::new();
+        let make = |hwnd_raw: isize, uid: u32, tip: &str| ParsedShellTrayData {
+            message: NIM_ADD,
+            cb_size: 956,
+            hwnd_raw,
+            uid,
+            flags: NIF_MESSAGE | NIF_TIP,
+            callback_message: 0x8001,
+            hicon_raw: 0,
+            tip: Some(tip.to_string()),
+            state: 0,
+            state_mask: 0,
+            info_text: None,
+            version_or_timeout: 0,
+            info_title: None,
+            info_flags: 0,
+            guid: None,
+            hballoon_icon_raw: 0,
+        };
+        let guid_zero_hwnd = GUID::from_values(0x9999, 1, 2, [0, 1, 2, 3, 4, 5, 6, 7]);
+        let mut zero_hwnd = make(0, 1, "ZeroHwnd");
+        zero_hwnd.flags |= NIF_GUID;
+        zero_hwnd.guid = Some(guid_zero_hwnd);
+
+        reg.apply_parsed(&make(0x101, 1, "Alive"), None, |_| mock_meta(1, "C:\\A.exe", "A"));
+        reg.apply_parsed(&make(0x202, 2, "Dead"), None, |_| mock_meta(2, "C:\\D.exe", "D"));
+        reg.apply_parsed(&zero_hwnd, None, |_| mock_meta(0, "", ""));
+
+        let pruned = reg.prune_where(|h| h == 0x101);
+        assert_eq!(pruned, 1);
+        assert_eq!(reg.len(), 2);
+        assert!(reg.has_hwnd(0x101));
+        assert!(!reg.has_hwnd(0x202));
+        assert!(reg.has_hwnd(0));
     }
 }

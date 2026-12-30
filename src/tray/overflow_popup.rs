@@ -18,9 +18,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1HwndRenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_ROUNDED_RECT,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -49,13 +49,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDC_ARROW, MSG, OBJID_WINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
     WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN,
-    WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN,
+    WM_NCRBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::config::{AppearanceConfig, BackdropMode, ColorRgba};
+use crate::config::{AppearanceConfig, BackdropMode, OverflowStyle, ResolvedThemePalette};
 use crate::render::icons::IconImage;
 use crate::render::RenderContext;
 use crate::shyness::occlusion::is_explorer_exe;
@@ -84,6 +84,19 @@ pub const TILE_GAP_DIP: f32 = 3.0;
 pub const WINDOW_PAD_DIP: f32 = 6.0;
 const EMPTY_WIDTH_DIP: f32 = 176.0;
 const EMPTY_HEIGHT_DIP: f32 = 40.0;
+const LIST_HEADER_TEXT: &str = "Скрытые значки";
+const LIST_PAD_X_DIP: f32 = 5.0;
+const LIST_PAD_Y_DIP: f32 = 5.0;
+const LIST_HEADER_HEIGHT_DIP: f32 = 24.0;
+const LIST_ROW_HEIGHT_DIP: f32 = 34.0;
+const LIST_ROW_GAP_DIP: f32 = 2.0;
+const LIST_ICON_LEFT_PAD_DIP: f32 = 10.0;
+const LIST_TEXT_GAP_DIP: f32 = 10.0;
+const LIST_TEXT_RIGHT_PAD_DIP: f32 = 12.0;
+const LIST_SCROLLBAR_GUTTER_DIP: f32 = 6.0;
+const LIST_MIN_WIDTH_DIP: f32 = 220.0;
+const LIST_MAX_WIDTH_DIP: f32 = 320.0;
+const LIST_SCROLL_STEP_DIP: f32 = LIST_ROW_HEIGHT_DIP * 1.5;
 const POPUP_GAP_ABOVE_BAR_DIP: f32 = 8.0;
 const POPUP_MONITOR_MARGIN_DIP: f32 = 6.0;
 const TIMER_OVERFLOW_TOOLTIP: usize = 1;
@@ -109,6 +122,7 @@ const MENU_OPEN_MIN_GRACE_MS: u64 = 200;
 const WM_APP_CTX_MENU_EVENT: u32 = WM_APP + 20;
 const WM_APP_OVERFLOW_GRID_UPDATE: u32 = WM_APP + 21;
 const WM_APP_OVERFLOW_RMB_INJECTED: u32 = WM_APP + 22;
+const WM_APP_OVERFLOW_RMB_DEAD: u32 = WM_APP + 23;
 const MAX_CTX_MENU_EVENTS: usize = 128;
 
 /// Live actions emitted by the open overflow grid popup without closing its modal loop.
@@ -428,6 +442,17 @@ impl OverflowContextMenuFsm {
                 tile_idx,
                 entered_at_ms: now_ms,
             };
+        }
+    }
+
+    /// Cancels `AwaitingMenu` immediately when the clicked tray icon's window died before opening
+    /// a menu, resuming normal interactive popup mode without waiting for the `1200ms` timeout.
+    pub fn cancel_awaiting_dead_icon(&mut self) -> ContextMenuAction {
+        if matches!(self.phase, ContextMenuPhase::AwaitingMenu { .. }) {
+            self.phase = ContextMenuPhase::Idle;
+            ContextMenuAction::ResumeGridOpen
+        } else {
+            ContextMenuAction::None
         }
     }
 
@@ -972,12 +997,27 @@ thread_local! {
     static CTX_MENU_EVENT_QUEUE: RefCell<VecDeque<CtxMenuWinEvent>> = const { RefCell::new(VecDeque::new()) };
     static CTX_MENU_ACTION_CB: Cell<Option<ActionCallbackSlot>> = const { Cell::new(None) };
     static ACTIVE_OVERFLOW_GRID_HWND: Cell<isize> = const { Cell::new(0) };
+    static ACTIVE_OVERFLOW_POPUP_HMONITOR: Cell<isize> = const { Cell::new(0) };
     static PENDING_OVERFLOW_GRID_ITEMS: RefCell<Option<Vec<OverflowGridItem>>> = const { RefCell::new(None) };
 }
 
 /// Returns `true` when an AuraBar overflow grid popup is currently open.
 pub fn is_overflow_grid_open() -> bool {
     ACTIVE_OVERFLOW_GRID_HWND.with(Cell::get) != 0
+}
+
+/// Returns the `HMONITOR` hosting the currently open `AuraBarOverflowPopupWindow` (both
+/// `"grid"` and `"list"` modes), or `None` when closed.
+pub fn active_overflow_popup_hmonitor() -> Option<isize> {
+    if ACTIVE_OVERFLOW_GRID_HWND.with(Cell::get) == 0 {
+        return None;
+    }
+    let hmon = ACTIVE_OVERFLOW_POPUP_HMONITOR.with(Cell::get);
+    if hmon != 0 {
+        Some(hmon)
+    } else {
+        None
+    }
 }
 
 unsafe fn apply_grid_click_through_and_zorder(hwnd: HWND, click_through: bool, topmost: bool) {
@@ -1061,6 +1101,26 @@ pub fn notify_overflow_grid_rmb_injected(pre_inject_fg_raw: isize) {
                 WM_APP_OVERFLOW_RMB_INJECTED,
                 WPARAM(0),
                 LPARAM(pre_inject_fg_raw),
+            );
+        }
+    }
+}
+
+/// Notifies an open `AuraBarOverflowPopupWindow` that the right-clicked tray icon died/disappeared,
+/// immediately exiting `AwaitingMenu` back to responsive `Idle` mode.
+pub fn notify_overflow_grid_rmb_icon_dead() {
+    let raw = ACTIVE_OVERFLOW_GRID_HWND.with(Cell::get);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut _);
+    if !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        unsafe {
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_APP_OVERFLOW_RMB_DEAD,
+                WPARAM(0),
+                LPARAM(0),
             );
         }
     }
@@ -1319,6 +1379,7 @@ pub struct OverflowGridItem {
 }
 
 pub struct PendingOverflowGrid {
+    pub style: OverflowStyle,
     pub hmonitor_raw: isize,
     pub monitor_bounds: RectPx,
     pub dpi: u32,
@@ -1327,16 +1388,20 @@ pub struct PendingOverflowGrid {
     pub icon_size_dip: f32,
     pub tile_size_dip: f32,
     pub appearance: AppearanceConfig,
+    pub palette: ResolvedThemePalette,
     pub render_ctx: Rc<RenderContext>,
     pub items: Vec<OverflowGridItem>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverflowGridLayout {
+    pub style: OverflowStyle,
     pub cols: usize,
     pub rows: usize,
     pub width_dip: f32,
     pub height_dip: f32,
+    pub content_height_dip: f32,
+    pub header_rect_dip: Option<[f32; 4]>,
     pub tile_rects_dip: Vec<[f32; 4]>,
 }
 
@@ -1352,10 +1417,13 @@ pub fn compute_overflow_grid_layout_with_tile_size(
 ) -> OverflowGridLayout {
     if item_count == 0 {
         return OverflowGridLayout {
+            style: OverflowStyle::Grid,
             cols: 0,
             rows: 0,
             width_dip: EMPTY_WIDTH_DIP,
             height_dip: EMPTY_HEIGHT_DIP,
+            content_height_dip: EMPTY_HEIGHT_DIP,
+            header_rect_dip: None,
             tile_rects_dip: Vec::new(),
         };
     }
@@ -1384,11 +1452,102 @@ pub fn compute_overflow_grid_layout_with_tile_size(
     }
 
     OverflowGridLayout {
+        style: OverflowStyle::Grid,
         cols,
         rows,
         width_dip,
         height_dip,
+        content_height_dip: height_dip,
+        header_rect_dip: None,
         tile_rects_dip,
+    }
+}
+
+/// Computes a single-column vertical Fluent list layout (`icon + label`) in DIP sharing the same
+/// `AuraBarOverflowPopupWindow` host and context-menu state machine as `"grid"` mode.
+pub fn compute_overflow_list_layout(
+    items: &[OverflowGridItem],
+    icon_size_dip: f32,
+) -> OverflowGridLayout {
+    let eff_icon = if icon_size_dip.is_finite() {
+        icon_size_dip.clamp(12.0, 28.0)
+    } else {
+        TILE_ICON_SIZE_DIP
+    };
+    let max_chars = items
+        .iter()
+        .map(|it| it.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(LIST_HEADER_TEXT.chars().count());
+    let estimated_w = LIST_PAD_X_DIP * 2.0
+        + LIST_ICON_LEFT_PAD_DIP
+        + eff_icon
+        + LIST_TEXT_GAP_DIP
+        + max_chars as f32 * 7.1
+        + LIST_TEXT_RIGHT_PAD_DIP
+        + LIST_SCROLLBAR_GUTTER_DIP;
+    let width_dip = if items.is_empty() {
+        LIST_MIN_WIDTH_DIP
+    } else {
+        estimated_w.clamp(LIST_MIN_WIDTH_DIP, LIST_MAX_WIDTH_DIP)
+    };
+    let header_bottom = LIST_PAD_Y_DIP + LIST_HEADER_HEIGHT_DIP;
+    let header_rect_dip = Some([
+        LIST_PAD_X_DIP,
+        LIST_PAD_Y_DIP,
+        (width_dip - LIST_PAD_X_DIP).max(LIST_PAD_X_DIP + 1.0),
+        header_bottom,
+    ]);
+
+    if items.is_empty() {
+        let content_height_dip = header_bottom + LIST_ROW_HEIGHT_DIP + LIST_PAD_Y_DIP;
+        return OverflowGridLayout {
+            style: OverflowStyle::List,
+            cols: 1,
+            rows: 0,
+            width_dip,
+            height_dip: content_height_dip,
+            content_height_dip,
+            header_rect_dip,
+            tile_rects_dip: Vec::new(),
+        };
+    }
+
+    let mut tile_rects_dip = Vec::with_capacity(items.len());
+    let mut y = header_bottom;
+    let row_right = (width_dip - LIST_PAD_X_DIP).max(LIST_PAD_X_DIP + 1.0);
+    for idx in 0..items.len() {
+        if idx > 0 {
+            y += LIST_ROW_GAP_DIP;
+        }
+        tile_rects_dip.push([LIST_PAD_X_DIP, y, row_right, y + LIST_ROW_HEIGHT_DIP]);
+        y += LIST_ROW_HEIGHT_DIP;
+    }
+    let content_height_dip = y + LIST_PAD_Y_DIP;
+
+    OverflowGridLayout {
+        style: OverflowStyle::List,
+        cols: 1,
+        rows: items.len(),
+        width_dip,
+        height_dip: content_height_dip,
+        content_height_dip,
+        header_rect_dip,
+        tile_rects_dip,
+    }
+}
+
+/// Computes the overflow popup layout for either `OverflowStyle::Grid` or `OverflowStyle::List`.
+pub fn compute_overflow_layout(
+    style: OverflowStyle,
+    items: &[OverflowGridItem],
+    icon_size_dip: f32,
+    tile_size_dip: f32,
+) -> OverflowGridLayout {
+    match style {
+        OverflowStyle::Grid => compute_overflow_grid_layout_with_tile_size(items.len(), tile_size_dip),
+        OverflowStyle::List => compute_overflow_list_layout(items, icon_size_dip),
     }
 }
 
@@ -1428,7 +1587,37 @@ pub fn hit_test_overflow_grid_tile(
     None
 }
 
-/// Positions the grid popup centered above `anchor_top_y` / `anchor_center_x`, clamped inside
+/// Returns the item index containing `(x_dip, y_dip)` for either `"grid"` or `"list"` layout
+/// (excluding the `"list"` header and padding, and accounting for `scroll_offset_dip`).
+pub fn hit_test_overflow_layout(
+    layout: &OverflowGridLayout,
+    x_dip: f32,
+    y_dip: f32,
+    scroll_offset_dip: f32,
+    viewport_height_dip: f32,
+) -> Option<usize> {
+    match layout.style {
+        OverflowStyle::Grid => hit_test_overflow_grid_tile(layout, x_dip, y_dip),
+        OverflowStyle::List => {
+            let header_bottom = layout
+                .header_rect_dip
+                .map_or(LIST_PAD_Y_DIP, |r| r[3]);
+            let body_bottom = (viewport_height_dip - LIST_PAD_Y_DIP).max(header_bottom);
+            if y_dip < header_bottom || y_dip >= body_bottom {
+                return None;
+            }
+            let doc_y = y_dip + scroll_offset_dip.max(0.0);
+            for (idx, &[l, t, r, b]) in layout.tile_rects_dip.iter().enumerate() {
+                if x_dip >= l && x_dip < r && doc_y >= t && doc_y < b {
+                    return Some(idx);
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Positions the grid/list popup centered above `anchor_top_y` / `anchor_center_x`, clamped inside
 /// `monitor_bounds`.
 pub fn compute_overflow_popup_rect(
     monitor_bounds: RectPx,
@@ -1447,11 +1636,13 @@ pub fn compute_overflow_popup_rect(
     let safe_top = monitor_bounds.top + margin;
     let safe_bottom = (monitor_bounds.bottom - margin).max(safe_top + 1);
 
+    let ideal_bottom = (anchor_top_y - gap).min(safe_bottom).max(safe_top + 1);
+    let max_h = (ideal_bottom - safe_top).max(1);
     let w = width_px.max(1).min(safe_right - safe_left);
-    let h = height_px.max(1).min(safe_bottom - safe_top);
+    let h = height_px.max(1).min(max_h);
 
     let left = (anchor_center_x - w / 2).clamp(safe_left, (safe_right - w).max(safe_left));
-    let bottom = (anchor_top_y - gap).clamp(safe_top + h, safe_bottom);
+    let bottom = ideal_bottom;
     let top = (bottom - h).max(safe_top);
     RectPx::new(left, top, left + w, top + h)
 }
@@ -1522,40 +1713,22 @@ const fn rgba_f(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
-fn compute_popup_clear_color(appearance: &AppearanceConfig) -> D2D1_COLOR_F {
-    let base = ColorRgba::parse_hex(&appearance.tint_color, Some(appearance.tint_opacity))
-        .unwrap_or(ColorRgba {
-            r: 0x1E,
-            g: 0x1E,
-            b: 0x24,
-            a: 210,
-        });
-
+fn compute_popup_clear_color(
+    appearance: &AppearanceConfig,
+    palette: &ResolvedThemePalette,
+) -> D2D1_COLOR_F {
     match appearance.backdrop {
         BackdropMode::SwcaAcrylic => rgba_f(0.0, 0.0, 0.0, 0.0),
         BackdropMode::DwmAcrylic | BackdropMode::Mica => {
-            let menu_a = (appearance.tint_opacity.clamp(0.0, 1.0).max(0.76) * 0.86 * 255.0)
-                .round() as u8;
-            ColorRgba {
-                r: base.r,
-                g: base.g,
-                b: base.b,
-                a: menu_a,
-            }
-            .to_d2d_premultiplied()
+            palette.popup_background.to_d2d_premultiplied()
         }
-        BackdropMode::Solid => ColorRgba {
-            r: base.r,
-            g: base.g,
-            b: base.b,
-            a: 255,
-        }
-        .to_d2d_premultiplied(),
+        BackdropMode::Solid => palette.background.with_alpha(255).to_d2d_premultiplied(),
     }
 }
 
 struct OverflowPopupState {
     hwnd: HWND,
+    style: OverflowStyle,
     our_pid: u32,
     monitor_bounds: RectPx,
     anchor_center_x: i32,
@@ -1566,9 +1739,11 @@ struct OverflowPopupState {
     icon_size_dip: f32,
     tile_size_dip: f32,
     appearance: AppearanceConfig,
+    palette: ResolvedThemePalette,
     render_ctx: Rc<RenderContext>,
     items: Vec<OverflowGridItem>,
     layout: OverflowGridLayout,
+    scroll_offset_dip: f32,
     selected_idx: Option<usize>,
     pressed_idx: Option<usize>,
     right_pressed_idx: Option<usize>,
@@ -1593,6 +1768,8 @@ struct OverflowPopupState {
     tile_bitmaps: HashMap<usize, ID2D1Bitmap>,
     badge_fmt: Option<IDWriteTextFormat>,
     empty_fmt: Option<IDWriteTextFormat>,
+    list_header_fmt: Option<IDWriteTextFormat>,
+    list_item_fmt: Option<IDWriteTextFormat>,
 }
 
 impl OverflowPopupState {
@@ -1600,11 +1777,64 @@ impl OverflowPopupState {
         self.started_at.elapsed().as_millis() as u64
     }
 
+    fn viewport_height_dip(&self) -> f32 {
+        px_to_dip(self.height_px as i32, dpi_to_scale(self.dpi))
+    }
+
+    fn max_scroll_dip(&self) -> f32 {
+        if self.style != OverflowStyle::List {
+            return 0.0;
+        }
+        (self.layout.content_height_dip - self.viewport_height_dip()).max(0.0)
+    }
+
+    fn clamp_scroll(&mut self) {
+        let max_s = self.max_scroll_dip();
+        self.scroll_offset_dip = self.scroll_offset_dip.clamp(0.0, max_s);
+    }
+
+    fn ensure_selected_visible(&mut self) {
+        if self.style != OverflowStyle::List {
+            return;
+        }
+        let Some(idx) = self.selected_idx else {
+            return;
+        };
+        let Some(&[_, row_top, _, row_bottom]) = self.layout.tile_rects_dip.get(idx) else {
+            return;
+        };
+        let header_bottom = self
+            .layout
+            .header_rect_dip
+            .map_or(LIST_PAD_Y_DIP, |r| r[3]);
+        let body_h = (self.viewport_height_dip() - header_bottom - LIST_PAD_Y_DIP).max(1.0);
+        let vis_top = header_bottom + self.scroll_offset_dip;
+        let vis_bottom = vis_top + body_h;
+        if row_top < vis_top {
+            self.scroll_offset_dip = (row_top - header_bottom).max(0.0);
+        } else if row_bottom > vis_bottom {
+            self.scroll_offset_dip = row_bottom - header_bottom - body_h;
+        }
+        self.clamp_scroll();
+    }
+
+    fn hit_test_client_dip(&self, x_dip: f32, y_dip: f32) -> Option<usize> {
+        hit_test_overflow_layout(
+            &self.layout,
+            x_dip,
+            y_dip,
+            self.scroll_offset_dip,
+            self.viewport_height_dip(),
+        )
+    }
+
     fn drop_d2d_resources(&mut self) {
         self.tile_bitmaps.clear();
         self.target = None;
         self.badge_fmt = None;
         self.empty_fmt = None;
+        self.list_header_fmt = None;
+        self.list_item_fmt = None;
     }
 
     fn is_ignoring_synthetic_escape(&self, now_ms: u64) -> bool {
@@ -1667,8 +1897,7 @@ impl OverflowPopupState {
             return (false, None);
         }
         let scale = dpi_to_scale(self.dpi);
-        let tile = hit_test_overflow_grid_tile(
-            &self.layout,
+        let tile = self.hit_test_client_dip(
             px_to_dip(sx - b.left, scale),
             px_to_dip(sy - b.top, scale),
         );
@@ -1681,11 +1910,18 @@ impl OverflowPopupState {
             return win;
         };
         let scale = dpi_to_scale(self.dpi);
+        let scroll_y = if self.style == OverflowStyle::List {
+            self.scroll_offset_dip
+        } else {
+            0.0
+        };
+        let eff_t = (t - scroll_y).max(0.0);
+        let eff_b = (b - scroll_y).min(self.viewport_height_dip()).max(eff_t);
         RectPx::new(
             win.left + dip_to_px(l, scale),
-            win.top + dip_to_px(t, scale),
+            win.top + dip_to_px(eff_t, scale),
             win.left + dip_to_px(r, scale),
-            win.top + dip_to_px(b, scale),
+            win.top + dip_to_px(eff_b, scale),
         )
     }
 
@@ -1750,6 +1986,7 @@ impl OverflowPopupState {
             anchor_top,
             &item.name,
             &self.appearance,
+            &self.palette,
         );
         self.tooltip_hover.set_visible(self.tooltip.is_visible());
     }
@@ -1821,6 +2058,14 @@ impl OverflowPopupState {
             }
             self.empty_fmt = fmt;
         }
+        if self.style == OverflowStyle::List {
+            if self.list_header_fmt.is_none() {
+                self.list_header_fmt = self.render_ctx.create_label_text_format(11.5, true).ok();
+            }
+            if self.list_item_fmt.is_none() {
+                self.list_item_fmt = self.render_ctx.create_label_text_format(13.0, false).ok();
+            }
+        }
         self.target.clone()
     }
 
@@ -1877,39 +2122,16 @@ impl OverflowPopupState {
         let scale = dpi_to_scale(self.dpi);
         let width_dip = px_to_dip(self.width_px as i32, scale);
         let height_dip = px_to_dip(self.height_px as i32, scale);
-        let dark = self.appearance.dark_mode;
-        let clear_color = compute_popup_clear_color(&self.appearance);
+        let palette = &self.palette;
+        let clear_color = compute_popup_clear_color(&self.appearance, palette);
 
-        let text_primary = if dark {
-            rgba_f(0.95, 0.96, 0.99, 0.95)
-        } else {
-            rgba_f(0.09, 0.10, 0.14, 0.95)
-        };
-        let text_muted = if dark {
-            rgba_f(0.80, 0.83, 0.89, 0.72)
-        } else {
-            rgba_f(0.24, 0.27, 0.34, 0.74)
-        };
-        let hover_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.10)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.07)
-        };
-        let press_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.16)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.12)
-        };
-        let fallback_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.14)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.11)
-        };
-        let hairline = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.12)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.10)
-        };
+        let text_primary = palette.text_primary.to_d2d_straight();
+        let text_muted = palette.text_muted.to_d2d_straight();
+        let hover_bg = palette.hover_fill.to_d2d_straight();
+        let press_bg = palette.pressed_fill.to_d2d_straight();
+        let fallback_bg = palette.fallback_badge_fill.to_d2d_straight();
+        let hairline = palette.popup_border.to_d2d_straight();
+        let scrollbar_color = palette.scrollbar_thumb.to_d2d_straight();
 
         unsafe {
             rt.BeginDraw();
@@ -1931,7 +2153,223 @@ impl OverflowPopupState {
                 rt.DrawRoundedRectangle(&frame, &border_brush, 1.0, None);
             }
 
-            if self.items.is_empty() {
+            if self.style == OverflowStyle::List {
+                let text_opts =
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+                let max_scroll = self.max_scroll_dip();
+                let scrollable = max_scroll > 0.01;
+                let right_inset = if scrollable {
+                    LIST_PAD_X_DIP + LIST_SCROLLBAR_GUTTER_DIP
+                } else {
+                    LIST_PAD_X_DIP
+                };
+                let header_bottom = self
+                    .layout
+                    .header_rect_dip
+                    .map_or(LIST_PAD_Y_DIP + LIST_HEADER_HEIGHT_DIP, |r| r[3]);
+
+                if let (Some(fmt), Some(hr), Ok(brush)) = (
+                    self.list_header_fmt.as_ref(),
+                    self.layout.header_rect_dip,
+                    rt.CreateSolidColorBrush(&text_muted, None),
+                ) {
+                    let tr = D2D_RECT_F {
+                        left: hr[0] + LIST_ICON_LEFT_PAD_DIP,
+                        top: hr[1],
+                        right: (width_dip - right_inset - LIST_TEXT_RIGHT_PAD_DIP)
+                            .max(hr[0] + LIST_ICON_LEFT_PAD_DIP),
+                        bottom: hr[3],
+                    };
+                    let utf16: Vec<u16> = LIST_HEADER_TEXT.encode_utf16().collect();
+                    rt.DrawText(
+                        &utf16,
+                        fmt,
+                        &tr,
+                        &brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+
+                let clip_rect = D2D_RECT_F {
+                    left: 1.0,
+                    top: header_bottom,
+                    right: (width_dip - 1.0).max(1.0),
+                    bottom: (height_dip - LIST_PAD_Y_DIP).max(header_bottom),
+                };
+                rt.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+                if self.items.is_empty() {
+                    if let (Some(fmt), Ok(brush)) = (
+                        self.empty_fmt.as_ref(),
+                        rt.CreateSolidColorBrush(&text_muted, None),
+                    ) {
+                        let tr = D2D_RECT_F {
+                            left: LIST_PAD_X_DIP,
+                            top: header_bottom,
+                            right: (width_dip - LIST_PAD_X_DIP).max(LIST_PAD_X_DIP),
+                            bottom: (height_dip - LIST_PAD_Y_DIP).max(header_bottom),
+                        };
+                        let utf16: Vec<u16> = "Нет скрытых значков".encode_utf16().collect();
+                        rt.DrawText(
+                            &utf16,
+                            fmt,
+                            &tr,
+                            &brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                } else {
+                    let brush_hover = rt.CreateSolidColorBrush(&hover_bg, None).ok();
+                    let brush_press = rt.CreateSolidColorBrush(&press_bg, None).ok();
+                    let brush_fallback = rt.CreateSolidColorBrush(&fallback_bg, None).ok();
+                    let brush_text = rt.CreateSolidColorBrush(&text_primary, None).ok();
+                    let scroll_y = self.scroll_offset_dip;
+                    let row_right = (width_dip - right_inset).max(LIST_PAD_X_DIP + 1.0);
+
+                    for (idx, (item, &[l, raw_t, _, raw_b])) in self
+                        .items
+                        .iter()
+                        .zip(&self.layout.tile_rects_dip)
+                        .enumerate()
+                    {
+                        let t = raw_t - scroll_y;
+                        let b = raw_b - scroll_y;
+                        if b < clip_rect.top || t > clip_rect.bottom {
+                            continue;
+                        }
+                        let is_pressed =
+                            self.pressed_idx == Some(idx) || self.right_pressed_idx == Some(idx);
+                        let is_selected = self.selected_idx == Some(idx);
+
+                        let bg = if is_pressed {
+                            brush_press.as_ref()
+                        } else if is_selected {
+                            brush_hover.as_ref()
+                        } else {
+                            None
+                        };
+                        if let Some(bg_brush) = bg {
+                            let pill = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: l,
+                                    top: t + 1.0,
+                                    right: row_right,
+                                    bottom: b - 1.0,
+                                },
+                                radiusX: 5.0,
+                                radiusY: 5.0,
+                            };
+                            rt.FillRoundedRectangle(&pill, bg_brush);
+                        }
+
+                        let icon_slot_left = l + LIST_ICON_LEFT_PAD_DIP;
+                        let [il, it, ir, ib] = snap_icon_rect_dip(
+                            [
+                                icon_slot_left,
+                                t,
+                                icon_slot_left + self.icon_size_dip,
+                                b,
+                            ],
+                            self.icon_size_dip,
+                            scale,
+                        );
+                        let icon_rect = D2D_RECT_F {
+                            left: il,
+                            top: it,
+                            right: ir,
+                            bottom: ib,
+                        };
+                        if let Some(bmp) = bitmaps.get(idx).and_then(|o| o.as_ref()) {
+                            rt.DrawBitmap(
+                                bmp,
+                                Some(&icon_rect),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                        } else if let Some(fb) = brush_fallback.as_ref() {
+                            let badge = D2D1_ROUNDED_RECT {
+                                rect: icon_rect,
+                                radiusX: 4.0,
+                                radiusY: 4.0,
+                            };
+                            rt.FillRoundedRectangle(&badge, fb);
+                            if let (Some(fmt), Some(tb)) =
+                                (self.badge_fmt.as_ref(), brush_text.as_ref())
+                            {
+                                let initial: String = item
+                                    .name
+                                    .trim()
+                                    .chars()
+                                    .find(|c| c.is_alphanumeric())
+                                    .or_else(|| item.name.trim().chars().next())
+                                    .unwrap_or('?')
+                                    .to_uppercase()
+                                    .collect();
+                                let utf16: Vec<u16> = initial.encode_utf16().collect();
+                                rt.DrawText(
+                                    &utf16,
+                                    fmt,
+                                    &icon_rect,
+                                    tb,
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                    DWRITE_MEASURING_MODE_NATURAL,
+                                );
+                            }
+                        }
+
+                        let text_left = ir + LIST_TEXT_GAP_DIP;
+                        let text_right = (row_right - LIST_TEXT_RIGHT_PAD_DIP).max(text_left + 1.0);
+                        if let (Some(fmt), Some(tb)) =
+                            (self.list_item_fmt.as_ref(), brush_text.as_ref())
+                        {
+                            let text_rect = D2D_RECT_F {
+                                left: text_left,
+                                top: t,
+                                right: text_right,
+                                bottom: b,
+                            };
+                            let utf16: Vec<u16> = item.name.encode_utf16().collect();
+                            rt.DrawText(
+                                &utf16,
+                                fmt,
+                                &text_rect,
+                                tb,
+                                text_opts,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
+                    }
+                }
+
+                rt.PopAxisAlignedClip();
+
+                if scrollable {
+                    if let Ok(sb) = rt.CreateSolidColorBrush(&scrollbar_color, None) {
+                        let track_top = header_bottom + 2.0;
+                        let track_bottom = (height_dip - LIST_PAD_Y_DIP - 2.0).max(track_top + 1.0);
+                        let track_h = track_bottom - track_top;
+                        let ratio = (height_dip / self.layout.content_height_dip.max(1.0))
+                            .clamp(0.1, 1.0);
+                        let thumb_h = (track_h * ratio).max(20.0).min(track_h);
+                        let frac = (self.scroll_offset_dip / max_scroll.max(1.0)).clamp(0.0, 1.0);
+                        let thumb_top = track_top + (track_h - thumb_h) * frac;
+                        let thumb = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: width_dip - 6.0,
+                                top: thumb_top,
+                                right: width_dip - 3.0,
+                                bottom: thumb_top + thumb_h,
+                            },
+                            radiusX: 1.5,
+                            radiusY: 1.5,
+                        };
+                        rt.FillRoundedRectangle(&thumb, &sb);
+                    }
+                }
+            } else if self.items.is_empty() {
                 if let (Some(fmt), Ok(brush)) = (
                     self.empty_fmt.as_ref(),
                     rt.CreateSolidColorBrush(&text_muted, None),
@@ -2058,6 +2496,7 @@ impl Drop for OverflowPopupGuard {
     fn drop(&mut self) {
         CTX_MENU_ACTION_CB.with(|c| c.set(None));
         ACTIVE_OVERFLOW_GRID_HWND.with(|c| c.set(0));
+        ACTIVE_OVERFLOW_POPUP_HMONITOR.with(|c| c.set(0));
         PENDING_OVERFLOW_GRID_ITEMS.with(|slot| {
             slot.borrow_mut().take();
         });
@@ -2364,8 +2803,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                         }
                     }
                     let scale = dpi_to_scale(st.dpi);
-                    let hit = hit_test_overflow_grid_tile(
-                        &st.layout,
+                    let hit = st.hit_test_client_dip(
                         px_to_dip(cx, scale),
                         px_to_dip(cy, scale),
                     );
@@ -2588,8 +3026,10 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                 let maybe_rect = if let Ok(mut st) = cell.try_borrow_mut() {
                     let scale = dpi_to_scale(st.dpi);
                     st.items = new_items;
-                    st.layout = compute_overflow_grid_layout_with_tile_size(
-                        st.items.len(),
+                    st.layout = compute_overflow_layout(
+                        st.style,
+                        &st.items,
+                        st.icon_size_dip,
                         st.tile_size_dip,
                     );
                     let rect = compute_overflow_popup_rect(
@@ -2602,6 +3042,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                     );
                     st.width_px = rect.width().max(1) as u32;
                     st.height_px = rect.height().max(1) as u32;
+                    st.clamp_scroll();
                     st.drop_d2d_resources();
                     if st.selected_idx.is_some_and(|i| i >= st.items.len()) {
                         st.selected_idx = None;
@@ -2640,6 +3081,21 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                     st.rmb_injected = true;
                     st.pre_inject_fg_raw = lparam.0;
                     st.context_menu_fsm.reset_awaiting_timer(now_ms);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_OVERFLOW_RMB_DEAD => {
+            let ptr =
+                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverflowPopupState>;
+            if let Some(cell) = ptr.as_ref() {
+                let mut effects = Vec::new();
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    let act = st.context_menu_fsm.cancel_awaiting_dead_icon();
+                    push_fsm_action(&mut effects, act);
+                }
+                if !effects.is_empty() {
+                    apply_deferred_grid_effects(hwnd, cell, effects);
                 }
             }
             LRESULT(0)
@@ -2917,8 +3373,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.cancel_tooltip();
                     let scale = dpi_to_scale(st.dpi);
-                    let hit = hit_test_overflow_grid_tile(
-                        &st.layout,
+                    let hit = st.hit_test_client_dip(
                         px_to_dip(cx, scale),
                         px_to_dip(cy, scale),
                     );
@@ -2976,8 +3431,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                     st.cancel_tooltip();
                     let prev_pressed = st.pressed_idx.take();
                     let scale = dpi_to_scale(st.dpi);
-                    let hit = hit_test_overflow_grid_tile(
-                        &st.layout,
+                    let hit = st.hit_test_client_dip(
                         px_to_dip(cx, scale),
                         px_to_dip(cy, scale),
                     );
@@ -3028,8 +3482,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.cancel_tooltip();
                     let scale = dpi_to_scale(st.dpi);
-                    let hit = hit_test_overflow_grid_tile(
-                        &st.layout,
+                    let hit = st.hit_test_client_dip(
                         px_to_dip(cx, scale),
                         px_to_dip(cy, scale),
                     );
@@ -3089,8 +3542,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                 .and_then(|mut st| {
                     st.cancel_tooltip();
                     let scale = dpi_to_scale(st.dpi);
-                    let hit = hit_test_overflow_grid_tile(
-                        &st.layout,
+                    let hit = st.hit_test_client_dip(
                         px_to_dip(cx, scale),
                         px_to_dip(cy, scale),
                     )?;
@@ -3120,8 +3572,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     st.cancel_tooltip();
                     let scale = dpi_to_scale(st.dpi);
-                    let hit = hit_test_overflow_grid_tile(
-                        &st.layout,
+                    let hit = st.hit_test_client_dip(
                         px_to_dip(cx, scale),
                         px_to_dip(cy, scale),
                     );
@@ -3153,8 +3604,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                     st.cancel_tooltip();
                     let prev_pressed = st.right_pressed_idx.take();
                     let scale = dpi_to_scale(st.dpi);
-                    let hit = hit_test_overflow_grid_tile(
-                        &st.layout,
+                    let hit = st.hit_test_client_dip(
                         px_to_dip(cx, scale),
                         px_to_dip(cy, scale),
                     );
@@ -3265,6 +3715,33 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
+            let ptr =
+                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverflowPopupState>;
+            let repaint = if let Some(cell) = ptr.as_ref() {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    if st.style != OverflowStyle::List || st.max_scroll_dip() <= 0.01 {
+                        false
+                    } else {
+                        st.cancel_tooltip();
+                        let old = st.scroll_offset_dip;
+                        let step = -(delta / 120.0) * LIST_SCROLL_STEP_DIP;
+                        st.scroll_offset_dip += step;
+                        st.clamp_scroll();
+                        (st.scroll_offset_dip - old).abs() > 0.01
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if repaint {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
         WM_CAPTURECHANGED => {
             let ptr =
                 GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverflowPopupState>;
@@ -3311,6 +3788,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                             -1,
                             0,
                         );
+                        st.ensure_selected_visible();
                         true
                     } else if vk == VK_RIGHT.0 {
                         st.selected_idx = move_grid_selection(
@@ -3320,6 +3798,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                             1,
                             0,
                         );
+                        st.ensure_selected_visible();
                         true
                     } else if vk == VK_UP.0 {
                         st.selected_idx = move_grid_selection(
@@ -3329,6 +3808,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                             0,
                             -1,
                         );
+                        st.ensure_selected_visible();
                         true
                     } else if vk == VK_DOWN.0 {
                         st.selected_idx = move_grid_selection(
@@ -3338,6 +3818,7 @@ unsafe extern "system" fn overflow_popup_wnd_proc(
                             0,
                             1,
                         );
+                        st.ensure_selected_visible();
                         true
                     } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
                         if let Some(idx) = st.selected_idx {
@@ -3462,7 +3943,7 @@ where
     } else {
         TILE_SIZE_DIP.max(eff_icon_size + 8.0)
     };
-    let layout = compute_overflow_grid_layout_with_tile_size(grid.items.len(), eff_tile_size);
+    let layout = compute_overflow_layout(grid.style, &grid.items, eff_icon_size, eff_tile_size);
     let rect = compute_overflow_popup_rect(
         grid.monitor_bounds,
         grid.anchor_center_x,
@@ -3504,6 +3985,7 @@ where
     let tooltip = FluentTooltip::new(Rc::clone(&grid.render_ctx));
     let state = Box::new(RefCell::new(OverflowPopupState {
         hwnd,
+        style: grid.style,
         our_pid: unsafe { GetCurrentProcessId() },
         monitor_bounds: grid.monitor_bounds,
         anchor_center_x: grid.anchor_center_x,
@@ -3514,9 +3996,11 @@ where
         icon_size_dip: eff_icon_size,
         tile_size_dip: eff_tile_size,
         appearance: popup_appearance.clone(),
+        palette: grid.palette,
         render_ctx: Rc::clone(&grid.render_ctx),
         items: grid.items.clone(),
         layout,
+        scroll_offset_dip: 0.0,
         selected_idx: None,
         pressed_idx: None,
         right_pressed_idx: None,
@@ -3541,6 +4025,8 @@ where
         tile_bitmaps: HashMap::new(),
         badge_fmt: None,
         empty_fmt: None,
+        list_header_fmt: None,
+        list_item_fmt: None,
     }));
     let raw_state = Box::into_raw(state);
     unsafe {
@@ -3548,6 +4034,7 @@ where
     }
     let _guard = OverflowPopupGuard { hwnd };
     ACTIVE_OVERFLOW_GRID_HWND.with(|c| c.set(hwnd.0 as isize));
+    ACTIVE_OVERFLOW_POPUP_HMONITOR.with(|c| c.set(grid.hmonitor_raw));
 
     CTX_MENU_ACTION_CB.with(|c| {
         c.set(Some(ActionCallbackSlot {
@@ -3556,7 +4043,7 @@ where
         }));
     });
 
-    apply_segment_backdrop(hwnd, &popup_appearance);
+    apply_segment_backdrop(hwnd, &popup_appearance, &grid.palette);
 
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -4427,5 +4914,143 @@ mod tests {
             until
         ));
         assert!(!is_within_resume_inactive_grace(t0, None));
+    }
+
+    #[test]
+    fn unified_grid_and_list_layout_hit_test_and_context_menu_fsm() {
+        let items: Vec<OverflowGridItem> = (0..5)
+            .map(|i| OverflowGridItem {
+                index: i,
+                name: format!("Application Number {i}"),
+                icon: None,
+            })
+            .collect();
+
+        // Grid layout stays compact 4-column with no header.
+        let grid_layout = compute_overflow_layout(OverflowStyle::Grid, &items, 16.0, 34.0);
+        assert_eq!(grid_layout.style, OverflowStyle::Grid);
+        assert_eq!(grid_layout.cols, 4);
+        assert_eq!(grid_layout.rows, 2);
+        assert!(grid_layout.header_rect_dip.is_none());
+        assert_eq!(
+            hit_test_overflow_layout(&grid_layout, 10.0, 10.0, 0.0, grid_layout.height_dip),
+            Some(0)
+        );
+
+        // List layout is single-column with header and full-width row hit-testing (plus scroll).
+        let list_layout = compute_overflow_layout(OverflowStyle::List, &items, 16.0, 34.0);
+        assert_eq!(list_layout.style, OverflowStyle::List);
+        assert_eq!(list_layout.cols, 1);
+        assert_eq!(list_layout.rows, 5);
+        let header = list_layout.header_rect_dip.expect("list has header");
+        // Clicking header never selects an item.
+        assert_eq!(
+            hit_test_overflow_layout(
+                &list_layout,
+                header[0] + 10.0,
+                header[1] + 5.0,
+                0.0,
+                list_layout.height_dip,
+            ),
+            None
+        );
+        // Clicking row 0 and row 2 without scroll hits exact rows.
+        let row0 = list_layout.tile_rects_dip[0];
+        let row2 = list_layout.tile_rects_dip[2];
+        assert_eq!(
+            hit_test_overflow_layout(
+                &list_layout,
+                row0[0] + 40.0,
+                (row0[1] + row0[3]) * 0.5,
+                0.0,
+                list_layout.height_dip,
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            hit_test_overflow_layout(
+                &list_layout,
+                row2[0] + 40.0,
+                (row2[1] + row2[3]) * 0.5,
+                0.0,
+                list_layout.height_dip,
+            ),
+            Some(2)
+        );
+        // When scrolled down by one row step, clicking row 0 viewport Y hits row 1.
+        let scroll_step = LIST_ROW_HEIGHT_DIP + LIST_ROW_GAP_DIP;
+        let clipped_vh = header[3] + LIST_ROW_HEIGHT_DIP * 2.0 + LIST_PAD_Y_DIP;
+        assert_eq!(
+            hit_test_overflow_layout(
+                &list_layout,
+                row0[0] + 40.0,
+                (row0[1] + row0[3]) * 0.5,
+                scroll_step,
+                clipped_vh,
+            ),
+            Some(1)
+        );
+        // Below clipped viewport returns None.
+        assert_eq!(
+            hit_test_overflow_layout(
+                &list_layout,
+                row0[0] + 40.0,
+                clipped_vh - 1.0,
+                scroll_step,
+                clipped_vh,
+            ),
+            None
+        );
+
+        // Unified context-menu FSM behaves identically for both grid and list modes.
+        for _style in [OverflowStyle::Grid, OverflowStyle::List] {
+            let mut fsm = OverflowContextMenuFsm::new();
+            assert_eq!(
+                fsm.handle_event(ContextMenuEvent::RightClickTile {
+                    tile_idx: 1,
+                    now_ms: 100,
+                }),
+                ContextMenuAction::EnterContextMenuMode
+            );
+            assert!(fsm.is_active());
+            assert_eq!(
+                fsm.handle_event(ContextMenuEvent::WindowDeactivated),
+                ContextMenuAction::None
+            );
+            assert_eq!(
+                fsm.handle_event(ContextMenuEvent::Win32MenuPopupStart {
+                    menu_hwnd_raw: 0x3333,
+                    menu_rect: Some(RectPx::new(100, 100, 240, 260)),
+                    now_ms: 130,
+                }),
+                ContextMenuAction::None
+            );
+            assert_eq!(
+                fsm.handle_event(ContextMenuEvent::Win32MenuPopupEnd {
+                    cursor_in_grid: true,
+                    cursor_on_tile: true,
+                    hit_tile_idx: Some(2),
+                    cursor_in_menu: false,
+                    escape_or_enter_pressed: false,
+                    rbutton_physically_down: true,
+                    now_ms: 200,
+                }),
+                ContextMenuAction::WaitForRbuttonRelease { tile_idx: 2 }
+            );
+            assert_eq!(
+                fsm.handle_event(ContextMenuEvent::RbuttonReleased {
+                    cursor_in_grid: true,
+                    hit_tile_idx: Some(2),
+                    now_ms: 220,
+                }),
+                ContextMenuAction::CompleteMenuSwitch { tile_idx: 2 }
+            );
+            // Dead icon during AwaitingMenu resumes immediately without waiting 1200ms.
+            assert_eq!(
+                fsm.cancel_awaiting_dead_icon(),
+                ContextMenuAction::ResumeGridOpen
+            );
+            assert!(!fsm.is_active());
+        }
     }
 }

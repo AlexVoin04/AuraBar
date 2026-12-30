@@ -38,7 +38,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
-use crate::config::{AppearanceConfig, BackdropMode, ColorRgba, MonitorLayoutStyle, MonitorMetricGroup, SizePreset};
+use crate::config::{
+    AppearanceConfig, BackdropMode, MonitorLayoutStyle, MonitorMetricGroup, ResolvedThemePalette,
+    SizePreset,
+};
 use crate::monitor::items::{
     inline_slot_layout_metrics, AlertLevel, MonitorItemLayout, MonitorVisualSnapshot, SpanTone,
 };
@@ -47,14 +50,13 @@ use crate::render::RenderContext;
 use crate::taskbar::items::{
     is_center_item_active, CenterItemKind, CenterItemLayout, SystemButtonKind,
 };
-use crate::tray::items::{TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
+use crate::tray::items::{is_tray_item_active, TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
 use crate::tray::network::NetworkKind;
 use crate::tray::overflow_popup::snap_icon_rect_dip;
 use crate::tray::volume::VolumeIconState;
 use crate::win32::dpi::dpi_to_scale;
 use crate::win32::dwm::{
-    resolve_segment_corner_mode_and_radius, resolve_segment_tint, segment_uses_swca_acrylic,
-    CornerClipMode,
+    resolve_segment_corner_mode_and_radius, segment_uses_swca_acrylic, CornerClipMode,
 };
 
 macro_rules! pt2 {
@@ -551,6 +553,7 @@ impl SegmentSurface {
         &mut self,
         ctx: &RenderContext,
         appearance: &AppearanceConfig,
+        palette: &ResolvedThemePalette,
         preset: SizePreset,
         items: &[CenterItemLayout],
         separator_x_dip: Option<f32>,
@@ -614,71 +617,28 @@ impl SegmentSurface {
         let scale = dpi_to_scale(self.dpi as u32);
         let width_dip = self.width_px as f32 / scale;
         let height_dip = self.height_px as f32 / scale;
-        let dark = appearance.dark_mode;
-
-        let text_primary = if dark {
-            rgba_f(0.95, 0.96, 0.99, 0.96)
-        } else {
-            rgba_f(0.09, 0.10, 0.14, 0.96)
-        };
-        let text_muted = if dark {
-            rgba_f(0.84, 0.86, 0.91, 0.78)
-        } else {
-            rgba_f(0.20, 0.22, 0.28, 0.80)
-        };
-        let accent = ColorRgba::parse_hex(&appearance.accent_color, Some(0.98))
-            .unwrap_or(ColorRgba {
-                r: 0x60,
-                g: 0xCD,
-                b: 0xFF,
-                a: 0xFA,
-            })
-            .to_d2d_straight();
-        let accent_text = if dark {
-            rgba_f(0.06, 0.09, 0.14, 1.0)
-        } else {
-            rgba_f(1.0, 1.0, 1.0, 1.0)
-        };
-        let sep_color = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.16)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.14)
-        };
-        let hover_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.10)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.07)
-        };
-        let press_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.16)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.12)
-        };
-        let active_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.09)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.06)
-        };
-        let inactive_pill = if dark {
-            rgba_f(0.85, 0.87, 0.92, 0.48)
-        } else {
-            rgba_f(0.25, 0.27, 0.34, 0.46)
-        };
-        let fallback_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.14)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.11)
-        };
+        let text_primary = palette.text_primary.to_d2d_straight();
+        let text_muted = palette.text_secondary.to_d2d_straight();
+        let icon_glyph = palette.icon_glyph.to_d2d_straight();
+        let accent = palette.accent.with_opacity(0.98).to_d2d_straight();
+        let accent_text = palette.text_on_accent.to_d2d_straight();
+        let sep_color = palette.separator.to_d2d_straight();
+        let hover_bg = palette.hover_fill.to_d2d_straight();
+        let press_bg = palette.pressed_fill.to_d2d_straight();
+        let active_bg = palette.active_fill.to_d2d_straight();
+        let inactive_pill = palette.inactive_pill.to_d2d_straight();
+        let fallback_bg = palette.fallback_badge_fill.to_d2d_straight();
 
         let icon_dip = metrics.icon_size_dip;
         let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
 
         unsafe {
             rt.BeginDraw();
-            paint_segment_background_and_border(&rt, appearance, width_dip, height_dip);
+            paint_segment_background_and_border(&rt, appearance, palette, width_dip, height_dip);
 
             let brush_text = rt.CreateSolidColorBrush(&text_primary, None).ok();
             let brush_muted = rt.CreateSolidColorBrush(&text_muted, None).ok();
+            let brush_glyph = rt.CreateSolidColorBrush(&icon_glyph, None).ok();
             let brush_accent = rt.CreateSolidColorBrush(&accent, None).ok();
             let brush_accent_text = rt.CreateSolidColorBrush(&accent_text, None).ok();
             let brush_hover = rt.CreateSolidColorBrush(&hover_bg, None).ok();
@@ -766,15 +726,15 @@ impl SegmentSurface {
                                 }
                             }
                             SystemButtonKind::Search => {
-                                if let Some(tb) = brush_text.as_ref() {
-                                    draw_search_glyph(&rt, icon_rect, tb);
+                                if let Some(gb) = brush_glyph.as_ref() {
+                                    draw_search_glyph(&rt, icon_rect, gb);
                                 }
                             }
                             SystemButtonKind::TaskView => {
-                                if let (Some(tb), Some(ab)) =
-                                    (brush_text.as_ref(), brush_accent.as_ref())
+                                if let (Some(gb), Some(ab)) =
+                                    (brush_glyph.as_ref(), brush_accent.as_ref())
                                 {
-                                    draw_task_view_glyph(&rt, icon_rect, tb, ab);
+                                    draw_task_view_glyph(&rt, icon_rect, gb, ab);
                                 }
                             }
                         }
@@ -964,6 +924,7 @@ impl SegmentSurface {
         &mut self,
         ctx: &RenderContext,
         appearance: &AppearanceConfig,
+        palette: &ResolvedThemePalette,
         preset: SizePreset,
         items: &[TrayItemLayout],
         snapshot: &TrayVisualSnapshot,
@@ -1006,61 +967,26 @@ impl SegmentSurface {
         let scale = dpi_to_scale(self.dpi as u32);
         let width_dip = self.width_px as f32 / scale;
         let height_dip = self.height_px as f32 / scale;
-        let dark = appearance.dark_mode;
-
-        let text_primary = if dark {
-            rgba_f(0.95, 0.96, 0.99, 0.96)
-        } else {
-            rgba_f(0.09, 0.10, 0.14, 0.96)
-        };
-        let text_muted = if dark {
-            rgba_f(0.84, 0.86, 0.91, 0.78)
-        } else {
-            rgba_f(0.20, 0.22, 0.28, 0.80)
-        };
-        let icon_dim = if dark {
-            rgba_f(0.84, 0.86, 0.91, 0.36)
-        } else {
-            rgba_f(0.20, 0.22, 0.28, 0.34)
-        };
-        let accent = ColorRgba::parse_hex(&appearance.accent_color, Some(0.98))
-            .unwrap_or(ColorRgba {
-                r: 0x60,
-                g: 0xCD,
-                b: 0xFF,
-                a: 0xFA,
-            })
-            .to_d2d_straight();
-        let warning = rgba_f(0.99, 0.76, 0.28, 0.98);
-        let danger = rgba_f(0.96, 0.42, 0.42, 0.96);
-        let hover_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.10)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.07)
-        };
-        let press_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.16)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.12)
-        };
-        let active_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.10)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.07)
-        };
-        let fallback_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.14)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.11)
-        };
+        let text_primary = palette.text_primary.to_d2d_straight();
+        let icon_glyph = palette.icon_glyph.to_d2d_straight();
+        let text_muted = palette.text_muted.to_d2d_straight();
+        let icon_dim = palette.icon_dim.to_d2d_straight();
+        let accent = palette.accent.with_opacity(0.98).to_d2d_straight();
+        let warning = palette.warning.to_d2d_straight();
+        let danger = palette.critical.to_d2d_straight();
+        let hover_bg = palette.hover_fill.to_d2d_straight();
+        let press_bg = palette.pressed_fill.to_d2d_straight();
+        let active_bg = palette.active_fill.to_d2d_straight();
+        let fallback_bg = palette.fallback_badge_fill.to_d2d_straight();
 
         let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
 
         unsafe {
             rt.BeginDraw();
-            paint_segment_background_and_border(&rt, appearance, width_dip, height_dip);
+            paint_segment_background_and_border(&rt, appearance, palette, width_dip, height_dip);
 
             let brush_fg = rt.CreateSolidColorBrush(&text_primary, None).ok();
+            let brush_glyph = rt.CreateSolidColorBrush(&icon_glyph, None).ok();
             let brush_muted = rt.CreateSolidColorBrush(&text_muted, None).ok();
             let brush_dim = rt.CreateSolidColorBrush(&icon_dim, None).ok();
             let brush_accent = rt.CreateSolidColorBrush(&accent, None).ok();
@@ -1077,14 +1003,7 @@ impl SegmentSurface {
                 let item_h = (b - t).max(1.0);
                 let is_hovered = hovered_idx == Some(idx);
                 let is_pressed = pressed_idx == Some(idx);
-                let is_active = match item.kind {
-                    TrayItemKind::Chevron => snapshot.active_overflow,
-                    TrayItemKind::Volume | TrayItemKind::Network => snapshot.active_quick_settings,
-                    TrayItemKind::Clock | TrayItemKind::Notifications => {
-                        snapshot.active_notifications
-                    }
-                    TrayItemKind::PinnedIcon(_) | TrayItemKind::KeyboardLayout => false,
-                };
+                let is_active = is_tray_item_active(item.kind, snapshot);
 
                 let bg_brush = if is_pressed {
                     brush_press.as_ref()
@@ -1124,11 +1043,11 @@ impl SegmentSurface {
 
                 match item.kind {
                     TrayItemKind::Chevron => {
-                        if let Some(fg) = brush_fg.as_ref() {
+                        if let Some(fg) = brush_glyph.as_ref() {
                             draw_chevron_glyph(
                                 &rt,
                                 icon_rect,
-                                snapshot.active_overflow,
+                                snapshot.overflow_open,
                                 fg,
                                 stroke.as_ref(),
                             );
@@ -1180,7 +1099,7 @@ impl SegmentSurface {
                     }
                     TrayItemKind::Volume => {
                         if let (Some(fg), Some(muted), Some(danger_b)) = (
-                            brush_fg.as_ref(),
+                            brush_glyph.as_ref(),
                             brush_muted.as_ref(),
                             brush_danger.as_ref(),
                         ) {
@@ -1198,7 +1117,7 @@ impl SegmentSurface {
                     }
                     TrayItemKind::Network => {
                         if let (Some(fg), Some(dim), Some(warn_b), Some(muted)) = (
-                            brush_fg.as_ref(),
+                            brush_glyph.as_ref(),
                             brush_dim.as_ref(),
                             brush_warning.as_ref(),
                             brush_muted.as_ref(),
@@ -1279,7 +1198,7 @@ impl SegmentSurface {
                         }
                     }
                     TrayItemKind::Notifications => {
-                        if let Some(fg) = brush_fg.as_ref() {
+                        if let Some(fg) = brush_glyph.as_ref() {
                             draw_bell_glyph(&ctx.d2d_factory, &rt, icon_rect, fg, stroke.as_ref());
                         }
                     }
@@ -1318,6 +1237,7 @@ impl SegmentSurface {
         &mut self,
         ctx: &RenderContext,
         appearance: &AppearanceConfig,
+        palette: &ResolvedThemePalette,
         preset: SizePreset,
         items: &[MonitorItemLayout],
         snapshot: &MonitorVisualSnapshot,
@@ -1339,56 +1259,21 @@ impl SegmentSurface {
         let scale = dpi_to_scale(self.dpi as u32);
         let width_dip = self.width_px as f32 / scale;
         let height_dip = self.height_px as f32 / scale;
-        let dark = appearance.dark_mode;
+        let dark = palette.is_dark;
 
-        let text_primary = if dark {
-            rgba_f(0.95, 0.96, 0.99, 0.96)
-        } else {
-            rgba_f(0.09, 0.10, 0.14, 0.96)
-        };
-        let text_label = if dark {
-            rgba_f(0.76, 0.80, 0.88, 0.66)
-        } else {
-            rgba_f(0.24, 0.27, 0.34, 0.72)
-        };
-        let text_sep = if dark {
-            rgba_f(0.84, 0.86, 0.91, 0.42)
-        } else {
-            rgba_f(0.20, 0.22, 0.28, 0.42)
-        };
-        let accent = ColorRgba::parse_hex(&appearance.accent_color, Some(0.92))
-            .unwrap_or(ColorRgba {
-                r: 0x60,
-                g: 0xCD,
-                b: 0xFF,
-                a: 0xEB,
-            })
-            .to_d2d_straight();
-        let warn_color = if dark {
-            rgba_f(0.99, 0.75, 0.26, 0.98)
-        } else {
-            rgba_f(0.76, 0.48, 0.04, 0.98)
-        };
-        let crit_color = if dark {
-            rgba_f(0.96, 0.42, 0.42, 0.98)
-        } else {
-            rgba_f(0.78, 0.18, 0.18, 0.98)
-        };
+        let text_primary = palette.text_primary.to_d2d_straight();
+        let text_label = palette.text_muted.to_d2d_straight();
+        let text_sep = palette.separator.to_d2d_straight();
+        let accent = palette.accent.with_opacity(0.92).to_d2d_straight();
+        let warn_color = palette.warning.to_d2d_straight();
+        let crit_color = palette.critical.to_d2d_straight();
         let capsule_bg = if dark {
             rgba_f(1.0, 1.0, 1.0, 0.05)
         } else {
             rgba_f(0.0, 0.0, 0.0, 0.045)
         };
-        let hover_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.11)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.08)
-        };
-        let press_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.17)
-        } else {
-            rgba_f(0.0, 0.0, 0.0, 0.13)
-        };
+        let hover_bg = palette.hover_fill.to_d2d_straight();
+        let press_bg = palette.pressed_fill.to_d2d_straight();
         let track_bg = if dark {
             rgba_f(1.0, 1.0, 1.0, 0.14)
         } else {
@@ -1400,7 +1285,7 @@ impl SegmentSurface {
 
         unsafe {
             rt.BeginDraw();
-            paint_segment_background_and_border(&rt, appearance, width_dip, height_dip);
+            paint_segment_background_and_border(&rt, appearance, palette, width_dip, height_dip);
 
             let brush_fg = rt.CreateSolidColorBrush(&text_primary, None).ok();
             let brush_label = rt.CreateSolidColorBrush(&text_label, None).ok();
@@ -2091,22 +1976,6 @@ unsafe fn draw_bell_glyph(
     );
 }
 
-fn compute_segment_border_color(appearance: &AppearanceConfig) -> D2D1_COLOR_F {
-    let trimmed = appearance.border_color.trim();
-    if !trimmed.eq_ignore_ascii_case("#3A3A44") {
-        let hex = trimmed.strip_prefix('#').unwrap_or("");
-        let alpha_override = if hex.len() == 6 { Some(0.65) } else { None };
-        if let Some(parsed) = ColorRgba::parse_hex(trimmed, alpha_override) {
-            return parsed.to_d2d_straight();
-        }
-    }
-    if appearance.dark_mode {
-        rgba_f(1.0, 1.0, 1.0, 0.12)
-    } else {
-        rgba_f(0.0, 0.0, 0.0, 0.10)
-    }
-}
-
 /// Clears/fills the segment surface in sync with `CornerClipMode` and draws the 1.0 DIP
 /// anti-aliased Direct2D border (inset `0.5 DIP`) using the exact effective corner radius:
 /// - `LayeredSolid` (`Solid`): transparent clear + anti-aliased premultiplied rounded fill (`0..=height/2`).
@@ -2115,6 +1984,7 @@ fn compute_segment_border_color(appearance: &AppearanceConfig) -> D2D1_COLOR_F {
 unsafe fn paint_segment_background_and_border(
     rt: &ID2D1RenderTarget,
     appearance: &AppearanceConfig,
+    palette: &ResolvedThemePalette,
     width_dip: f32,
     height_dip: f32,
 ) {
@@ -2123,7 +1993,7 @@ unsafe fn paint_segment_background_and_border(
         height_dip,
         appearance.backdrop,
     );
-    let base = resolve_segment_tint(appearance);
+    let base = palette.background;
 
     let transparent = rgba_f(0.0, 0.0, 0.0, 0.0);
     rt.Clear(Some(&transparent));
@@ -2132,13 +2002,7 @@ unsafe fn paint_segment_background_and_border(
         CornerClipMode::LayeredSolid => {
             // Solid mode draws directly into the premultiplied alpha DIB with anti-aliased
             // corners up to full capsule; transparent corner pixels pass clicks through.
-            let solid_straight = ColorRgba {
-                r: base.r,
-                g: base.g,
-                b: base.b,
-                a: 255,
-            }
-            .to_d2d_straight();
+            let solid_straight = base.with_alpha(255).to_d2d_straight();
             if let Ok(bg_brush) = rt.CreateSolidColorBrush(&solid_straight, None) {
                 let bg_rect = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -2156,17 +2020,11 @@ unsafe fn paint_segment_background_and_border(
         CornerClipMode::NativeSquare | CornerClipMode::NativeSmall | CornerClipMode::NativeRound => {
             if !segment_uses_swca_acrylic(appearance.backdrop) {
                 // DwmAcrylic / Mica: leave headroom for native blur while matching the quantized
-                // 0 / 4 / 8 DIP native DWM corner radius.
-                let translucent_a =
-                    (appearance.tint_opacity.clamp(0.0, 1.0) * 0.65 * 255.0).round() as u8;
-                if translucent_a > 0 {
-                    let tint_straight = ColorRgba {
-                        r: base.r,
-                        g: base.g,
-                        b: base.b,
-                        a: translucent_a,
-                    }
-                    .to_d2d_straight();
+                // 0 / 4 / 8 DIP native DWM corner radius. Light mode tints slightly stronger so
+                // dark text keeps crisp readability over saturated wallpapers.
+                let factor = if palette.is_dark { 0.65 } else { 0.78 };
+                let tint_straight = base.with_opacity(palette.opacity * factor).to_d2d_straight();
+                if tint_straight.a > 0.0 {
                     if let Ok(bg_brush) = rt.CreateSolidColorBrush(&tint_straight, None) {
                         let bg_rect = D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
@@ -2186,7 +2044,7 @@ unsafe fn paint_segment_background_and_border(
     }
 
     if appearance.show_border {
-        let border_color = compute_segment_border_color(appearance);
+        let border_color = palette.border.to_d2d_straight();
         if let Ok(border_brush) = rt.CreateSolidColorBrush(&border_color, None) {
             let inset = 0.5;
             let max_stroke_radius = ((height_dip.min(width_dip) - inset * 2.0) * 0.5).max(0.0);
