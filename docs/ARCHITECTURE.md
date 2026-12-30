@@ -98,21 +98,21 @@ AuraBar/
     ├── main.rs                         # Точка входа, CLI (--check-env, --dump-tray-host, --restore, --autostart, --no-hide-native, --config), тихий release-лог, RAII-цепочка
     ├── app.rs                          # AppCoordinator: скрытое top-level окно, message loop, broadcast-сообщения, hot-reload, таймеры
     ├── config/
-    │   ├── mod.rs                      # AuraConfig, ColorRgba, SizePreset, CombineMode, валидация, %APPDATA%\AuraBar\config.toml
+    │   ├── mod.rs                      # AuraConfig, ThemeMode (Dark/Light/System), раздельные [appearance.dark]/[appearance.light] (ThemePaletteConfig -> ResolvedThemePalette), валидация, %APPDATA%\AuraBar\config.toml
     │   └── watcher.rs                  # Нативный Win32 watcher (FindFirstChangeNotificationW + debounce 150 мс)
     ├── win32/
     │   ├── mod.rs                      # Общие WM_APP_* константы, проверка TokenUIAccess и UTF-16 утилиты
     │   ├── dpi.rs                      # Per-Monitor DPI v2 и пересчёт DIP <-> PX
     │   ├── single_instance.rs          # Named mutex Local\AuraBar_SingleInstance_Mutex
     │   ├── monitor.rs                  # EnumDisplayMonitors, MONITORINFOEXW, DPI и частота обновления
-    │   ├── dwm.rs                      # DWM Acrylic / Mica / Solid / SWCA Acrylic fallback, DWMWCP_ROUND, border color
+    │   ├── dwm.rs                      # DWM Acrylic / Mica / Solid / SWCA Acrylic fallback, DWMWCP_ROUND, query_windows_system_is_dark (SystemUsesLightTheme / AppsUseLightTheme)
     │   ├── failsafe.rs                 # find_explorer_shell_tray_wnd, скрытие/восстановление Shell_TrayWnd + Secondary, broadcast_taskbar_created, SPI_SETWORKAREA allowlist, panic hook, Ctrl+C, emergency hotkey
     │   ├── window_util.rs              # DWMWA_EXTENDED_FRAME_BOUNDS / CLOAKED, IPropertyStore, SHLoadIndirectString, AUMID, git-bash.exe fallback
     │   ├── app_visibility.rs           # COM-подписка IAppVisibility / IAppVisibilityEvents (мгновенная детекция меню «Пуск» без поллинга)
     │   └── autostart.rs                # Автозапуск Windows через HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AuraBar (без прав администратора)
     ├── render/
     │   ├── mod.rs                      # RenderContext (общие ID2D1Factory + IDWriteFactory + IWICImagingFactory)
-    │   ├── surface.rs                  # SegmentSurface (ID2D1HwndRenderTarget, Premultiplied BGRA, рендер кнопок, recreate target)
+    │   ├── surface.rs                  # SegmentSurface (ID2D1HwndRenderTarget, Premultiplied BGRA, рендер кнопок с учётом ResolvedThemePalette, recreate target)
     │   └── icons.rs                    # Извлечение HICON (WM_GETICON / GCLP_HICON / SHGetFileInfoW), WIC -> 32bppPBGRA, IconCache
     ├── taskbar/
     │   ├── mod.rs                      # TaskbarManager и MonitorTaskbar (сегменты, shyness, Z-order self-healing, оверлеи, клики и меню)
@@ -121,23 +121,23 @@ AuraBar/
     │   ├── window_tracker.rs           # SetWinEventHook, фильтрация окон (WS_VISIBLE, TOOLWINDOW, CLOAKED, Task View), дельта-обновления
     │   ├── items.rs                    # Построение списка элементов центрального сегмента (системные, pinned, окна, группы, overflow-combine)
     │   ├── jumplist.rs                 # User-space чтение Jump Lists (CustomDestinations, AutomaticDestinations, Shell CRC-64, Display Name)
-    │   └── popup_menu.rs               # Нативное тёмное Fluent-меню на Direct2D + DirectWrite + DWM Acrylic
+    │   └── popup_menu.rs               # Нативное Fluent-меню (светлая/тёмная тема) на Direct2D + DirectWrite + DWM Acrylic
     ├── shyness/
     │   ├── mod.rs                      # Чистый детерминированный ShynessStateMachine, ease_out_cubic, is_point_in_keep_alive_band
-    │   ├── occlusion.rs                # Оценка перекрытия taskbar_zone, ActiveShellOverlay (Start/Search/QuickSettings/NotificationCenter/InputSwitcher/TaskView), lift_shell_overlay_above_bar
+    │   ├── occlusion.rs                # Оценка перекрытия taskbar_zone, ActiveShellOverlay (Start/Search/QuickSettings/NotificationCenter/InputSwitcher/TaskView), единое позиционирование Start/Search по DWMWA_EXTENDED_FRAME_BOUNDS
     │   └── trigger.rs                  # EdgeTriggerWindow: 2px невидимое (alpha=1) окно-триггер у нижнего края монитора
     ├── tray/
     │   ├── mod.rs                      # TrayService (координация провайдеров, TrayIconHost, UiaTrayFallback, закреплённых значков и тултипов)
-    │   ├── host.rs                     # Нативный user-space прокси Shell_TrayWnd (WM_COPYDATA, SHELLTRAYDATA, NIM_GETRECT, forwarding, PostMessageW)
+    │   ├── host.rs                     # Нативный user-space прокси Shell_TrayWnd (WM_COPYDATA, SHELLTRAYDATA, NIS_HIDDEN, NIF_GUID, prune_dead_icons, NIM_GETRECT, forwarding, PostMessageW)
     │   ├── uia_fallback.rs             # Минимальный изолированный UIA-fallback (стартовый снимок Opera/NVIDIA + клики для callback_message == 0)
     │   ├── pinned.rs                   # Событийный watcher HKCU\Control Panel\NotifyIconSettings (RegNotifyChangeKeyValue) и PinnedMenuMonitor
-    │   ├── overflow_popup.rs           # Компактная тёмная Fluent-сетка скрытых значков ^ (Direct2D + DWM Acrylic + pixel snapping)
+    │   ├── overflow_popup.rs           # Компактное Fluent-окно скрытых значков ^ в режимах «Сетка» (grid) и «Список» (list) (Direct2D + DWM Acrylic + светлая/тёмная тема)
     │   ├── clock.rs                    # Локальные часы/дата, выровненный по границе минуты/секунды таймер
     │   ├── volume.rs                   # CoreAudio (IAudioEndpointVolumeCallback + IMMNotificationClient, колесо, mute)
     │   ├── network.rs                  # INetworkListManagerEvents + GetIfEntry2 + wlanapi (Ethernet / Wi-Fi / Offline)
-    │   ├── layout_lang.rs              # GetKeyboardLayout для last_foreground_hwnd (с UWP CoreWindow) и Fluent TSF-переключатель раскладки
+    │   ├── layout_lang.rs              # GetKeyboardLayout для last_foreground_hwnd (с UWP CoreWindow), диагностика HKL без фантомной подгрузки и Fluent TSF-переключатель раскладки
     │   ├── items.rs                    # Чистая DIP-раскладка ([ ^ ] [ Pinned_0..N ] [ Громкость ] ... [ Колокольчик ]) и hit-testing правого сегмента
-    │   └── tooltip.rs                  # Тёмная Fluent-подсказка (Direct2D + DirectWrite + DWM Acrylic, NOACTIVATE/TRANSPARENT, защита от кликов/меню)
+    │   └── tooltip.rs                  # Fluent-подсказка (светлая/тёмная тема, Direct2D + DirectWrite + DWM Acrylic, NOACTIVATE/TRANSPARENT, защита от кликов/меню)
     ├── monitor/
     │   ├── mod.rs                      # MonitorSnapshot, HistoryRing (60 сэмплов без аллокаций), SensorAvailability, probe_monitor_diagnostics / probe_sensors_report
     │   ├── cpu_ram.rs                  # User-space загрузка ЦП (GetSystemTimes) и ОЗУ/Commit (GlobalMemoryStatusEx)
@@ -192,15 +192,15 @@ stateDiagram-v2
   4. **Coalescing окклюзии (`active_overlay_affected_by_events`):** пакеты `WinEvent` схлопываются таймером без лишних `EnumWindows`, а обход задержки выполняется только если события затрагивают активный или ожидаемый системный оверлей.
 - **Системные оверлеи `ActiveShellOverlay` (`src/shyness/occlusion.rs`, `src/win32/app_visibility.rs`):**
   - Поддерживаются варианты: `None`, `Start`, `Search`, `QuickSettings`, `NotificationCenter`, `InputSwitcher`, `TaskView` (устаревший `TrayOverflow` удалён после перехода на нативную сетку `TrayIconHost`).
-  - **`Start`:** мгновенная детекция без поллинга через COM `IAppVisibility` / `IAppVisibilityEvents`.
-  - **`Search` (`Win+S`):** обнаружение `SearchHost.exe` / `SearchApp.exe` и автоподъём окна над панелью через `lift_shell_overlay_above_bar`.
+  - **`Start` (`Win`) и `Search` (`Win+S`):** мгновенная детекция «Пуска» без поллинга через COM `IAppVisibility` / `IAppVisibilityEvents`, обнаружение `SearchHost.exe` / `SearchApp.exe` и единая высота позиционирования обоих оверлеев над панелью с учётом реальной видимой рамки `DWMWA_EXTENDED_FRAME_BOUNDS` без изменения размеров окон (`lift_shell_overlay_above_bar`).
   - **`InputSwitcher` (`Win+Space`):** пробуждение панели при открытии `Shell_InputSwitchTopLevelWindow`; `SetWindowPos` к самому оверлею **не применяется** — при перекрытии только правый сегмент временно уступает `HWND_NOTOPMOST`, а корректное позиционирование в `uiAccess` обеспечивается синхронизацией координат скрытого прокси `Shell_TrayWnd` (`sync_proxy_bounds`).
   - **`QuickSettings` (`Win+A`) и `NotificationCenter` (`Win+N`):** поддержка `ShellHost.exe` / `ControlCenterWindow` (Win11 24H2/25H2) и `ShellExperienceHost.exe` (22H2/23H2).
   - **`TaskView` (`Win+Tab`):** сброс окклюзии на всех мониторах с исключением `Alt+Tab` (`Task Switching`); отображение `AuraBar` поверх Task View обеспечивается сборкой `--features uiaccess` (`ZBID_UIACCESS`).
 
-### 4.2. Fluent-меню ПКМ и Jump Lists
+### 4.2. Раздельные темы оформления, Fluent-меню ПКМ и Jump Lists
 
-- **Fluent-меню (`src/taskbar/popup_menu.rs`):** единое тёмное окно `AuraBarPopupMenuWindow` (Direct2D + DirectWrite + DWM Acrylic, `DWMWCP_ROUND`) обслуживает меню ПКМ приложений с Jump Lists, выбор окна из группы, меню пустой области панели и Fluent-меню выбора раскладки клавиатуры. Показ меню и все реэнтерабельные Win32-вызовы выполняются строго вне `RefCell::borrow_mut()`.
+- **Раздельные светлая и тёмная темы (`src/config/mod.rs`, `src/win32/dwm.rs`, `src/app.rs`):** в `[appearance]` задаётся режим `theme_mode` (`"dark"` / `"light"` / `"system"` — «Тёмная» / «Светлая» / «Как в Windows») и две полностью независимые палитры `[appearance.dark]` и `[appearance.light]` (`ThemePaletteConfig`: `background_color`, `accent_color`, `border_color`, `opacity`), сохраняется обратная совместимость со старыми полями (`dark_mode`, `tint_color`, `tint_opacity`). В режиме `system` активная тема Windows читается из `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` (`SystemUsesLightTheme` с fallback на `AppsUseLightTheme`) и мгновенно обновляется по системному сообщению `WM_SETTINGCHANGE("ImmersiveColorSet")` (0% CPU в простое). Вычисленная `ResolvedThemePalette` единообразно применяется к сегментам, `AuraBarPopupMenuWindow`, `AuraBarOverflowPopupWindow`, `AuraBarTooltipWindow`, `AuraBarMonitorFlyout` и `AuraBarSettingsWindow` (включая `DWMWA_USE_IMMERSIVE_DARK_MODE`).
+- **Fluent-меню (`src/taskbar/popup_menu.rs`):** единое адаптивное окно `AuraBarPopupMenuWindow` (Direct2D + DirectWrite + DWM Acrylic, `DWMWCP_ROUND`) обслуживает меню ПКМ приложений с Jump Lists, выбор окна из группы, меню пустой области панели и Fluent-меню выбора раскладки клавиатуры. Показ меню и все реэнтерабельные Win32-вызовы выполняются строго вне `RefCell::borrow_mut()`.
 - **User-space Jump Lists (`src/taskbar/jumplist.rs`):** чтение `.customDestinations-ms` (бинарный парсер с футером `0xBABF_FBAB`) и `.automaticDestinations-ms` (`IApplicationDocumentLists` + fallback `StgOpenStorageEx`), хеширование AppID нативным Shell CRC-64 (`0x92C6_4265_D321_39A4`), цепочка резолва `App Display Name` и спец-резолв `mintty.exe -> git-bash.exe`.
 
 ### 4.3. Нативный системный трей (`TrayIconHost`, `UiaTrayFallback`, закреплённые иконки и `^`)
@@ -209,7 +209,7 @@ stateDiagram-v2
   - Перед созданием собственного прокси находит настоящий `Shell_TrayWnd` процесса `explorer.exe` строго через `find_explorer_shell_tray_wnd()` (фильтр `pid != current_pid`).
   - Создаёт скрытое окно `"Shell_TrayWnd"` (`!WS_VISIBLE`, `HWND_TOPMOST`) и дочернее `"TrayNotifyWnd"`, синхронизируя их экранные координаты с нижней полосой и правым сегментом через `sync_proxy_bounds()`.
   - Открывает UIPI whitelist (`ChangeWindowMessageFilterEx(..., MSGFLT_ALLOW)` для `WM_COPYDATA`, `TaskbarCreated`, `WM_APPCOMMAND`, `WM_COMMAND`, `0x05C1`), чтобы Medium-процессы могли доставлять иконки в `uiAccess`-сборку.
-  - Разбирает `SHELLTRAYDATA` (`dwData == 1`, `dwSignature == 0x34753423`) с 32-битной wire-структурой `NOTIFYICONDATAW32` на x64 (sign-extend 32-битных `HWND`/`HICON`, `cbSize = 956` для V4), немедленно конвертирует `HICON -> 32bppPBGRA` до возврата `LRESULT(1)` и сохраняет ненулевой `callback_message` при `NIM_MODIFY`.
+  - Разбирает `SHELLTRAYDATA` (`dwData == 1`, `dwSignature == 0x34753423`) с 32-битной wire-структурой `NOTIFYICONDATAW32` на x64 (sign-extend 32-битных `HWND`/`HICON`, `cbSize = 956` для V4), поддерживает `NIS_HIDDEN` и идентификацию по `NIF_GUID`, немедленно конвертирует `HICON -> 32bppPBGRA` до возврата `LRESULT(1)`, сохраняет кэш битмапа и ненулевой `callback_message` при `NIM_MODIFY` и автоматически удаляет мёртвые иконки закрытых окон (`prune_dead_icons` / `prune_dead_icons_if_any`).
   - Отвечает на `NIM_GETRECT` (`dwData == 3`, 36-байтный формат Win11 x64: `0` в `[8..12]`, `hWnd` в `[12..16]`, `uID` в `[16..20]`, `guidItem` в `[20..36]`, кодирование отрицательных координат `DISPLAY2` через `i16 as u16`) и фиксирует `last_clicked` до `PostMessageW`.
   - Прозрачно пробрасывает прочие `WM_COPYDATA` (включая `dwData == 0` / `SHAppBarMessage`) и `WM_USER..=0xFFFF` в `explorer_tray_hwnd` под защитой `ForwardDepthGuard`.
   - Выполняет однократную рассылку `TaskbarCreated` (`HWND_BROADCAST` + `EnumWindows` + `HWND_MESSAGE` до 65536) без таймерного спама; при `Drop` / `failsafe` сначала уничтожает прокси, затем рассылает `TaskbarCreated`, возвращая иконки в `explorer.exe`.
@@ -218,16 +218,16 @@ stateDiagram-v2
   - Изолирован и вызывается строго в двух случаях: (1) одноразовый стартовый снимок `supplemental_uia_icons` (`TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN`) для уже запущенных приложений, игнорирующих `TaskbarCreated` (`Opera`, `NVIDIA`); (2) целевой fallback-клик для иконок из `supplemental_uia_icons` или иконок хоста с `callback_message == 0` (`SecurityHealthSystray.exe`).
 - **Закреплённые значки, Fluent-сетка `^` и контекстные меню (`src/tray/pinned.rs`, `src/tray/overflow_popup.rs`, `src/tray/items.rs`, `src/tray/tooltip.rs`):**
   - Закрепление синхронизируется с `HKCU\Control Panel\NotifyIconSettings` событийно через `NotifyIconSettingsWatcher` (`RegNotifyChangeKeyValue` + `WaitForMultipleObjects`, 0% CPU в простое) с ограничением `max_pinned_icons` (по умолчанию `8`, `0..=16`).
-  - Кнопка `^` мгновенно открывает тёмную Fluent-сетку `AuraBarOverflowPopupWindow` (Direct2D + DWM Acrylic + pixel snapping) со всеми незакреплёнными иконками `TrayIconHost` и `supplemental_uia_icons` без дублирования закреплённых.
+  - Кнопка `^` сохраняет активное визуальное состояние на всё время открытия и мгновенно показывает Fluent-окно `AuraBarOverflowPopupWindow` в режимах «Сетка» (`grid`) и «Список» (`list`) с унифицированным ПКМ и удержанием окна (Direct2D + DWM Acrylic + pixel snapping, светлая/тёмная тема) со всеми незакреплёнными иконками `TrayIconHost` и `supplemental_uia_icons` без дублирования закреплённых.
   - Левый и центральный сегменты никогда не опускаются в `HWND_NOTOPMOST` ради меню трея; для правого сегмента на время внешнего меню запускается условный `PinnedMenuMonitor`.
   - Временный `SPI_SETWORKAREA` используется **строго** по allowlist `requires_temporary_work_area_for_tray_menu` (`QHSafeTray.exe` / `360 Total Security`) с автовосстановлением сжавшихся `IsZoomed`-окон (`should_restore_shrunk_maximized_window`).
   - `FluentTooltip` (`AuraBarTooltipWindow`) мгновенно скрывается на `WM_LBUTTONDOWN` / `WM_RBUTTONDOWN` и блокируется (`is_tooltip_blocked`) при открытых меню, сетке `^` или зажатых кнопках мыши.
 
 ### 4.4. Раскладка клавиатуры и Fluent-меню TSF (`src/tray/layout_lang.rs`)
 
-- Индикатор (`РУС`, `ENG`, ...) отслеживает `HKL` последнего не-AuraBar foreground-окна (для UWP `ApplicationFrameWindow` — поток дочернего `CoreWindow`), исключая служебные/всплывающие классы окон.
+- Индикатор (`РУС`, `ENG`, ...) отслеживает `HKL` последнего не-AuraBar foreground-окна (для UWP `ApplicationFrameWindow` — поток дочернего `CoreWindow`), исключая служебные/всплывающие классы окон, без подгрузки фантомных раскладок и с диагностикой изменений `HKL`.
 - При выходе панели из `Hidden` выполняется синхронный `refresh_keyboard_layout` + `paint_now()` **до** `ShowWindow`, исключая показ устаревшей раскладки.
-- По ЛКМ на индикатор `РУС`/`ENG` предварительно фиксируется целевое окно (`capture_layout_target_hwnd_raw`) и открывается тёмное Fluent-меню со списком установленных раскладок; после закрытия меню и возврата фокуса целевому окну выполняется переключение через COM TSF `ITfInputProcessorProfileMgr::ActivateProfile` + `WM_INPUTLANGCHANGEREQUEST`.
+- По ЛКМ на индикатор `РУС`/`ENG` предварительно фиксируется целевое окно (`capture_layout_target_hwnd_raw`) и открывается Fluent-меню со списком установленных раскладок (в текущей теме оформления); после закрытия меню и возврата фокуса целевому окну выполняется переключение через COM TSF `ITfInputProcessorProfileMgr::ActivateProfile` + `WM_INPUTLANGCHANGEREQUEST`.
 
 ### 4.5. Системный мониторинг, `AuraBarMonitorFlyout` и 6 разделов `SettingsUi` (`src/monitor/`, `src/settings_ui/`)
 
@@ -251,4 +251,5 @@ stateDiagram-v2
   - *Этап 4B.1:* тихая release-сборка (`windows_subsystem = "windows"` с `AttachConsole` для CLI-флагов), файловое логирование `%APPDATA%\AuraBar\aurabar.log` с ротацией `2 MiB`, автозапуск через `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AuraBar` (`src/win32/autostart.rs`, CLI `--autostart <status|on|off>`), поддержка `-Autostart` в `scripts/install-uiaccess.ps1` и задел `[start_menu]` в `config.toml`.
   - *Этап 4B.2:* нативное single-instance Fluent-окно настроек `AuraBarSettingsWindow` (`src/settings_ui/{mod,controls,layout}.rs`, Win32 + Direct2D + DirectWrite + `DWMWA_USE_IMMERSIVE_DARK_MODE`) с live-применением (`WM_APP_SETTINGS_APPLIED`, дебаунс записи слайдеров и подавление ложного self-reload), активным пунктом «Настройки AuraBar» в меню ПКМ, переключением автозапуска, двухшаговым сбросом и полной выгрузкой Direct2D/DirectWrite-ресурсов в `WM_NCDESTROY`.
 - **Релиз `0.2.0` (Системный мониторинг — левый сегмент, Fluent-карточка и вкладка «Мониторинг») — завершён:** user-space ядро мониторинга (`src/monitor/`: ЦП, ОЗУ/Commit, `nvml.dll` + `DXGI`, сеть, SHM-мосты °C ЦП для `HWiNFO64` / `MSI Afterburner` / `RTSS`), паузируемый `MonitorSampler` (0% CPU в `Hidden` и полноэкранных играх), левый сегмент (`Inline` / `TwoLine` / `Bars`, `tnum`, anti-jitter), раскрываемая карточка `AuraBarMonitorFlyout` (60-секундные графики, сетка ядер ЦП, топ-5 процессов, быстрые кнопки), 6-й раздел «Мониторинг» в `SettingsUi` с диагностикой датчиков и расширение `--check-env`.
+- **Релиз `0.3.0` (Полировка трея, оверлеев, раскладки и раздельные темы) — завершён:** независимые настраиваемые палитры `[appearance.dark]` и `[appearance.light]` + режим `theme_mode = "system"` («Как в Windows» с живым `WM_SETTINGCHANGE("ImmersiveColorSet")`) во всех окнах и `SettingsUi`, фиксация активного состояния кнопки `^`, `NIS_HIDDEN` / `NIF_GUID` / сохранение кэша иконок / `prune_dead_icons`, унификация ПКМ и удержания в режимах трея `list` и `grid`, устранение фантомной подгрузки раскладки и диагностика `HKL`, единая высота `Start`/`Search` над панелью по `DWMWA_EXTENDED_FRAME_BOUNDS` и встроенная фирменная иконка `AuraBar`.
 - **Этап 4A (Фирменное меню «Пуск») — следующий:** двухколоночное меню «Пуск» (`.lnk` + UWP, поиск, правая колонка, действия питания).

@@ -4,6 +4,17 @@
 
 ---
 
+## [0.3.0] - 2026-12-31
+
+### Полировка трея, системных оверлеев, раскладки и раздельных тем оформления
+
+- **Раздельные светлая и тёмная темы + режим «Как в Windows» (`src/config/mod.rs`, `src/win32/dwm.rs`, `src/settings_ui/`, `src/render/surface.rs`, `src/taskbar/`, `src/tray/`, `src/monitor/flyout.rs`, `src/app.rs`):** добавлены независимые настраиваемые палитры `[appearance.dark]` и `[appearance.light]` (`background_color`, `accent_color`, `border_color`, `opacity`) и режим `[appearance].theme_mode` (`dark` / `light` / `system`) с реактивным переключением по `WM_SETTINGCHANGE("ImmersiveColorSet")` (чтение `SystemUsesLightTheme` / `AppsUseLightTheme` без поллинга), обратной совместимостью со старым `dark_mode` и единой адаптацией сегментов, всплывающих меню, окна трея `^`, тултипов, `AuraBarMonitorFlyout` и окна настроек.
+- **Активное состояние кнопки `^` и унификация режимов трея «Список» / «Сетка» (`src/tray/overflow_popup.rs`, `src/taskbar/mod.rs`, `src/render/surface.rs`):** зафиксировано активное визуальное состояние кнопки `^` на всё время открытия всплывающего окна трея; унифицированы обработка ПКМ и удержание открытого окна в режимах «Список» (`list`) и «Сетка» (`grid`).
+- **Корректный жизненный цикл иконок трея (`src/tray/host.rs`, `src/app.rs`):** добавлены полноценная обработка `NIS_HIDDEN` и идентификации по `NIF_GUID`, сохранение кэшированного битмапа иконки при `NIM_MODIFY` без нового `hIcon`, а также автоматическая очистка мёртвых иконок закрытых окон (`prune_dead_icons` / `prune_dead_icons_if_any`).
+- **Раскладка клавиатуры (`src/tray/layout_lang.rs`):** устранена подгрузка фантомной раскладки клавиатуры и добавлена диагностика изменений `HKL`.
+- **Единая высота меню «Пуск» (`Win`) и «Поиска» (`Win+S`) (`src/shyness/occlusion.rs`, `src/taskbar/mod.rs`, `src/win32/window_util.rs`):** выровнено позиционирование обоих системных оверлеев над панелью с учётом реальной видимой рамки `DWMWA_EXTENDED_FRAME_BOUNDS` без изменения размеров окон.
+- **Фирменная иконка и брендинг (`assets/`, `resources/aurabar.rc`, `build.rs`, `src/settings_ui/`, `installer/aurabar.iss`):** встроена иконка `AuraBar` в исполняемый файл, окно настроек, установщик Inno Setup и `README.md`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Системный мониторинг (левый сегмент, Fluent-карточка деталей и вкладка «Мониторинг»)
