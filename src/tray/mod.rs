@@ -162,7 +162,11 @@ impl TrayService {
         changed
     }
 
-    pub fn build_snapshot(&self, active_overlay: ActiveShellOverlay) -> TrayVisualSnapshot {
+    pub fn build_snapshot(
+        &self,
+        active_overlay: ActiveShellOverlay,
+        overflow_open: bool,
+    ) -> TrayVisualSnapshot {
         TrayVisualSnapshot {
             clock_time: self.clock.time_text.clone(),
             clock_date: self.clock.date_text.clone(),
@@ -178,7 +182,7 @@ impl TrayService {
                 active_overlay,
                 ActiveShellOverlay::NotificationCenter { .. }
             ),
-            active_overflow: false,
+            overflow_open,
         }
     }
 

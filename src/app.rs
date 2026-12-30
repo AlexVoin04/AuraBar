@@ -41,7 +41,8 @@ use crate::taskbar::{
     TIMER_OVERFLOW_DONOR_CLEANUP, TIMER_OVERFLOW_MENU_GUARD, TIMER_OVERFLOW_RMB_STAGE,
     TIMER_OVERFLOW_VERIFY, TIMER_OVERLAY_REPOSITION_VERIFY, TIMER_PINNED_MENU_WATCHDOG,
     TIMER_SYSTEM_OVERLAY_SWITCH, TIMER_TRAY_HOST_REBROADCAST, TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN,
-    TIMER_TRAY_TOOLTIP, TRAY_HOST_REBROADCAST_DELAY_MS, TRAY_HOST_SUPPLEMENTAL_SCAN_DELAY_MS,
+    TIMER_TRAY_POST_MENU_PRUNE, TIMER_TRAY_TOOLTIP, TRAY_HOST_REBROADCAST_DELAY_MS,
+    TRAY_HOST_SUPPLEMENTAL_SCAN_DELAY_MS,
 };
 use crate::tray::host::TrayClickKind;
 use crate::win32::app_visibility::AppVisibilityMonitor;
@@ -307,6 +308,7 @@ impl Drop for AppCoordinator {
             let _ = KillTimer(Some(self.hwnd), TIMER_PINNED_MENU_WATCHDOG);
             let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_HOST_REBROADCAST);
             let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_HOST_SUPPLEMENTAL_SCAN);
+            let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_POST_MENU_PRUNE);
             let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_REAPPLY);
             let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_VERIFY);
             let _ = KillTimer(Some(self.hwnd), TIMER_WORK_AREA_SETTINGS_DEBOUNCE);
@@ -443,9 +445,7 @@ unsafe fn present_popup_outside_borrow(
     let is_language_menu = popup.is_language_menu();
     // RefCell borrow is strictly dropped across the popup's modal loop.
     let chosen = match &popup {
-        PendingPopup::Menu(m) | PendingPopup::LanguageMenu(m) | PendingPopup::OverflowList(m) => {
-            show_fluent_popup_menu(m)
-        }
+        PendingPopup::Menu(m) | PendingPopup::LanguageMenu(m) => show_fluent_popup_menu(m),
         PendingPopup::OverflowGrid(g) => {
             show_overflow_grid_popup(g, |action| {
                 if let Ok(mut state) = cell.try_borrow_mut() {
@@ -1102,8 +1102,13 @@ unsafe extern "system" fn coordinator_wnd_proc(
                     }
                     {
                         let st = &mut *state;
-                        st.taskbar_manager
-                            .on_windows_destroyed(&delta.destroyed_hwnds, st.window_tracker.windows());
+                        let tracked_window_destroyed =
+                            delta.windows_changed && !delta.destroyed_hwnds.is_empty();
+                        st.taskbar_manager.on_windows_destroyed(
+                            &delta.destroyed_hwnds,
+                            tracked_window_destroyed,
+                            st.window_tracker.windows(),
+                        );
                     }
                     if delta.windows_changed {
                         let st = &mut *state;

@@ -47,7 +47,7 @@ use crate::render::RenderContext;
 use crate::taskbar::items::{
     is_center_item_active, CenterItemKind, CenterItemLayout, SystemButtonKind,
 };
-use crate::tray::items::{TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
+use crate::tray::items::{is_tray_item_active, TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
 use crate::tray::network::NetworkKind;
 use crate::tray::overflow_popup::snap_icon_rect_dip;
 use crate::tray::volume::VolumeIconState;
@@ -1044,9 +1044,9 @@ impl SegmentSurface {
             rgba_f(0.0, 0.0, 0.0, 0.12)
         };
         let active_bg = if dark {
-            rgba_f(1.0, 1.0, 1.0, 0.10)
+            rgba_f(1.0, 1.0, 1.0, 0.12)
         } else {
-            rgba_f(0.0, 0.0, 0.0, 0.07)
+            rgba_f(0.0, 0.0, 0.0, 0.09)
         };
         let fallback_bg = if dark {
             rgba_f(1.0, 1.0, 1.0, 0.14)
@@ -1077,14 +1077,7 @@ impl SegmentSurface {
                 let item_h = (b - t).max(1.0);
                 let is_hovered = hovered_idx == Some(idx);
                 let is_pressed = pressed_idx == Some(idx);
-                let is_active = match item.kind {
-                    TrayItemKind::Chevron => snapshot.active_overflow,
-                    TrayItemKind::Volume | TrayItemKind::Network => snapshot.active_quick_settings,
-                    TrayItemKind::Clock | TrayItemKind::Notifications => {
-                        snapshot.active_notifications
-                    }
-                    TrayItemKind::PinnedIcon(_) | TrayItemKind::KeyboardLayout => false,
-                };
+                let is_active = is_tray_item_active(item.kind, snapshot);
 
                 let bg_brush = if is_pressed {
                     brush_press.as_ref()
@@ -1128,7 +1121,7 @@ impl SegmentSurface {
                             draw_chevron_glyph(
                                 &rt,
                                 icon_rect,
-                                snapshot.active_overflow,
+                                snapshot.overflow_open,
                                 fg,
                                 stroke.as_ref(),
                             );

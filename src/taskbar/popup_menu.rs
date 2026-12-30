@@ -38,8 +38,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassExW, SW_SHOW, SetWindowLongPtrW, ShowWindow, TranslateMessage,
     WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN,
-    WM_NCRBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_NCRBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{AppearanceConfig, BackdropMode, ColorRgba};
@@ -103,7 +103,6 @@ pub enum PopupMenuCommand {
     ToggleMute,
     OpenSettingsUri(String),
     SelectKeyboardLayout { hkl_raw: isize, target_hwnd_raw: isize },
-    InvokeOverflowIcon { index: usize, right_click: bool },
     DisableLeftSegment,
     OpenSettings,
     OpenMonitorSettings,
@@ -1089,30 +1088,6 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             if repaint {
                 let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-            LRESULT(0)
-        }
-        WM_RBUTTONUP => {
-            let (cx, cy) = client_coords_from_lparam(lparam);
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupMenuState>;
-            if let Some(cell) = ptr.as_ref() {
-                if let Ok(mut st) = cell.try_borrow_mut() {
-                    let scale = dpi_to_scale(st.dpi);
-                    if let Some(h) = st.hit_test_item(px_to_dip(cx, scale), px_to_dip(cy, scale)) {
-                        if let Some(MenuRow::Item {
-                            command: PopupMenuCommand::InvokeOverflowIcon { index, .. },
-                            enabled: true,
-                            ..
-                        }) = st.rows.get(h)
-                        {
-                            st.chosen = Some(PopupMenuCommand::InvokeOverflowIcon {
-                                index: *index,
-                                right_click: true,
-                            });
-                            st.done = true;
-                        }
-                    }
-                }
             }
             LRESULT(0)
         }

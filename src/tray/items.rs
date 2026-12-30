@@ -27,6 +27,7 @@ pub struct TrayItemLayout {
     pub kind: TrayItemKind,
     /// `[left, top, right, bottom]` in DIP relative to the right segment client origin.
     pub rect_dip: [f32; 4],
+    pub is_active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,7 +82,7 @@ pub struct TrayVisualSnapshot {
     pub pinned_icons: Vec<PinnedTrayVisual>,
     pub active_quick_settings: bool,
     pub active_notifications: bool,
-    pub active_overflow: bool,
+    pub overflow_open: bool,
 }
 
 impl Default for TrayVisualSnapshot {
@@ -95,8 +96,18 @@ impl Default for TrayVisualSnapshot {
             pinned_icons: Vec::new(),
             active_quick_settings: false,
             active_notifications: false,
-            active_overflow: false,
+            overflow_open: false,
         }
+    }
+}
+
+/// Returns whether a right-segment tray item should render in its active/selected state.
+pub fn is_tray_item_active(kind: TrayItemKind, snapshot: &TrayVisualSnapshot) -> bool {
+    match kind {
+        TrayItemKind::Chevron => snapshot.overflow_open,
+        TrayItemKind::Volume | TrayItemKind::Network => snapshot.active_quick_settings,
+        TrayItemKind::Clock | TrayItemKind::Notifications => snapshot.active_notifications,
+        TrayItemKind::PinnedIcon(_) | TrayItemKind::KeyboardLayout => false,
     }
 }
 
@@ -198,6 +209,7 @@ pub fn build_right_items(
         items.push(TrayItemLayout {
             kind,
             rect_dip: [cursor_x, item_top, cursor_x + width_dip, item_bottom],
+            is_active: is_tray_item_active(kind, snapshot),
         });
         cursor_x += width_dip;
     };
@@ -532,5 +544,47 @@ mod tests {
         let sec_right = sec_layout.right.expect("secondary right segment exists");
         assert!(!sec_layout.center.intersects(&sec_right));
         assert!(sec_layout.center.right <= sec_right.left);
+    }
+
+    #[test]
+    fn chevron_is_active_when_overflow_open_and_survives_clock_updates() {
+        let tray_cfg = TrayConfig::default();
+        let taskbar_cfg = TaskbarConfig::default();
+
+        let snap_closed = TrayVisualSnapshot {
+            clock_time: "12:00:01".to_string(),
+            clock_date: "31.12.2026".to_string(),
+            overflow_open: false,
+            ..TrayVisualSnapshot::default()
+        };
+        let plan_closed = build_right_items(&tray_cfg, &taskbar_cfg, true, &snap_closed).unwrap();
+        let chev_closed = plan_closed
+            .items
+            .iter()
+            .find(|i| i.kind == TrayItemKind::Chevron)
+            .unwrap();
+        assert!(!chev_closed.is_active);
+        assert!(!is_tray_item_active(TrayItemKind::Chevron, &snap_closed));
+
+        let snap_open = TrayVisualSnapshot {
+            clock_time: "12:00:02".to_string(),
+            overflow_open: true,
+            ..snap_closed
+        };
+        let plan_open = build_right_items(&tray_cfg, &taskbar_cfg, true, &snap_open).unwrap();
+        let chev_open = plan_open
+            .items
+            .iter()
+            .find(|i| i.kind == TrayItemKind::Chevron)
+            .unwrap();
+        assert!(chev_open.is_active);
+        assert!(is_tray_item_active(TrayItemKind::Chevron, &snap_open));
+
+        // Subsequent clock tick preserves chevron active state.
+        let snap_next_tick = TrayVisualSnapshot {
+            clock_time: "12:00:03".to_string(),
+            ..snap_open
+        };
+        assert!(is_tray_item_active(TrayItemKind::Chevron, &snap_next_tick));
     }
 }

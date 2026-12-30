@@ -36,7 +36,9 @@ use crate::render::surface::SegmentSurface;
 use crate::render::RenderContext;
 use crate::taskbar::items::{hit_test_center_item, CenterItemLayout, SystemButtonKind};
 use crate::taskbar::layout::SegmentKind;
-use crate::tray::items::{hit_test_tray_item, TrayItemKind, TrayItemLayout, TrayVisualSnapshot};
+use crate::tray::items::{
+    hit_test_tray_item, is_tray_item_active, TrayItemKind, TrayItemLayout, TrayVisualSnapshot,
+};
 use crate::win32::dpi::{dpi_to_scale, px_to_dip};
 use crate::win32::dwm::{apply_segment_shape_and_backdrop, SegmentShapeKey};
 use crate::win32::monitor::RectPx;
@@ -755,6 +757,14 @@ impl SegmentWindow {
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     let diff = state.tray_snapshot != snapshot;
                     state.tray_snapshot = snapshot;
+                    let SegmentState {
+                        right_items,
+                        tray_snapshot,
+                        ..
+                    } = &mut *state;
+                    for it in right_items {
+                        it.is_active = is_tray_item_active(it.kind, tray_snapshot);
+                    }
                     diff
                 } else {
                     false
