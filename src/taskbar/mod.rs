@@ -85,12 +85,12 @@ use crate::render::icons::IconCache;
 use crate::render::RenderContext;
 use crate::shyness::occlusion::{
     detect_foreground_fullscreen_monitor, does_overlay_bypass_fullscreen,
-    evaluate_monitors_occlusion_with_hints_and_pending, find_primary_input_switcher_hwnd,
-    find_shell_overlay_window, is_explorer_exe, is_input_switcher_dismiss_class,
-    lift_shell_overlay_above_bar, query_user_notification_state,
+    evaluate_monitors_occlusion_with_hints_and_pending, find_active_start_or_search_window,
+    find_primary_input_switcher_hwnd, find_shell_overlay_window, is_explorer_exe,
+    is_input_switcher_dismiss_class, lift_shell_overlay_above_bar, query_user_notification_state,
     reposition_shell_overlay_window_aligned, set_overflow_donor_probe_active, ActiveShellOverlay,
     FullscreenMonitorInfo, LiftOverlayOutcome, MonitorOcclusionTarget, OcclusionEvaluation,
-    OverlayHorizontalAlign, ShellOverlayKind, ShellOverlayWindowInfo, LIFTED_OVERLAY_GAP_PX,
+    OverlayHorizontalAlign, ShellOverlayKind, ShellOverlayWindowInfo,
 };
 use crate::shyness::trigger::{EdgeTriggerWindow, TriggerUiEvent};
 use crate::shyness::{
@@ -240,6 +240,9 @@ pub const PENDING_OVERLAY_TARGET_TTL_MS: u64 = 1000;
 
 /// Short verification delay catching XAML first-frame repositioning after overlay launch/move.
 pub const OVERLAY_REPOSITION_VERIFY_DELAY_MS: u32 = 50;
+
+/// Follow-up verification delay catching late Start/Search opening-animation adjustments.
+pub const OVERLAY_REPOSITION_FOLLOWUP_DELAY_MS: u32 = 120;
 
 const KEYBOARD_LAYOUT_POLL_MS: u32 = 300;
 const LAYOUT_SWITCH_VERIFY_MS: u32 = 80;
@@ -502,12 +505,36 @@ pub struct SegmentZOrderPolicy {
     pub right_topmost: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FlyoutLiftVerifyState {
+    kind: ShellOverlayKind,
+    hwnd_raw: isize,
+    opened_at: Instant,
+    followup_remaining: bool,
+    last_moved: bool,
+    last_win_rect: Option<RectPx>,
+}
+
+/// Pure two-stage verification guard deciding whether to arm the 120ms follow-up
+/// `TIMER_OVERLAY_REPOSITION_VERIFY` check after the initial 50ms check for `Start`/`Search`.
+pub fn should_arm_flyout_followup_verify(
+    still_active_start_or_search: bool,
+    followup_remaining: bool,
+    moved_on_verify: bool,
+    rect_changed_or_missing: bool,
+    within_animation_window: bool,
+) -> bool {
+    still_active_start_or_search
+        && followup_remaining
+        && (moved_on_verify || rect_changed_or_missing || within_animation_window)
+}
+
 /// Policy action deciding how AuraBar reacts to vertical overlap of an active shell overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayOverlapAction {
     /// Leave both the overlay window and taskbar Z-order untouched.
     None,
-    /// Vertically lift the overlay window above AuraBar via `SetWindowPos` (`Search` only).
+    /// Vertically align the overlay window above AuraBar via `SetWindowPos` (`Start` and `Search`).
     LiftWindowViaSetWindowPos,
     /// Never move the overlay window; temporarily yield ONLY the monitor's right segment to
     /// `HWND_NOTOPMOST` while the overlay overlaps `bar_top_px` (`InputSwitcher`).
@@ -515,7 +542,8 @@ pub enum OverlayOverlapAction {
 }
 
 /// Pure overlap policy for active shell overlays:
-/// - `Search` (`Win+S`): lifts via `SetWindowPos` (`lift_shell_overlay_above_bar`).
+/// - `Start` (`Win`) and `Search` (`Win+S`): align via `SetWindowPos`
+///   (`lift_shell_overlay_above_bar`) so both share the exact same visible gap above AuraBar.
 /// - `InputSwitcher` (`Win+Space`): NEVER moves `Shell_InputSwitchTopLevelWindow` via
 ///   `SetWindowPos`; yields ONLY the right segment (`HWND_NOTOPMOST`) when `rect.bottom > bar_top_px`.
 /// - All other overlays: no vertical lift or right-segment yielding.
@@ -525,7 +553,9 @@ pub fn decide_overlay_overlap_action(
     bar_top_px: i32,
 ) -> OverlayOverlapAction {
     match overlay {
-        ActiveShellOverlay::Search { .. } => OverlayOverlapAction::LiftWindowViaSetWindowPos,
+        ActiveShellOverlay::Start { .. } | ActiveShellOverlay::Search { .. } => {
+            OverlayOverlapAction::LiftWindowViaSetWindowPos
+        }
         ActiveShellOverlay::InputSwitcher { .. } => {
             if overlay_rect
                 .is_some_and(|r| r.width() > 0 && r.height() > 0 && r.bottom > bar_top_px)
@@ -1646,7 +1676,7 @@ pub struct TaskbarManager {
     rmb_started_at: Option<Instant>,
     overflow_context_menu_active: bool,
     input_switcher_lowering_hmonitor: Option<isize>,
-    search_lift_verify_hwnd: isize,
+    flyout_lift_verify: Option<FlyoutLiftVerifyState>,
     supplemental_scan_postpones: u8,
     fallback_overflow_hmonitor: Option<isize>,
     last_overflow_closed: Option<(isize, Instant)>,
@@ -1709,7 +1739,7 @@ impl TaskbarManager {
             rmb_started_at: None,
             overflow_context_menu_active: false,
             input_switcher_lowering_hmonitor: None,
-            search_lift_verify_hwnd: 0,
+            flyout_lift_verify: None,
             supplemental_scan_postpones: 0,
             fallback_overflow_hmonitor: None,
             last_overflow_closed: None,
@@ -2814,17 +2844,21 @@ impl TaskbarManager {
         }
     }
 
-    fn arm_overlay_verify_timer(&self) {
+    fn arm_overlay_verify_timer_ms(&self, delay_ms: u32) {
         if !self.coordinator_hwnd.is_invalid() {
             unsafe {
                 let _ = SetTimer(
                     Some(self.coordinator_hwnd),
                     TIMER_OVERLAY_REPOSITION_VERIFY,
-                    OVERLAY_REPOSITION_VERIFY_DELAY_MS,
+                    delay_ms.max(1),
                     None,
                 );
             }
         }
+    }
+
+    fn arm_overlay_verify_timer(&self) {
+        self.arm_overlay_verify_timer_ms(OVERLAY_REPOSITION_VERIFY_DELAY_MS);
     }
 
     fn kill_overlay_verify_timer(&self) {
@@ -2837,7 +2871,9 @@ impl TaskbarManager {
 
     fn clear_pending_overlay_target(&mut self) {
         self.pending_overlay_target = None;
-        self.kill_overlay_verify_timer();
+        if self.flyout_lift_verify.is_none() {
+            self.kill_overlay_verify_timer();
+        }
     }
 
     fn arm_overflow_verify_timer(&self, delay_ms: u32) {
@@ -3065,15 +3101,32 @@ impl TaskbarManager {
             return;
         }
 
-        let overlay_hwnd_raw = eval
-            .overlay_info
-            .as_ref()
-            .filter(|i| i.overlay.kind() == Some(pending.kind))
-            .map(|i| i.hwnd_raw)
-            .or_else(|| {
-                find_shell_overlay_window(pending.kind, self.launcher_visible)
-                    .map(|i| i.hwnd_raw)
-            });
+        let overlay_hwnd_raw = if matches!(
+            pending.kind,
+            ShellOverlayKind::Start | ShellOverlayKind::Search
+        ) {
+            find_active_start_or_search_window(pending.kind)
+                .map(|i| i.hwnd_raw)
+                .or_else(|| {
+                    eval.overlay_info
+                        .as_ref()
+                        .filter(|i| i.overlay.kind() == Some(pending.kind))
+                        .map(|i| i.hwnd_raw)
+                })
+                .or_else(|| {
+                    find_shell_overlay_window(pending.kind, self.launcher_visible)
+                        .map(|i| i.hwnd_raw)
+                })
+        } else {
+            eval.overlay_info
+                .as_ref()
+                .filter(|i| i.overlay.kind() == Some(pending.kind))
+                .map(|i| i.hwnd_raw)
+                .or_else(|| {
+                    find_shell_overlay_window(pending.kind, self.launcher_visible)
+                        .map(|i| i.hwnd_raw)
+                })
+        };
 
         if let Some(hwnd_raw) = overlay_hwnd_raw.filter(|&h| h != 0) {
             pending.seen_open = true;
@@ -3094,6 +3147,7 @@ impl TaskbarManager {
                         _ => OverlayHorizontalAlign::Center,
                     };
                     if let Some(new_rect) = reposition_shell_overlay_window_aligned(
+                        pending.kind,
                         hwnd,
                         pending.target_hmonitor_raw,
                         dst_bounds,
@@ -3218,6 +3272,7 @@ impl TaskbarManager {
 
     pub fn kill_all_timers(&mut self) {
         self.cancel_pending_overlay_switch();
+        self.flyout_lift_verify = None;
         self.clear_pending_overlay_target();
         self.cancel_tooltip();
         if !self.coordinator_hwnd.is_invalid() {
@@ -3249,7 +3304,7 @@ impl TaskbarManager {
         self.rmb_started_at = None;
         self.overflow_context_menu_active = false;
         self.input_switcher_lowering_hmonitor = None;
-        self.search_lift_verify_hwnd = 0;
+        self.flyout_lift_verify = None;
         self.supplemental_scan_postpones = 0;
         self.last_overflow_closed = None;
         self.overflow_was_open_on_press = false;
@@ -4924,10 +4979,10 @@ impl TaskbarManager {
         }
     }
 
-    fn apply_search_and_input_switcher_lift(
+    fn apply_shell_overlay_alignment(
         &mut self,
         eval: &OcclusionEvaluation,
-        entered_search: bool,
+        entered_flyout: bool,
         entered_input_switcher: bool,
     ) {
         let release_input_switcher_lowering = |mgr: &mut Self, keep_hmon: Option<isize>| {
@@ -4953,22 +5008,68 @@ impl TaskbarManager {
         };
 
         match eval.active_overlay {
-            ActiveShellOverlay::Search { hmonitor_raw } => {
+            ActiveShellOverlay::Start { hmonitor_raw }
+            | ActiveShellOverlay::Search { hmonitor_raw } => {
                 release_input_switcher_lowering(self, None);
-                let search_hwnd = eval
-                    .overlay_info
-                    .as_ref()
+                let kind = match eval.active_overlay {
+                    ActiveShellOverlay::Start { .. } => ShellOverlayKind::Start,
+                    _ => ShellOverlayKind::Search,
+                };
+                let flyout_hwnd = find_active_start_or_search_window(kind)
                     .filter(|info| info.hwnd_raw != 0)
                     .map(|info| HWND(info.hwnd_raw as *mut core::ffi::c_void))
                     .or_else(|| {
-                        find_shell_overlay_window(ShellOverlayKind::Search, self.launcher_visible)
+                        eval.overlay_info
+                            .as_ref()
+                            .filter(|info| {
+                                info.hwnd_raw != 0
+                                    && info.overlay.kind() == Some(kind)
+                                    && is_window_visible_uncloaked(HWND(
+                                        info.hwnd_raw as *mut core::ffi::c_void,
+                                    ))
+                            })
+                            .map(|info| HWND(info.hwnd_raw as *mut core::ffi::c_void))
+                    })
+                    .or_else(|| {
+                        find_shell_overlay_window(kind, self.launcher_visible)
                             .filter(|info| info.hwnd_raw != 0)
                             .map(|info| HWND(info.hwnd_raw as *mut core::ffi::c_void))
                     });
-                let Some(hwnd) = search_hwnd else {
-                    self.search_lift_verify_hwnd = 0;
+                let Some(hwnd) = flyout_hwnd else {
+                    if entered_flyout || self.flyout_lift_verify.is_none_or(|s| s.kind != kind) {
+                        info!(
+                            ?kind,
+                            hwnd = "0x0",
+                            process = "",
+                            class = "",
+                            monitor_bounds = ?Option::<RectPx>::None,
+                            bar_top_px = ?Option::<i32>::None,
+                            before_win = ?Option::<RectPx>::None,
+                            before_ext = ?Option::<RectPx>::None,
+                            decision = "skipped:no_hwnd",
+                            target_x = 0,
+                            target_y = 0,
+                            after_win = ?Option::<RectPx>::None,
+                            swp_ok = false,
+                            "Shell flyout alignment"
+                        );
+                        self.flyout_lift_verify = Some(FlyoutLiftVerifyState {
+                            kind,
+                            hwnd_raw: 0,
+                            opened_at: Instant::now(),
+                            followup_remaining: true,
+                            last_moved: false,
+                            last_win_rect: None,
+                        });
+                        self.arm_overlay_verify_timer();
+                    }
                     return;
                 };
+                let hwnd_raw = hwnd.0 as isize;
+                let log_if_unchanged = entered_flyout
+                    || self
+                        .flyout_lift_verify
+                        .is_none_or(|s| s.kind != kind || s.hwnd_raw != hwnd_raw);
                 let target_hmon = {
                     let h = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
                     if !h.is_invalid() {
@@ -4977,6 +5078,7 @@ impl TaskbarManager {
                         hmonitor_raw
                     }
                 };
+                let mut moved_now = false;
                 if let Some(tb) = self
                     .monitors
                     .iter()
@@ -4991,25 +5093,29 @@ impl TaskbarManager {
                         OverlayOverlapAction::LiftWindowViaSetWindowPos
                     ) {
                         let outcome = lift_shell_overlay_above_bar(
+                            kind,
                             hwnd,
                             tb.monitor.bounds,
                             tb.base_layout.center.top,
-                            LIFTED_OVERLAY_GAP_PX,
+                            log_if_unchanged,
                         );
-                        if !matches!(outcome, LiftOverlayOutcome::AlreadyClear) {
-                            debug!(
-                                hwnd = format_args!("0x{:X}", hwnd.0 as isize),
-                                target_hmon,
-                                ?outcome,
-                                "Applied Search overlay vertical lift above AuraBar"
-                            );
-                        }
+                        moved_now = matches!(outcome, LiftOverlayOutcome::Moved { .. });
                     }
                 }
-                let hwnd_raw = hwnd.0 as isize;
-                if entered_search || self.search_lift_verify_hwnd != hwnd_raw {
-                    self.search_lift_verify_hwnd = hwnd_raw;
+                let after_win_rect = read_window_rect_px(hwnd);
+                if log_if_unchanged {
+                    self.flyout_lift_verify = Some(FlyoutLiftVerifyState {
+                        kind,
+                        hwnd_raw,
+                        opened_at: Instant::now(),
+                        followup_remaining: true,
+                        last_moved: moved_now,
+                        last_win_rect: after_win_rect,
+                    });
                     self.arm_overlay_verify_timer();
+                } else if let Some(state) = self.flyout_lift_verify.as_mut() {
+                    state.last_moved = moved_now;
+                    state.last_win_rect = after_win_rect;
                 }
             }
             ActiveShellOverlay::InputSwitcher { hmonitor_raw } => {
@@ -5018,7 +5124,7 @@ impl TaskbarManager {
                 // using our hidden proxy Shell_TrayWnd / TrayNotifyWnd bounds; if it still extends
                 // below bar_top_px on a specific Windows 11 build, safely yield ONLY the right
                 // segment to HWND_NOTOPMOST while InputSwitcher is open.
-                self.search_lift_verify_hwnd = 0;
+                self.flyout_lift_verify = None;
                 let switcher_hwnd = eval
                     .overlay_info
                     .as_ref()
@@ -5101,7 +5207,10 @@ impl TaskbarManager {
                 }
             }
             _ => {
-                self.search_lift_verify_hwnd = 0;
+                self.flyout_lift_verify = None;
+                if self.pending_overlay_target.is_none() {
+                    self.kill_overlay_verify_timer();
+                }
                 release_input_switcher_lowering(self, None);
             }
         }
@@ -5126,7 +5235,7 @@ impl TaskbarManager {
         is_active_overlay_affected_by_events(
             self.active_overlay,
             active_hwnd,
-            self.search_lift_verify_hwnd,
+            self.flyout_lift_verify.map_or(0, |s| s.hwnd_raw),
             has_pending,
             events,
             foreground_changed,
@@ -5165,8 +5274,17 @@ impl TaskbarManager {
             prepare_all_overflow_donors_invisibly(self.rmb_fsm.is_preparing_overflow_donor());
         }
 
-        let entered_search = matches!(eval.active_overlay, ActiveShellOverlay::Search { .. })
-            && !matches!(self.active_overlay, ActiveShellOverlay::Search { .. });
+        let prev_flyout_kind = match self.active_overlay {
+            ActiveShellOverlay::Start { .. } => Some(ShellOverlayKind::Start),
+            ActiveShellOverlay::Search { .. } => Some(ShellOverlayKind::Search),
+            _ => None,
+        };
+        let next_flyout_kind = match eval.active_overlay {
+            ActiveShellOverlay::Start { .. } => Some(ShellOverlayKind::Start),
+            ActiveShellOverlay::Search { .. } => Some(ShellOverlayKind::Search),
+            _ => None,
+        };
+        let entered_flyout = next_flyout_kind.is_some() && next_flyout_kind != prev_flyout_kind;
         let entered_input_switcher = matches!(
             eval.active_overlay,
             ActiveShellOverlay::InputSwitcher { .. }
@@ -5243,9 +5361,10 @@ impl TaskbarManager {
             self.active_overlay_info = eval.overlay_info.clone();
         }
 
-        // Lift Search (Win+S) above AuraBar and apply safe right-segment Z-order yielding for
-        // InputSwitcher (Win+Space) before per-monitor topmost healing runs.
-        self.apply_search_and_input_switcher_lift(&eval, entered_search, entered_input_switcher);
+        // Align Start (Win) and Search (Win+S) to the same visible gap above AuraBar and apply
+        // safe right-segment Z-order yielding for InputSwitcher (Win+Space) before per-monitor
+        // topmost healing runs.
+        self.apply_shell_overlay_alignment(&eval, entered_flyout, entered_input_switcher);
 
         let coord = self.coordinator_hwnd;
         let trigger_height_px = self.config.shyness.trigger_height_px;
@@ -5936,6 +6055,7 @@ impl TaskbarManager {
         }
         if timer_id == TIMER_OVERLAY_REPOSITION_VERIFY {
             self.kill_overlay_verify_timer();
+            let prev_verify = self.flyout_lift_verify;
             self.evaluate_occlusions();
             if let Some(pending) = self.pending_overlay_target {
                 let confirmed = self.active_overlay.kind() == Some(pending.kind)
@@ -5954,6 +6074,28 @@ impl TaskbarManager {
                         "Cleared pending_overlay_target after verify timer"
                     );
                     self.pending_overlay_target = None;
+                }
+            }
+            let still_active_start_or_search = matches!(
+                self.active_overlay,
+                ActiveShellOverlay::Start { .. } | ActiveShellOverlay::Search { .. }
+            );
+            if let Some(mut state) = self.flyout_lift_verify {
+                let rect_changed_or_missing = state.hwnd_raw == 0
+                    || prev_verify.is_none_or(|p| {
+                        p.hwnd_raw != state.hwnd_raw || p.last_win_rect != state.last_win_rect
+                    });
+                let within_animation_window = state.opened_at.elapsed() < Duration::from_millis(200);
+                if should_arm_flyout_followup_verify(
+                    still_active_start_or_search,
+                    state.followup_remaining,
+                    state.last_moved,
+                    rect_changed_or_missing,
+                    within_animation_window,
+                ) {
+                    state.followup_remaining = false;
+                    self.flyout_lift_verify = Some(state);
+                    self.arm_overlay_verify_timer_ms(OVERLAY_REPOSITION_FOLLOWUP_DELAY_MS);
                 }
             }
             return (true, None);
@@ -6503,6 +6645,7 @@ impl TaskbarManager {
                             };
                             let target_hwnd_raw =
                                 capture_layout_target_hwnd_raw(self.last_fg_hwnd_raw);
+                            self.tray.observe_keyboard_layout_anomalies();
                             let current_state = query_keyboard_layout(target_hwnd_raw);
                             if current_state != self.tray.layout_lang {
                                 self.tray.layout_lang = current_state.clone();
@@ -6712,6 +6855,7 @@ impl TaskbarManager {
                         self.push_tray_snapshot();
                     } else if tray_kind == Some(TrayItemKind::KeyboardLayout) {
                         if let Some(before_hkl) = request_layout_switch(self.last_fg_hwnd_raw) {
+                            self.tray.observe_keyboard_layout_anomalies();
                             self.arm_layout_switch_verify(LayoutVerifyMode::CyclicFallback {
                                 before_hkl,
                             });
@@ -7238,23 +7382,28 @@ impl TaskbarManager {
                 } else {
                     None
                 };
-                let _switched = switch_to_keyboard_layout(target_hwnd, hkl_raw);
-                if target_hwnd_raw != 0 {
-                    self.last_fg_hwnd_raw = target_hwnd_raw;
-                }
-                let optimistic = keyboard_layout_state_from_hkl(hkl_raw);
-                if self.tray.layout_lang != optimistic {
-                    self.tray.layout_lang = optimistic;
-                    self.push_tray_snapshot_and_relayout_if_needed(windows);
-                    for tb in &self.monitors {
-                        if tb.is_right_segment_visible() {
-                            if let Some(right) = &tb.right {
-                                right.paint_now();
+                let switched = switch_to_keyboard_layout(target_hwnd, hkl_raw);
+                self.tray.observe_keyboard_layout_anomalies();
+                if switched {
+                    if target_hwnd_raw != 0 {
+                        self.last_fg_hwnd_raw = target_hwnd_raw;
+                    }
+                    let optimistic = keyboard_layout_state_from_hkl(hkl_raw);
+                    if self.tray.layout_lang != optimistic {
+                        self.tray.layout_lang = optimistic;
+                        self.push_tray_snapshot_and_relayout_if_needed(windows);
+                        for tb in &self.monitors {
+                            if tb.is_right_segment_visible() {
+                                if let Some(right) = &tb.right {
+                                    right.paint_now();
+                                }
                             }
                         }
                     }
+                    self.arm_layout_switch_verify(LayoutVerifyMode::ResyncOnly { target_hwnd_raw });
+                } else if self.tray.refresh_keyboard_layout(self.last_fg_hwnd_raw) {
+                    self.push_tray_snapshot_and_relayout_if_needed(windows);
                 }
-                self.arm_layout_switch_verify(LayoutVerifyMode::ResyncOnly { target_hwnd_raw });
                 MenuCommandOutcome::None
             }
             PopupMenuCommand::OpenSettings => MenuCommandOutcome::OpenSettings(None),
@@ -7801,9 +7950,14 @@ mod tests {
     fn input_switcher_never_lifts_via_set_window_pos_and_yields_right_segment_on_overlap() {
         let bar_top_px = 1026;
         let sw = ActiveShellOverlay::InputSwitcher { hmonitor_raw: 1 };
+        let start = ActiveShellOverlay::Start { hmonitor_raw: 1 };
         let search = ActiveShellOverlay::Search { hmonitor_raw: 1 };
 
-        // Search continues to use SetWindowPos lifting.
+        // Start and Search both use unified SetWindowPos vertical alignment.
+        assert_eq!(
+            decide_overlay_overlap_action(start, Some(RectPx::new(640, 320, 1280, 1060)), bar_top_px),
+            OverlayOverlapAction::LiftWindowViaSetWindowPos
+        );
         assert_eq!(
             decide_overlay_overlap_action(search, Some(RectPx::new(640, 340, 1280, 1072)), bar_top_px),
             OverlayOverlapAction::LiftWindowViaSetWindowPos
@@ -7845,6 +7999,16 @@ mod tests {
             decide_overlay_overlap_action(sw, None, bar_top_px),
             OverlayOverlapAction::None
         );
+    }
+
+    #[test]
+    fn flyout_followup_verify_arms_once_for_active_start_or_search() {
+        assert!(should_arm_flyout_followup_verify(true, true, true, false, false));
+        assert!(should_arm_flyout_followup_verify(true, true, false, true, false));
+        assert!(should_arm_flyout_followup_verify(true, true, false, false, true));
+        assert!(!should_arm_flyout_followup_verify(true, true, false, false, false));
+        assert!(!should_arm_flyout_followup_verify(true, false, true, true, true));
+        assert!(!should_arm_flyout_followup_verify(false, true, true, true, true));
     }
 
     #[test]

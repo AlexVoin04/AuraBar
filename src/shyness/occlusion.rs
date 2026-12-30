@@ -2,7 +2,7 @@ use std::mem::size_of;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -19,15 +19,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, FindWindowExW, GetAncestor, GetDesktopWindow,
     GetForegroundWindow, GetLayeredWindowAttributes, GetShellWindow, GetWindowLongPtrW,
     GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, GA_ROOTOWNER, GWL_EXSTYLE,
-    GWL_STYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
+    GWL_STYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 
 use crate::win32::monitor::RectPx;
 use crate::win32::window_util::{
-    extended_frame_bounds, is_window_cloaked, process_image_path, window_class_name,
-    window_process_id, window_title,
+    dwm_extended_frame_bounds, extended_frame_bounds, is_window_cloaked, process_image_path,
+    window_class_name, window_process_id, window_title,
 };
 
 const EDGE_TOL_PX: i32 = 4;
@@ -39,9 +39,15 @@ pub const SHELL_OVERLAY_MIN_SIZE_PX: i32 = 100;
 /// Vertical breathing gap (px) placed between a relocated shell overlay and the top of AuraBar.
 pub const OVERLAY_ABOVE_BAR_GAP_PX: i32 = 8;
 
-/// Vertical breathing gap (px) placed when lifting `Search` (`Win+S`) or `InputSwitcher`
-/// (`Win+Space`) above AuraBar's top edge.
-pub const LIFTED_OVERLAY_GAP_PX: i32 = 12;
+/// Tolerance (px) within which `Start`/`Search` `CoreWindow` is considered already aligned
+/// to `bar_top_px` so redundant `SetWindowPos` / XAML repaints are avoided.
+pub const SHELL_FLYOUT_ALIGN_TOLERANCE_PX: i32 = 1;
+
+/// Mandatory `SetWindowPos` flags for all `Start` and `Search` positioning operations:
+/// ALWAYS includes `SWP_NOSIZE` so UWP `CoreWindow` dimensions are never mutated.
+pub const fn shell_flyout_swp_flags() -> SET_WINDOW_POS_FLAGS {
+    SET_WINDOW_POS_FLAGS(SWP_NOSIZE.0 | SWP_NOZORDER.0 | SWP_NOACTIVATE.0)
+}
 
 /// Process-wide guard indicating AuraBar is internally waking `TopLevelWindowForOverflowXamlIsland`
 /// (`0x3027E`) to collect icons or dispatch RMB Phases 1–3. While active, `occlusion.rs` and
@@ -465,6 +471,51 @@ fn overlay_from_kind(kind: ShellOverlayKind, hmonitor_raw: isize) -> ActiveShell
 }
 
 /// Pure function computing target coordinates when relocating a shell overlay window
+/// from `src_monitor_bounds` onto `dst_monitor_bounds` above AuraBar's top edge (`dst_bar_top_px`),
+/// strictly preserving the overlay's original width and height (so `SWP_NOSIZE` is always safe).
+pub fn reposition_overlay_rect_aligned_with_gap(
+    overlay_rect: RectPx,
+    src_monitor_bounds: RectPx,
+    dst_monitor_bounds: RectPx,
+    dst_bar_top_px: i32,
+    align: OverlayHorizontalAlign,
+    bottom_gap_px: i32,
+) -> RectPx {
+    let dst_w = dst_monitor_bounds.width().max(1);
+    let dst_h = dst_monitor_bounds.height().max(1);
+    let orig_w = overlay_rect.width().max(1);
+    let orig_h = overlay_rect.height().max(1);
+
+    let new_left = if orig_w <= dst_w {
+        let max_left = dst_monitor_bounds.right - orig_w;
+        match align {
+            OverlayHorizontalAlign::Center => dst_monitor_bounds.left + (dst_w - orig_w) / 2,
+            OverlayHorizontalAlign::RightEdge => dst_monitor_bounds.right - orig_w - 12,
+            OverlayHorizontalAlign::AnchorX(cx) => cx - orig_w / 2,
+        }
+        .clamp(dst_monitor_bounds.left, max_left.max(dst_monitor_bounds.left))
+    } else {
+        dst_monitor_bounds.left
+    };
+
+    let (desired_bottom, bar_strip_h) =
+        if dst_bar_top_px > dst_monitor_bounds.top && dst_bar_top_px <= dst_monitor_bounds.bottom {
+            (
+                dst_bar_top_px.saturating_sub(bottom_gap_px),
+                (dst_monitor_bounds.bottom - dst_bar_top_px).max(0),
+            )
+        } else {
+            let src_bottom_gap = (src_monitor_bounds.bottom - overlay_rect.bottom).clamp(0, dst_h);
+            (dst_monitor_bounds.bottom - src_bottom_gap, 0)
+        };
+    let min_top = dst_monitor_bounds.top.saturating_sub(bar_strip_h);
+    let max_top = (dst_monitor_bounds.bottom - orig_h).max(min_top);
+    let new_top = (desired_bottom - orig_h).clamp(min_top, max_top);
+
+    RectPx::new(new_left, new_top, new_left + orig_w, new_top + orig_h)
+}
+
+/// Pure function computing target coordinates when relocating a shell overlay window
 /// from `src_monitor_bounds` onto `dst_monitor_bounds` above AuraBar's top edge (`dst_bar_top_px`).
 pub fn reposition_overlay_rect_aligned(
     overlay_rect: RectPx,
@@ -473,38 +524,21 @@ pub fn reposition_overlay_rect_aligned(
     dst_bar_top_px: i32,
     align: OverlayHorizontalAlign,
 ) -> RectPx {
-    let dst_w = dst_monitor_bounds.width().max(1);
-    let dst_h = dst_monitor_bounds.height().max(1);
-    let orig_w = overlay_rect.width().max(1);
-    let orig_h = overlay_rect.height().max(1);
-    let eff_w = orig_w.min(dst_w);
-    let eff_h = orig_h.min(dst_h);
-
-    let max_left = dst_monitor_bounds.right - eff_w;
-    let new_left = match align {
-        OverlayHorizontalAlign::Center => dst_monitor_bounds.left + (dst_w - eff_w) / 2,
-        OverlayHorizontalAlign::RightEdge => dst_monitor_bounds.right - eff_w - 12,
-        OverlayHorizontalAlign::AnchorX(cx) => cx - eff_w / 2,
-    }
-    .clamp(dst_monitor_bounds.left, max_left.max(dst_monitor_bounds.left));
-
-    let desired_bottom =
-        if dst_bar_top_px > dst_monitor_bounds.top && dst_bar_top_px <= dst_monitor_bounds.bottom {
-            dst_bar_top_px - OVERLAY_ABOVE_BAR_GAP_PX
-        } else {
-            let src_bottom_gap = (src_monitor_bounds.bottom - overlay_rect.bottom).clamp(0, dst_h);
-            dst_monitor_bounds.bottom - src_bottom_gap
-        };
-    let new_top =
-        (desired_bottom - eff_h).clamp(dst_monitor_bounds.top, dst_monitor_bounds.bottom - eff_h);
-
-    RectPx::new(new_left, new_top, new_left + eff_w, new_top + eff_h)
+    reposition_overlay_rect_aligned_with_gap(
+        overlay_rect,
+        src_monitor_bounds,
+        dst_monitor_bounds,
+        dst_bar_top_px,
+        align,
+        OVERLAY_ABOVE_BAR_GAP_PX,
+    )
 }
 
 /// Pure function computing target coordinates when relocating a Start or Search overlay window
-/// from `src_monitor_bounds` onto `dst_monitor_bounds` above AuraBar's top edge (`dst_bar_top_px`).
+/// from `src_monitor_bounds` onto `dst_monitor_bounds` flush to AuraBar's top edge
+/// (`dst_bar_top_px`, without duplicating the XAML 12-DIP internal margin).
 ///
-/// Preserves overlay width/height (clamped to `dst_monitor_bounds`), centers horizontally on
+/// Strictly preserves original overlay width and height (`SWP_NOSIZE`), centers horizontally on
 /// `dst_monitor_bounds`, and handles negative monitor coordinates and mixed resolutions.
 pub fn reposition_overlay_rect(
     overlay_rect: RectPx,
@@ -512,12 +546,13 @@ pub fn reposition_overlay_rect(
     dst_monitor_bounds: RectPx,
     dst_bar_top_px: i32,
 ) -> RectPx {
-    reposition_overlay_rect_aligned(
+    reposition_overlay_rect_aligned_with_gap(
         overlay_rect,
         src_monitor_bounds,
         dst_monitor_bounds,
         dst_bar_top_px,
         OverlayHorizontalAlign::Center,
+        0,
     )
 }
 
@@ -1433,11 +1468,146 @@ pub fn probe_foreground_shell_overlay_with_hint(
     None
 }
 
+/// Finds the best active, visible, uncloaked `Start` (`StartMenuExperienceHost.exe` / classic Start)
+/// or `Search` (`SearchHost.exe` / `SearchApp.exe`) top-level window, prioritizing
+/// `Windows.UI.Core.CoreWindow`, non-fullscreen bounds, foreground match, and largest area.
+pub fn find_active_start_or_search_window(
+    kind: ShellOverlayKind,
+) -> Option<ShellOverlayWindowInfo> {
+    if !matches!(kind, ShellOverlayKind::Start | ShellOverlayKind::Search) {
+        return None;
+    }
+
+    let fg = unsafe { GetForegroundWindow() };
+    let fg_root = if !fg.is_invalid() {
+        unsafe { GetAncestor(fg, GA_ROOTOWNER) }
+    } else {
+        HWND::default()
+    };
+
+    let mut best: Option<(i32, i64, ShellOverlayWindowInfo)> = None;
+    let mut consider = |hwnd: HWND| {
+        if hwnd.is_invalid()
+            || !unsafe { IsWindowVisible(hwnd).as_bool() }
+            || unsafe { IsIconic(hwnd).as_bool() }
+            || is_window_cloaked(hwnd)
+        {
+            return;
+        }
+        let pid = window_process_id(hwnd);
+        if pid == 0 {
+            return;
+        }
+        let exe_path = process_image_path(pid);
+        let class_name = window_class_name(hwnd);
+        let matches_kind = match kind {
+            ShellOverlayKind::Start => {
+                is_start_overlay_exe(exe_path.as_deref()) || is_classic_start_class(&class_name)
+            }
+            ShellOverlayKind::Search => is_search_overlay_exe(exe_path.as_deref()),
+            _ => false,
+        };
+        if !matches_kind {
+            return;
+        }
+
+        let mut raw = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut raw).is_err() } {
+            return;
+        }
+        let win_rect = RectPx::from(raw);
+        if win_rect.width() <= 16 || win_rect.height() <= 16 {
+            return;
+        }
+
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let hmon_raw = hmon.0 as isize;
+        let mon_bounds = unsafe { monitor_bounds_and_work(hmon) }
+            .map(|(b, _)| b)
+            .unwrap_or_else(|| RectPx::new(0, 0, 0, 0));
+
+        let mut score = 0i32;
+        if class_name == "Windows.UI.Core.CoreWindow" {
+            score += 1000;
+        }
+        if is_safe_overlay_rect_to_lift(win_rect, mon_bounds) {
+            score += 500;
+        }
+        if hwnd == fg || (!fg_root.is_invalid() && hwnd == fg_root) {
+            score += 100;
+        }
+        let area = (win_rect.width() as i64) * (win_rect.height() as i64);
+
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, best_area, _)| score > *best_score || (score == *best_score && area > *best_area))
+        {
+            let process_name = exe_file_name(exe_path.as_deref())
+                .unwrap_or("")
+                .to_string();
+            let title = window_title(hwnd);
+            best = Some((
+                score,
+                area,
+                ShellOverlayWindowInfo {
+                    overlay: overlay_from_kind(kind, hmon_raw),
+                    hwnd_raw: hwnd.0 as isize,
+                    process_name,
+                    class_name,
+                    title,
+                    rect: win_rect,
+                },
+            ));
+        }
+    };
+
+    if !fg.is_invalid() {
+        consider(fg);
+        if !fg_root.is_invalid() && fg_root != fg {
+            consider(fg_root);
+        }
+    }
+
+    let classes: &[PCWSTR] = match kind {
+        ShellOverlayKind::Start => &[
+            w!("Windows.UI.Core.CoreWindow"),
+            w!("XamlExplorerHostIslandWindow"),
+            w!("DV2ControlHost"),
+            w!("ImmersiveLauncher"),
+        ],
+        ShellOverlayKind::Search => &[
+            w!("Windows.UI.Core.CoreWindow"),
+            w!("XamlExplorerHostIslandWindow"),
+        ],
+        _ => &[],
+    };
+    for &cls in classes {
+        let mut prev: Option<HWND> = None;
+        for _ in 0..64 {
+            let Ok(hwnd) = (unsafe { FindWindowExW(None, prev, cls, PCWSTR::null()) }) else {
+                break;
+            };
+            if hwnd.is_invalid() {
+                break;
+            }
+            prev = Some(hwnd);
+            consider(hwnd);
+        }
+    }
+
+    best.map(|(_, _, info)| info)
+}
+
 /// Discovers an active shell overlay window via foreground inspection and `FindWindowExW`.
 pub fn find_shell_overlay_window(
     kind: ShellOverlayKind,
     launcher_visible: Option<bool>,
 ) -> Option<ShellOverlayWindowInfo> {
+    if matches!(kind, ShellOverlayKind::Start | ShellOverlayKind::Search) {
+        if let Some(info) = find_active_start_or_search_window(kind) {
+            return Some(info);
+        }
+    }
     let fg = unsafe { GetForegroundWindow() };
     let mut fg_small_fallback: Option<ShellOverlayWindowInfo> = None;
 
@@ -1545,7 +1715,12 @@ pub fn find_shell_overlay_window(
 }
 
 /// Moves a shell overlay window onto `target_hmonitor_raw` with the specified horizontal alignment.
+///
+/// ALWAYS passes `SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE` so resident UWP `CoreWindow`
+/// dimensions are never corrupted across mixed-resolution monitors. Never shifts `X` when
+/// `hwnd` is already on `target_hmonitor_raw`.
 pub fn reposition_shell_overlay_window_aligned(
+    kind: ShellOverlayKind,
     hwnd: HWND,
     target_hmonitor_raw: isize,
     dst_monitor_bounds: RectPx,
@@ -1556,6 +1731,9 @@ pub fn reposition_shell_overlay_window_aligned(
         return None;
     }
     let cur_rect = window_rect_for_reposition(hwnd)?;
+    if cur_rect.width() <= 16 || cur_rect.height() <= 16 {
+        return None;
+    }
     let cur_hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let cur_hmon_raw = cur_hmon.0 as isize;
     if cur_hmon_raw == target_hmonitor_raw {
@@ -1565,19 +1743,23 @@ pub fn reposition_shell_overlay_window_aligned(
     let src_bounds = unsafe { monitor_bounds_and_work(cur_hmon) }
         .map(|(b, _)| b)
         .unwrap_or(cur_rect);
-    let new_rect = reposition_overlay_rect_aligned(
+    let bottom_gap_px = match kind {
+        ShellOverlayKind::Start | ShellOverlayKind::Search => 0,
+        _ => OVERLAY_ABOVE_BAR_GAP_PX,
+    };
+    let new_rect = reposition_overlay_rect_aligned_with_gap(
         cur_rect,
         src_bounds,
         dst_monitor_bounds,
         dst_bar_top_px,
         align,
+        bottom_gap_px,
     );
-    let same_size =
-        new_rect.width() == cur_rect.width() && new_rect.height() == cur_rect.height();
-    let flags = if same_size {
-        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+    let is_start_or_search = matches!(kind, ShellOverlayKind::Start | ShellOverlayKind::Search);
+    let before_ext = if is_start_or_search {
+        dwm_extended_frame_bounds(hwnd).filter(|r| r.width() > 0 && r.height() > 0)
     } else {
-        SWP_NOZORDER | SWP_NOACTIVATE
+        None
     };
 
     let res = unsafe {
@@ -1586,20 +1768,44 @@ pub fn reposition_shell_overlay_window_aligned(
             None,
             new_rect.left,
             new_rect.top,
-            new_rect.width(),
-            new_rect.height(),
-            flags,
+            0,
+            0,
+            shell_flyout_swp_flags(),
         )
     };
+    let swp_ok = res.is_ok();
+    if is_start_or_search {
+        let pid = window_process_id(hwnd);
+        let exe = process_image_path(pid);
+        let process = exe_file_name(exe.as_deref()).unwrap_or("");
+        let class = window_class_name(hwnd);
+        let after_win = window_rect_for_reposition(hwnd).unwrap_or(new_rect);
+        info!(
+            ?kind,
+            hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+            %process,
+            %class,
+            monitor_bounds = ?dst_monitor_bounds,
+            bar_top_px = dst_bar_top_px,
+            before_win = ?cur_rect,
+            before_ext = ?before_ext,
+            decision = "repositioned_monitor",
+            target_x = new_rect.left,
+            target_y = new_rect.top,
+            after_win = ?after_win,
+            swp_ok,
+            "Shell flyout monitor reposition"
+        );
+    }
     match res {
         Ok(()) => {
             debug!(
+                ?kind,
                 hwnd = format_args!("0x{:X}", hwnd.0 as isize),
                 from_hmon = cur_hmon_raw,
                 to_hmon = target_hmonitor_raw,
                 old_rect = ?cur_rect,
                 new_rect = ?new_rect,
-                same_size,
                 ?align,
                 "Repositioned shell overlay window to target monitor"
             );
@@ -1607,6 +1813,7 @@ pub fn reposition_shell_overlay_window_aligned(
         }
         Err(err) => {
             warn!(
+                ?kind,
                 hwnd = format_args!("0x{:X}", hwnd.0 as isize),
                 from_hmon = cur_hmon_raw,
                 to_hmon = target_hmonitor_raw,
@@ -1621,42 +1828,103 @@ pub fn reposition_shell_overlay_window_aligned(
 }
 
 /// Guard predicate ensuring `lift_shell_overlay_above_bar` never moves uninitialized/tiny
-/// (`width <= 16 || height <= 16`) or fullscreen-height (`height >= monitor_height - 48`) windows.
+/// (`width <= 16 || height <= 16`) or truly full-monitor (`width >= mon_w && height >= mon_h`)
+/// windows while allowing tall Windows 11 25H2 `Start` menus (`width < mon_w`).
 pub fn is_safe_overlay_rect_to_lift(rect: RectPx, monitor_bounds: RectPx) -> bool {
     let w = rect.width();
     let h = rect.height();
     if w <= 16 || h <= 16 {
         return false;
     }
+    let mon_w = monitor_bounds.width();
     let mon_h = monitor_bounds.height();
-    if mon_h > 0 && h >= mon_h.saturating_sub(48) {
+    if mon_w > 0 && mon_h > 0 && w >= mon_w && h >= mon_h {
         return false;
     }
     true
 }
 
-/// Pure helper computing a lifted top Y coordinate for `Search` (`Win+S`) when its bottom edge
-/// drops below `bar_top_px - gap_px`, clamped to `monitor_bounds.top`. Returns `None` if already
-/// clear or if `overlay_rect` fails [`is_safe_overlay_rect_to_lift`].
-pub fn compute_lifted_overlay_y(
-    overlay_rect: RectPx,
+/// Computes the invisible bottom DWM frame/shadow inset between `GetWindowRect` and
+/// `DWMWA_EXTENDED_FRAME_BOUNDS`, returning `0` when the DWM attribute is unavailable or empty.
+pub fn compute_shell_flyout_bottom_inset(win_rect: RectPx, ext_rect: Option<RectPx>) -> i32 {
+    ext_rect
+        .filter(|r| r.width() > 0 && r.height() > 0)
+        .map_or(0, |ext| (win_rect.bottom - ext.bottom).max(0))
+}
+
+/// Pure alignment decision returned by [`evaluate_shell_flyout_alignment`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlyoutAlignDecision {
+    MoveToY(i32),
+    AlreadyAligned,
+    SkippedTinyRect,
+    SkippedFullscreenRect,
+    SkippedInvalidBarTop,
+}
+
+/// Pure deterministic evaluator aligning the **visible** bottom edge (`ext_rect.bottom` when
+/// available, otherwise `win_rect.bottom`) of `Start` (`Win`) or `Search` (`Win+S`) flush to
+/// `bar_top_px` (without duplicating the XAML internal 12-DIP margin).
+///
+/// Allows tall narrow Windows 11 25H2 Start menus (`height >= mon_h - 48`, `width < mon_w`)
+/// to lift above AuraBar by clamping `min_y = monitor_bounds.top - (monitor_bounds.bottom - bar_top_px)`.
+pub fn evaluate_shell_flyout_alignment(
+    win_rect: RectPx,
+    ext_rect: Option<RectPx>,
     monitor_bounds: RectPx,
     bar_top_px: i32,
-    gap_px: i32,
-) -> Option<i32> {
-    if !is_safe_overlay_rect_to_lift(overlay_rect, monitor_bounds) {
-        return None;
+) -> FlyoutAlignDecision {
+    if win_rect.width() <= 16 || win_rect.height() <= 16 {
+        return FlyoutAlignDecision::SkippedTinyRect;
     }
-    let h = overlay_rect.height();
-    let floor_y = bar_top_px.saturating_sub(gap_px);
-    if overlay_rect.bottom <= floor_y {
-        return None;
+    let valid_ext = ext_rect.filter(|r| r.width() > 0 && r.height() > 0);
+    if let Some(ext) = valid_ext {
+        if ext.width() <= 16 || ext.height() <= 16 {
+            return FlyoutAlignDecision::SkippedTinyRect;
+        }
     }
-    let new_y = (floor_y - h).max(monitor_bounds.top);
-    if new_y == overlay_rect.top {
-        None
+    let mon_w = monitor_bounds.width();
+    let mon_h = monitor_bounds.height();
+    if mon_w > 0 && mon_h > 0 {
+        let win_full = win_rect.width() >= mon_w && win_rect.height() >= mon_h;
+        let ext_full = valid_ext.is_some_and(|e| e.width() >= mon_w && e.height() >= mon_h);
+        if win_full || ext_full {
+            return FlyoutAlignDecision::SkippedFullscreenRect;
+        }
+    }
+    if mon_h > 0 && (bar_top_px <= monitor_bounds.top || bar_top_px > monitor_bounds.bottom) {
+        return FlyoutAlignDecision::SkippedInvalidBarTop;
+    }
+
+    let bottom_inset = compute_shell_flyout_bottom_inset(win_rect, valid_ext);
+    let visible_bottom = win_rect.bottom.saturating_sub(bottom_inset);
+    let delta_y = bar_top_px.saturating_sub(visible_bottom);
+    if delta_y.abs() <= SHELL_FLYOUT_ALIGN_TOLERANCE_PX {
+        return FlyoutAlignDecision::AlreadyAligned;
+    }
+
+    let bar_strip_h = (monitor_bounds.bottom - bar_top_px).max(0);
+    let min_y = monitor_bounds.top.saturating_sub(bar_strip_h);
+    let target_y = win_rect.top.saturating_add(delta_y).max(min_y);
+    if (target_y - win_rect.top).abs() <= SHELL_FLYOUT_ALIGN_TOLERANCE_PX {
+        FlyoutAlignDecision::AlreadyAligned
     } else {
-        Some(new_y)
+        FlyoutAlignDecision::MoveToY(target_y)
+    }
+}
+
+/// Pure deterministic helper returning the target `Y` coordinate for `Start` (`Win`) or `Search`
+/// (`Win+S`) so its visible bottom aligns flush to `bar_top_px`, or `None` if already aligned
+/// (within `±1 px`) or skipped.
+pub fn compute_shell_flyout_lifted_y(
+    win_rect: RectPx,
+    ext_rect: Option<RectPx>,
+    monitor_bounds: RectPx,
+    bar_top_px: i32,
+) -> Option<i32> {
+    match evaluate_shell_flyout_alignment(win_rect, ext_rect, monitor_bounds, bar_top_px) {
+        FlyoutAlignDecision::MoveToY(y) => Some(y),
+        _ => None,
     }
 }
 
@@ -1668,77 +1936,141 @@ pub enum LiftOverlayOutcome {
     Failed { overlaps_bar: bool },
 }
 
-/// Moves a visible `Search` (`Win+S`) overlay window vertically upward so its bottom sits at
-/// least `gap_px` pixels above `bar_top_px`, without changing size, Z-order, or focus.
-/// Never moves tiny/uninitialized (`<= 16px`) or fullscreen-height (`>= monitor_height - 48px`)
-/// windows.
+/// Aligns a visible `Start` (`Win`) or `Search` (`Win+S`) overlay window vertically so its
+/// **visible** bottom edge (`DWMWA_EXTENDED_FRAME_BOUNDS`, fallback `GetWindowRect`) sits flush
+/// at `bar_top_px`, strictly preserving `X` (`before_win.left`), size (`SWP_NOSIZE`), Z-order
+/// (`SWP_NOZORDER`), and focus (`SWP_NOACTIVATE`).
 pub fn lift_shell_overlay_above_bar(
+    kind: ShellOverlayKind,
     hwnd: HWND,
     monitor_bounds: RectPx,
     bar_top_px: i32,
-    gap_px: i32,
+    log_if_unchanged: bool,
 ) -> LiftOverlayOutcome {
-    let Some(rect) = window_rect_for_reposition(hwnd) else {
-        return LiftOverlayOutcome::AlreadyClear;
-    };
-    if !is_safe_overlay_rect_to_lift(rect, monitor_bounds) {
-        debug!(
-            hwnd = format_args!("0x{:X}", hwnd.0 as isize),
-            rect = ?rect,
-            monitor_bounds = ?monitor_bounds,
-            "Skipping lift_shell_overlay_above_bar for tiny/uninitialized or fullscreen window"
-        );
+    if hwnd.is_invalid() {
         return LiftOverlayOutcome::AlreadyClear;
     }
-    let Some(new_y) = compute_lifted_overlay_y(rect, monitor_bounds, bar_top_px, gap_px) else {
+    let mut raw_rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut raw_rect).is_err() } {
         return LiftOverlayOutcome::AlreadyClear;
+    }
+    let before_win = RectPx::from(raw_rect);
+    let before_ext = dwm_extended_frame_bounds(hwnd).filter(|r| r.width() > 0 && r.height() > 0);
+    let bottom_inset = compute_shell_flyout_bottom_inset(before_win, before_ext);
+    let pid = window_process_id(hwnd);
+    let exe = process_image_path(pid);
+    let process = exe_file_name(exe.as_deref()).unwrap_or("");
+    let class = window_class_name(hwnd);
+
+    let decision = evaluate_shell_flyout_alignment(before_win, before_ext, monitor_bounds, bar_top_px);
+    let target_y = match decision {
+        FlyoutAlignDecision::MoveToY(y) => y,
+        FlyoutAlignDecision::AlreadyAligned => {
+            if log_if_unchanged {
+                info!(
+                    ?kind,
+                    hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+                    %process,
+                    %class,
+                    monitor_bounds = ?monitor_bounds,
+                    bar_top_px,
+                    before_win = ?before_win,
+                    before_ext = ?before_ext,
+                    decision = "already_aligned",
+                    target_x = before_win.left,
+                    target_y = before_win.top,
+                    after_win = ?before_win,
+                    swp_ok = true,
+                    "Shell flyout alignment"
+                );
+            }
+            return LiftOverlayOutcome::AlreadyClear;
+        }
+        skip => {
+            if log_if_unchanged {
+                let label = match skip {
+                    FlyoutAlignDecision::SkippedTinyRect => "skipped:tiny_rect",
+                    FlyoutAlignDecision::SkippedFullscreenRect => "skipped:fullscreen_rect",
+                    FlyoutAlignDecision::SkippedInvalidBarTop => "skipped:invalid_bar_top",
+                    FlyoutAlignDecision::AlreadyAligned | FlyoutAlignDecision::MoveToY(_) => unreachable!(),
+                };
+                info!(
+                    ?kind,
+                    hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+                    %process,
+                    %class,
+                    monitor_bounds = ?monitor_bounds,
+                    bar_top_px,
+                    before_win = ?before_win,
+                    before_ext = ?before_ext,
+                    decision = label,
+                    target_x = before_win.left,
+                    target_y = before_win.top,
+                    after_win = ?before_win,
+                    swp_ok = true,
+                    "Shell flyout alignment"
+                );
+            }
+            return LiftOverlayOutcome::AlreadyClear;
+        }
     };
+
+    let target_x = before_win.left;
     let res = unsafe {
         SetWindowPos(
             hwnd,
             None,
-            rect.left,
-            new_y,
+            target_x,
+            target_y,
             0,
             0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            shell_flyout_swp_flags(),
         )
     };
+    let mut after_raw = RECT::default();
+    let after_win = if unsafe { GetWindowRect(hwnd, &mut after_raw).is_ok() } {
+        RectPx::from(after_raw)
+    } else {
+        RectPx::new(
+            target_x,
+            target_y,
+            target_x + before_win.width(),
+            target_y + before_win.height(),
+        )
+    };
+    let swp_ok = res.is_ok();
+    info!(
+        ?kind,
+        hwnd = format_args!("0x{:X}", hwnd.0 as isize),
+        %process,
+        %class,
+        monitor_bounds = ?monitor_bounds,
+        bar_top_px,
+        before_win = ?before_win,
+        before_ext = ?before_ext,
+        decision = if swp_ok { "lifted" } else { "skipped:swp_failed" },
+        target_x,
+        target_y,
+        after_win = ?after_win,
+        swp_ok,
+        "Shell flyout alignment"
+    );
+
     match res {
         Ok(()) => {
-            let after_rect = window_rect_for_reposition(hwnd).unwrap_or(RectPx::new(
-                rect.left,
-                new_y,
-                rect.right,
-                new_y + rect.height(),
-            ));
-            let still_overlaps_bar = after_rect.bottom > bar_top_px;
-            debug!(
-                hwnd = format_args!("0x{:X}", hwnd.0 as isize),
-                old_rect = ?rect,
-                after_rect = ?after_rect,
-                bar_top_px,
-                gap_px,
-                still_overlaps_bar,
-                "Lifted shell overlay above AuraBar"
-            );
+            let after_ext =
+                dwm_extended_frame_bounds(hwnd).filter(|r| r.width() > 0 && r.height() > 0);
+            let visible_after_bottom =
+                after_ext.map_or(after_win.bottom - bottom_inset, |r| r.bottom);
+            let still_overlaps_bar = visible_after_bottom > bar_top_px;
             LiftOverlayOutcome::Moved {
-                new_y,
+                new_y: target_y,
                 still_overlaps_bar,
             }
         }
-        Err(err) => {
-            let overlaps_bar = rect.bottom > bar_top_px;
-            debug!(
-                hwnd = format_args!("0x{:X}", hwnd.0 as isize),
-                old_rect = ?rect,
-                new_y,
-                bar_top_px,
-                gap_px,
-                overlaps_bar,
-                error = %err,
-                "SetWindowPos failed while lifting shell overlay above AuraBar"
-            );
+        Err(_) => {
+            let visible_bottom = before_ext.map_or(before_win.bottom, |r| r.bottom);
+            let overlaps_bar = visible_bottom > bar_top_px;
             LiftOverlayOutcome::Failed { overlaps_bar }
         }
     }
@@ -1775,12 +2107,14 @@ pub fn find_primary_input_switcher_hwnd() -> Option<HWND> {
 /// Moves a Start or Search overlay window onto `target_hmonitor_raw` when it spawned on a
 /// different monitor.
 pub fn reposition_shell_overlay_window(
+    kind: ShellOverlayKind,
     hwnd: HWND,
     target_hmonitor_raw: isize,
     dst_monitor_bounds: RectPx,
     dst_bar_top_px: i32,
 ) -> Option<RectPx> {
     reposition_shell_overlay_window_aligned(
+        kind,
         hwnd,
         target_hmonitor_raw,
         dst_monitor_bounds,
@@ -2012,6 +2346,7 @@ struct OcclusionScanCtx<'a> {
     z_index: usize,
     task_view_overlay: Option<ShellOverlayWindowInfo>,
     first_start_window: Option<(usize, ShellOverlayWindowInfo)>,
+    first_start_is_uncloaked: bool,
     first_search_window: Option<(usize, ShellOverlayWindowInfo)>,
     first_input_switcher: Option<ShellOverlayWindowInfo>,
     occluded: Vec<Option<OccludingWindowInfo>>,
@@ -2144,9 +2479,14 @@ unsafe extern "system" fn occlusion_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOO
                         }
                     }
                 }
-                Some(ShellOverlayKind::Start) if ctx.first_start_window.is_none() => {
+                Some(ShellOverlayKind::Start) => {
                     let cloaked_ok = !cloaked || ctx.launcher_visible == Some(true);
-                    if cloaked_ok && is_large_overlay_rect(win_rect) {
+                    let replace = ctx.first_start_window.is_none()
+                        || (!cloaked
+                            && !ctx.first_start_is_uncloaked
+                            && class_name == "Windows.UI.Core.CoreWindow");
+                    if replace && cloaked_ok && is_large_overlay_rect(win_rect) {
+                        ctx.first_start_is_uncloaked = !cloaked;
                         ctx.first_start_window = Some((
                             cur_z,
                             ShellOverlayWindowInfo {
@@ -2396,6 +2736,7 @@ pub fn evaluate_monitors_occlusion_with_hints_and_pending(
         z_index: 0,
         task_view_overlay: None,
         first_start_window: None,
+        first_start_is_uncloaked: false,
         first_search_window: None,
         first_input_switcher: None,
         occluded: vec![None; targets.len()],
@@ -3109,10 +3450,17 @@ mod tests {
         assert_eq!(moved.height(), 728);
         assert_eq!(moved.left, -1280);
         assert_eq!(moved.right, -640);
-        assert_eq!(moved.bottom, dst_bar_top - OVERLAY_ABOVE_BAR_GAP_PX);
+        // Start/Search align flush to dst_bar_top without duplicating the XAML 12-DIP margin.
+        assert_eq!(moved.bottom, dst_bar_top);
         assert_eq!(moved.top, moved.bottom - 728);
         assert!(moved.left >= left_secondary.left && moved.right <= left_secondary.right);
         assert!(moved.top >= left_secondary.top && moved.bottom <= left_secondary.bottom);
+
+        // Mandatory SWP flags always include SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE.
+        let flags = shell_flyout_swp_flags();
+        assert_ne!(flags.0 & SWP_NOSIZE.0, 0);
+        assert_ne!(flags.0 & SWP_NOZORDER.0, 0);
+        assert_ne!(flags.0 & SWP_NOACTIVATE.0, 0);
     }
 
     #[test]
@@ -3125,22 +3473,26 @@ mod tests {
         assert_eq!(moved_tall.width(), 640);
         assert_eq!(moved_tall.height(), 728);
         assert_eq!(moved_tall.left, 1920 + (2560 - 640) / 2);
-        assert_eq!(moved_tall.bottom, 1020 - OVERLAY_ABOVE_BAR_GAP_PX);
+        assert_eq!(moved_tall.bottom, 1020);
         assert!(moved_tall.top >= tall_right.top && moved_tall.bottom <= tall_right.bottom);
 
-        // Oversized 4K overlay moved onto a smaller 1280x720 display clamps cleanly.
+        // Oversized 4K/1440p overlay moved onto a smaller 1280x720 display MUST preserve its
+        // exact original dimensions (never shrinks resident UWP CoreWindow size!).
         let small_dst = RectPx::new(1920, 0, 3200, 720);
         let huge_overlay = RectPx::new(100, 0, 1700, 1200); // 1600x1200
-        let clamped = reposition_overlay_rect(huge_overlay, primary, small_dst, 666);
-        assert_eq!(clamped, small_dst);
+        let preserved = reposition_overlay_rect(huge_overlay, primary, small_dst, 666);
+        assert_eq!(preserved.width(), 1600);
+        assert_eq!(preserved.height(), 1200);
+        assert_eq!(preserved.left, small_dst.left);
+        assert_eq!(preserved.top, small_dst.top - (720 - 666));
 
-        // Out-of-bounds dst_bar_top_px falls back to preserving source bottom margin.
-        let src_with_margin = RectPx::new(640, 300, 1280, 1030); // bottom margin = 50px
+        // Out-of-bounds dst_bar_top_px falls back to preserving source bottom margin and size.
+        let src_with_margin = RectPx::new(640, 300, 1280, 1030); // 640x730, bottom margin = 50px
         let fallback = reposition_overlay_rect(src_with_margin, primary, small_dst, 0);
         assert_eq!(fallback.width(), 640);
-        assert_eq!(fallback.height(), 720);
+        assert_eq!(fallback.height(), 730);
         assert_eq!(fallback.top, 0);
-        assert_eq!(fallback.bottom, 720);
+        assert_eq!(fallback.bottom, 730);
 
         let small_overlay = RectPx::new(640, 500, 1280, 1030); // 640x530, bottom margin = 50px
         let fallback_small = reposition_overlay_rect(small_overlay, primary, small_dst, -10);
@@ -3889,47 +4241,101 @@ mod tests {
     }
 
     #[test]
-    fn compute_lifted_overlay_y_lifts_search_and_input_switcher_above_bar() {
-        let primary = RectPx::new(0, 0, 1920, 1080);
+    fn compute_shell_flyout_lifted_y_aligns_start_and_search_with_different_insets_across_dpi_and_monitors() {
+        // 1. Live DISPLAY1 geometry (2560x1440, 96 DPI, AuraBar top = 1386):
+        //    SearchHost CoreWindow has win == ext and sits flush to bar_top_px (no double 12px gap).
+        let disp1 = RectPx::new(0, 0, 2560, 1440);
+        let bar_top_1 = 1386;
 
-        // bottom=1072 over bar_top_px=1026 with gap_px=12 -> floor=1014 -> lift by 58px.
-        let search_rect = RectPx::new(640, 340, 1280, 1072);
-        assert_eq!(
-            compute_lifted_overlay_y(search_rect, primary, 1026, 12),
-            Some(1014 - search_rect.height())
-        );
+        let search_win_1 = RectPx::new(0, 550, 858, 1440);
+        let search_y_1 =
+            compute_shell_flyout_lifted_y(search_win_1, Some(search_win_1), disp1, bar_top_1)
+                .expect("search aligned flush to bar_top_px");
+        assert_eq!(search_y_1, 496);
+        assert_eq!(search_y_1 + search_win_1.height(), bar_top_1);
 
-        // InputSwitcher bottom=1072 over bar_top_px=1026 -> bottom lands exactly at 1014.
-        let switcher_rect = RectPx::new(1600, 820, 1900, 1072);
-        let lifted = compute_lifted_overlay_y(switcher_rect, primary, 1026, 12)
-            .expect("input switcher lifted");
-        assert_eq!(lifted + switcher_rect.height(), 1014);
+        // Already aligned within +-1 px tolerance -> AlreadyAligned / None (zero redundant SWP).
+        for bottom in [bar_top_1 - 1, bar_top_1, bar_top_1 + 1] {
+            let win = RectPx::new(851, bottom - 890, 1709, bottom);
+            assert_eq!(
+                evaluate_shell_flyout_alignment(win, Some(win), disp1, bar_top_1),
+                FlyoutAlignDecision::AlreadyAligned
+            );
+            assert_eq!(
+                compute_shell_flyout_lifted_y(win, Some(win), disp1, bar_top_1),
+                None
+            );
+        }
 
-        // Already clear (bottom == floor or above) -> None.
-        assert_eq!(
-            compute_lifted_overlay_y(RectPx::new(640, 200, 1280, 1014), primary, 1026, 12),
-            None
-        );
-        assert_eq!(
-            compute_lifted_overlay_y(RectPx::new(640, 200, 1280, 950), primary, 1026, 12),
-            None
-        );
+        // Tall Windows 11 25H2 Start menu (858x1392 on 2560x1440, bottom = 1440) MUST NOT be skipped!
+        let start_tall_1440 = RectPx::new(851, 48, 1709, 1440); // height = 1392 == 1440 - 48
+        assert!(is_safe_overlay_rect_to_lift(start_tall_1440, disp1));
+        let start_y_1440 = compute_shell_flyout_lifted_y(
+            start_tall_1440,
+            Some(start_tall_1440),
+            disp1,
+            bar_top_1,
+        )
+        .expect("tall 1440p Start menu must lift");
+        assert_eq!(start_y_1440, -6);
+        assert_eq!(start_y_1440 + start_tall_1440.height(), bar_top_1);
 
-        // Very tall (non-fullscreen) overlay clamps to monitor_bounds.top.
+        // Different DWM bottom insets still align visible bottom (ext.bottom) to bar_top_px.
+        let start_win_inset = RectPx::new(640, 320, 1280, 1440);
+        let start_ext_inset = RectPx::new(656, 328, 1264, 1424); // inset = 16
         assert_eq!(
-            compute_lifted_overlay_y(RectPx::new(0, 52, 800, 1072), primary, 1026, 12),
-            Some(0)
+            compute_shell_flyout_bottom_inset(start_win_inset, Some(start_ext_inset)),
+            16
         );
+        let y_inset = compute_shell_flyout_lifted_y(
+            start_win_inset,
+            Some(start_ext_inset),
+            disp1,
+            bar_top_1,
+        )
+        .expect("inset Start aligned");
+        assert_eq!(y_inset + start_win_inset.height() - 16, bar_top_1);
 
-        // Secondary monitor with negative Y bounds clamps to monitor.top (-1080).
-        let mon_above = RectPx::new(0, -1080, 1920, 0);
+        // Opened too HIGH -> lowered so visible bottom sits flush at bar_top_px.
+        let search_high = RectPx::new(640, 200, 1280, 1090);
+        let search_high_ext = RectPx::new(646, 206, 1274, 1084); // inset = 6
+        let y_high = compute_shell_flyout_lifted_y(
+            search_high,
+            Some(search_high_ext),
+            disp1,
+            bar_top_1,
+        )
+        .expect("high Search lowered flush to bar_top_px");
+        assert_eq!(y_high + search_high.height() - 6, bar_top_1);
+
+        // 2. Live DISPLAY2 (-1920, 243, 0, 1323) — 1920x1080, bar_top = 1269, tall 1040px Start.
+        let disp2 = RectPx::new(-1920, 243, 0, 1323);
+        let bar_top_2 = 1269;
+        let start_tall_disp2 = RectPx::new(-1280, 283, -640, 1323); // height = 1040
+        assert!(is_safe_overlay_rect_to_lift(start_tall_disp2, disp2));
+        let y_disp2 = compute_shell_flyout_lifted_y(
+            start_tall_disp2,
+            Some(start_tall_disp2),
+            disp2,
+            bar_top_2,
+        )
+        .expect("tall 1080p Start menu on DISPLAY2 must lift");
+        assert_eq!(y_disp2, 229); // 243 - 14 >= min_y (243 - 54 = 189)
+        assert_eq!(y_disp2 + start_tall_disp2.height(), bar_top_2);
+
+        // 3. Live DISPLAY3 (2560, 243, 4480, 1323) — 1920x1080, bar_top = 1269.
+        let disp3 = RectPx::new(2560, 243, 4480, 1323);
+        let search_disp3 = RectPx::new(3091, 433, 3949, 1323); // 858x890
+        let y_disp3 = compute_shell_flyout_lifted_y(search_disp3, None, disp3, bar_top_2)
+            .expect("Search on DISPLAY3 aligned without ext_rect");
+        assert_eq!(y_disp3 + search_disp3.height(), bar_top_2);
+
+        // Tall narrow window equal to monitor height (w < mon_w) lifts up to min_y = mon.top - bar_strip_h.
+        let full_height_narrow = RectPx::new(640, 0, 1280, 1440);
+        assert!(is_safe_overlay_rect_to_lift(full_height_narrow, disp1));
         assert_eq!(
-            compute_lifted_overlay_y(RectPx::new(640, -600, 1280, -8), mon_above, -54, 12),
-            Some(-66 - 592)
-        );
-        assert_eq!(
-            compute_lifted_overlay_y(RectPx::new(640, -1028, 1280, -8), mon_above, -54, 12),
-            Some(-1080)
+            compute_shell_flyout_lifted_y(full_height_narrow, None, disp1, bar_top_1),
+            Some(-54)
         );
     }
 
@@ -3951,44 +4357,77 @@ mod tests {
                 "expected {bad_rect:?} to be rejected"
             );
             assert_eq!(
-                compute_lifted_overlay_y(bad_rect, primary, bar_top_px, LIFTED_OVERLAY_GAP_PX),
+                evaluate_shell_flyout_alignment(bad_rect, None, primary, bar_top_px),
+                FlyoutAlignDecision::SkippedTinyRect
+            );
+            assert_eq!(
+                compute_shell_flyout_lifted_y(bad_rect, None, primary, bar_top_px),
                 None
             );
         }
 
-        // Fullscreen (1920x1080) and near-fullscreen (>= monitor_height - 48 = 1032px) windows
-        // must NEVER be moved.
+        // Truly full-monitor windows (width >= mon_w && height >= mon_h) MUST be rejected.
         for fullscreen_rect in [
             RectPx::new(0, 0, 1920, 1080),
-            RectPx::new(0, 48, 1920, 1080),
-            RectPx::new(100, 40, 900, 1072), // height = 1032 == 1080 - 48
+            RectPx::new(-8, -8, 1928, 1088),
         ] {
             assert!(
                 !is_safe_overlay_rect_to_lift(fullscreen_rect, primary),
-                "expected fullscreen-like {fullscreen_rect:?} to be rejected"
+                "expected fullscreen {fullscreen_rect:?} to be rejected"
             );
             assert_eq!(
-                compute_lifted_overlay_y(
-                    fullscreen_rect,
-                    primary,
-                    bar_top_px,
-                    LIFTED_OVERLAY_GAP_PX
-                ),
+                evaluate_shell_flyout_alignment(fullscreen_rect, None, primary, bar_top_px),
+                FlyoutAlignDecision::SkippedFullscreenRect
+            );
+            assert_eq!(
+                compute_shell_flyout_lifted_y(fullscreen_rect, None, primary, bar_top_px),
                 None
             );
         }
 
-        // Normal Search overlay (640x732) remains eligible for vertical lifting.
+        // Tall narrow Start menus (1040px on 1080p, 1392px on 1440p) ARE accepted!
+        let tall_start_1080 = RectPx::new(640, 40, 1280, 1080); // 640x1040
+        assert!(is_safe_overlay_rect_to_lift(tall_start_1080, primary));
+        assert_eq!(
+            compute_shell_flyout_lifted_y(tall_start_1080, None, primary, bar_top_px),
+            Some(bar_top_px - tall_start_1080.height())
+        );
+
+        let mon_1440 = RectPx::new(0, 0, 2560, 1440);
+        let tall_start_1440 = RectPx::new(851, 48, 1709, 1440); // 858x1392
+        assert!(is_safe_overlay_rect_to_lift(tall_start_1440, mon_1440));
+        assert_eq!(
+            compute_shell_flyout_lifted_y(tall_start_1440, None, mon_1440, 1386),
+            Some(-6)
+        );
+
+        // Normal Search overlay (640x732) aligns flush to bar_top_px.
         let search_rect = RectPx::new(640, 340, 1280, 1072);
         assert!(is_safe_overlay_rect_to_lift(search_rect, primary));
         assert_eq!(
-            compute_lifted_overlay_y(search_rect, primary, bar_top_px, LIFTED_OVERLAY_GAP_PX),
-            Some(1014 - search_rect.height())
+            compute_shell_flyout_lifted_y(search_rect, None, primary, bar_top_px),
+            Some(bar_top_px - search_rect.height())
         );
 
         // Calling lift_shell_overlay_above_bar with an invalid HWND cleanly returns AlreadyClear.
         assert_eq!(
-            lift_shell_overlay_above_bar(HWND::default(), primary, bar_top_px, LIFTED_OVERLAY_GAP_PX),
+            lift_shell_overlay_above_bar(
+                ShellOverlayKind::Start,
+                HWND::default(),
+                primary,
+                bar_top_px,
+                false
+            ),
+            LiftOverlayOutcome::AlreadyClear
+        );
+        assert_eq!(
+            lift_shell_overlay_above_bar(
+                ShellOverlayKind::Search,
+                HWND::default(),
+                primary,
+                bar_top_px,
+                false
+            ),
             LiftOverlayOutcome::AlreadyClear
         );
     }
